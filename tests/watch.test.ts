@@ -1,0 +1,95 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {readClone} from '../src/content/dom'
+import {observeInventory} from '../src/content/watch'
+import {inventoryKey} from '../src/domain'
+import {install} from './fixture'
+import {defaults} from '../src/domain'
+const current=()=>inventoryKey(readClone('fixture').hosts)
+const flush=()=>new Promise<void>(resolve=>queueMicrotask(resolve))
+
+test('小数秒按毫秒调度，0.3 秒在第 300 毫秒到期',t=>{
+  const w=install()
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:10000})
+  let due=0
+  const stop=observeInventory(current(),()=>assert.fail(),{due:Date.now()+0.3*1000,run:()=>due++})
+  t.mock.timers.tick(299);assert.equal(due,0)
+  t.mock.timers.tick(1);assert.equal(due,1)
+  t.mock.timers.tick(5000);assert.equal(due,1)
+  stop();w.close()
+})
+
+test('默认间隔 1 秒，仅发送一次到期信号，延迟唤醒也不补刷',t=>{
+  const w=install()
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:10000})
+  let due=0
+  const stop=observeInventory(current(),()=>assert.fail('表格未变化'),{
+    due:Date.now()+defaults.interval*1000,run:()=>due++
+  })
+  t.mock.timers.tick(999);assert.equal(due,0)
+  t.mock.timers.tick(1);assert.equal(due,1)
+  t.mock.timers.tick(60000);assert.equal(due,1)
+  stop();w.close()
+})
+test('库存变化和停止都会取消当前计时，不重复触发',async t=>{
+  const w=install()
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:10000})
+  let due=0,changed=0
+  const arm=()=>observeInventory(current(),()=>changed++,{due:Date.now()+1000,run:()=>due++})
+  const stop=arm()
+  t.mock.timers.tick(500)
+  document.querySelector('.machine-table tbody tr')!.children[3].textContent='1 / 4'
+  await flush()
+  assert.equal(changed,1);stop()
+  const cancel=arm();cancel()
+  t.mock.timers.tick(2000)
+  assert.equal(due,0)
+  w.close()
+})
+
+test('库存变化在下一轮微任务唤醒，不轮询，不受同批多次更新影响',async()=>{
+  const w=install()
+  let wakes=0
+  const stop=observeInventory(current(),()=>wakes++)
+  const cell=document.querySelector('.machine-table tbody tr')!.children[3]
+  cell.textContent='2 / 4'
+  await flush();assert.equal(wakes,0)
+  cell.textContent='0 / 4';cell.textContent='1 / 4'
+  await flush();assert.equal(wakes,1)
+  cell.textContent='2 / 4'
+  await flush();assert.equal(wakes,1)
+  stop();w.close()
+})
+test('并发更新早于注册，监听启动时仍可捕获',()=>{
+  const w=install()
+  let signals=0
+  const before=current()
+  document.querySelector<HTMLInputElement>('.machine-table input')!.disabled=true
+  observeInventory(before,()=>signals++)()
+  assert.equal(signals,1);w.close()
+})
+test('重建表格后能检测新行，停止后无动作',async()=>{
+  const w=install()
+  let signals=0
+  const stop=observeInventory(current(),()=>signals++)
+  const row=document.querySelector('.machine-table tbody tr')!
+  const copy=row.cloneNode(true) as HTMLElement
+  row.replaceWith(copy);await flush();assert.equal(signals,0)
+  copy.children[3].textContent='1 / 4'
+  await flush();assert.equal(signals,1)
+  stop()
+  const cancel=observeInventory(current(),()=>signals++)
+  cancel();copy.children[3].textContent='3 / 4'
+  await flush();assert.equal(signals,1);w.close()
+})
+test('仅样式或不相关区域变化不唤醒，未知弹窗触发复核',async()=>{
+  const w=install()
+  let signals=0
+  const stop=observeInventory(current(),()=>signals++)
+  document.querySelector('.machine-table tbody tr')!.className='hover'
+  document.body.append(document.createElement('aside'))
+  await flush();assert.equal(signals,0)
+  document.body.insertAdjacentHTML('beforeend','<div role="dialog">unknown</div>')
+  await flush();assert.equal(signals,1)
+  stop();w.close()
+})

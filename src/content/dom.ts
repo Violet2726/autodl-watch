@@ -1,0 +1,172 @@
+import {check, Fault, LIST, CLONE, SITE, instancePattern, type ClonePage, type Guard, type Host, type InstancePage, type Source} from '../domain'
+import {money} from '../filters'
+
+export const txt=(e:Element)=> (e as HTMLElement).innerText.trim()
+export const compact=(e:Element)=>txt(e).replace(/\s/g,'')
+export function visible(e:Element){
+  return e.getClientRects().length>0&&getComputedStyle(e).visibility==='visible'&&!e.closest('[hidden],[inert],[aria-hidden="true"]')
+}
+export const all=(root:ParentNode,selector:string)=>Array.from(root.querySelectorAll<HTMLElement>(selector)).filter(visible)
+export function unique<T>(items:T[],what:string){
+  check(items.length===1,what+'匹配到 '+items.length+' 项，已停止')
+  return items[0]
+}
+export const one=(root:ParentNode,selector:string,what:string)=>unique(all(root,selector),what)
+export function exact(root:ParentNode,selector:string,name:string){
+  return unique(all(root,selector).filter(e=>txt(e)===name),name)
+}
+export const enabled=(e:Element)=>!e.matches(':disabled,.is-disabled,[aria-disabled="true"]')&&!e.closest('.is-disabled,[aria-disabled="true"]')
+export const loading=()=>all(document,'.el-loading-mask,[aria-busy=true]').some(e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0)
+export const visibleDialogs=()=>all(document,'[role="dialog"],[role="alertdialog"],dialog,.el-message-box,[aria-modal=true]')
+export function inspectSafety(dialogAllowed:boolean|HTMLElement=false){
+  check(location.origin===SITE,'仅支持 AutoDL 官网','权限')
+  if(!navigator.onLine)throw new Fault('网络','网络断开')
+  if(location.pathname==='/login'||all(document,'input[type=password]').length)throw new Fault('登录','请在官网手动登录')
+  check(location.pathname===LIST||location.pathname===CLONE,'请打开容器实例列表或克隆选机页')
+  if(all(document,'iframe').some(x=>/captcha|验证/i.test(x.getAttribute('title')||'')))throw new Fault('权限','需要人工验证')
+  const dialog=visibleDialogs()
+  if(dialog.length||typeof dialogAllowed!=='boolean'){
+    const allowed=dialog.length===1&&(dialogAllowed===true?dialog[0].matches('.copy-dialog'):dialog[0]===dialogAllowed)
+    check(allowed,'存在未处理弹窗，请先在网页核对','权限')
+  }
+  // 这些是保守拦截关键词，非对平台报错原文的断言。
+  for(const e of all(document,'[role=alert],.el-message,.el-notification,[aria-live=assertive]')){
+    const s=txt(e)
+    if(/余额不足|欠费/.test(s))throw new Fault('费用','网页提示余额或欠费问题，请人工核查')
+    if(/登录|登陆/.test(s))throw new Fault('登录','请检查登录状态')
+    if(/频繁|限流|验证|限制|稍后|权限/.test(s))throw new Fault('权限','网页出现限制或验证提示，请人工处理')
+    if(e.matches('.el-message,.el-notification')||(!s.includes('克隆实例仅能在同一地区内进行')&&!s.includes('克隆后源实例不受影响')&&!s.includes('安全提醒')))throw new Fault('网页','出现未识别的页面消息')
+  }
+  if(loading())throw new Fault('加载','页面仍在加载')
+}
+export async function account(){
+  const node=one(document,'.navigator .user-info > div > span','账号显示区')
+  const s=txt(node)
+  check(s.length>0&&!/登录|注册/.test(s),'登录状态待确认','登录')
+  const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s))
+  return Array.from(new Uint8Array(hash)).map(v=>v.toString(16).padStart(2,'0')).join('')
+}
+function table(root:Element,names:string[]){
+  const heads=all(one(root,'table.el-table__header','表头'),'th').map(compact)
+  const positions=names.map(n=>unique(heads.flatMap((x,i)=>x===n?[i]:[]),'列「'+n+'」'))
+  const body=one(root,'table.el-table__body','数据表')
+  return all(body,'tbody > tr').map(row=>{
+    const cells=Array.from(row.children) as HTMLElement[]
+    check(cells.length===heads.length,'表格列数变化')
+    return {row,cells:positions.map(i=>cells[i])}
+  })
+}
+export function sourceRows(){
+  const rows=table(one(document,'.el-table.instance-table','实例列表'),['实例ID/名称','状态','规格详情','操作'])
+  const result=rows.map(({cells:[info,state,spec,actions]})=>{
+    const region=txt(one(info,'.region','来源地区')).match(/^(.+?)\s*\/\s*([A-Za-z0-9-]+机)$/)
+    const lines=txt(info).split(/\n+/).map(x=>x.trim()).filter(Boolean)
+    const id=lines[1],gpu=txt(spec).split('\n')[0].match(/^(.+?)\s*\*\s*(\d+)卡$/)
+    check(region&&id&&instancePattern.test(id)&&lines.length<=3&&gpu,'无法核实实例 ID、地区或规格')
+    const source:Source={id,name:lines[2]==='设置名称'?'':lines[2]||'',region:region[1],machine:region[2],
+      status:txt(state).replace(/\s+/g,' '),gpu:gpu[1],count:Number(gpu[2])}
+    return {source,actions}
+  })
+  check(new Set(result.map(x=>x.source.id)).size===rows.length,'实例 ID 重复')
+  return result
+}
+export function readList(account:string):InstancePage{
+  const sources=sourceRows().map(x=>x.source)
+  const total=all(document,'.el-pagination__total')
+  const filter=all(document,'input[placeholder="搜索实例名称/ID"],input[placeholder="筛选标签/子账号"]')
+  const complete=total.length===1&&compact(total[0])==='共'+sources.length+'条'&&filter.length===2&&filter.every(e=>!(e as HTMLInputElement).value)
+  return {kind:'list',account,sources,complete}
+}
+export function options(name:string) {
+  const wrap=one(document,'.create-wrap .select-server','选机区')
+  const group=unique(all(wrap,'.filter-item').filter(node=>all(node,'.filter-label').some(e=>txt(e)===name)),name)
+  return all(group,'label').map(label=>{
+    const input=unique([...label.querySelectorAll<HTMLInputElement>('input')],name+'输入框')
+    return {label,input}
+  })
+}
+const selected=(name:string)=>txt(unique(options(name).filter(x=>x.input.checked),name+'选中项').label)
+export function gpuOptions(){
+  const items=options('GPU型号:').filter(x=>txt(x.label)!=='全部')
+  check(items.length>0&&items.every(({input,label})=>input.type==='checkbox'&&input.value&&txt(label).replace(/\s*\(\d+\/\d+\)$/,'')===input.value),'型号与网页选项不符')
+  check(new Set(items.map(x=>x.input.value)).size===items.length,'型号重复')
+  return items
+}
+function labeledCard(name:string){
+  return unique(all(document,'.create-wrap .card').filter(e=>all(e,':scope > .label').some(l=>txt(l)===name)),name)
+}
+export function context(account:string,g?:Guard):Omit<ClonePage,'hosts'|'at'|'selected'>{
+  check(location.pathname===CLONE,'需要进入克隆选机页面')
+  const params=new URL(location.href).searchParams
+  const source=txt(one(labeledCard('源实例:'),':scope > .value','源实例'))
+  const [sourceId,...names]=source.split(' / ')
+  check(instancePattern.test(sourceId)&&params.getAll('id').length===1&&params.get('id')===sourceId,'页面源实例身份不一致','身份')
+  check(txt(labeledCard('镜像:')).includes('以实例：'+sourceId+'的系统创建新实例'),'未核实系统盘模板','身份')
+  const disk=params.getAll('copy_data_disk')
+  check(disk.length===1&&['1',''].includes(disk[0]),'无法核实复制数据盘选项','配置')
+  const copy=disk[0]==='1'
+  const billing=txt(one(labeledCard('计费方式:'),'label[role=radio][aria-checked=true]','计费方式'))
+  const region=selected('选择地区:'),count=Number(selected('GPU数量:'))
+  check(Number.isSafeInteger(count)&&count>0,'GPU 数量未知')
+  const opts=gpuOptions(),models=opts.filter(x=>x.input.checked).map(x=>x.input.value)
+  if(g){
+    check(g.account===account&&sourceId===g.sourceId&&region===g.plan.region,'账号、源实例或地区变化','身份')
+    check(copy===g.plan.copy&&billing===g.plan.billing,'磁盘或计费选项与方案不同','配置')
+    check(params.getAll('expand_size').length===1&&params.get('expand_size')==='0','不支持带扩容的克隆配置','费用')
+    check(Date.now()<g.until,'已超过操作时限','任务')
+  }
+  return {kind:'clone',sourceId,name:names.join(' / '),copy,billing,region,count,account,models,choices:opts.map(x=>x.input.value)}
+}
+function price(cell:HTMLElement){
+  const prices=all(cell,'.price-slot .price')
+  if(prices.length!==1)return null
+  const lines=txt(prices[0]).split('\n').map(s=>s.trim()).filter(Boolean)
+  const struck=all(prices[0],'span').filter(e=>getComputedStyle(e).textDecorationLine.includes('line-through'))
+  if(lines.length!==1+struck.length||struck.some((s,i)=>txt(s)!==lines[i+1]))return null
+  const match=/^[￥¥](\d+(?:\.\d{1,2})?)\/时$/.exec(lines[0])
+  return match?money(match[1]):null
+}
+export function hostRows(c:Pick<ClonePage,'billing'|'region'>){
+  const root=one(document,'.machine-table','主机表')
+  const columns=['主机ID','算力型号/显存','空闲GPU','每GPU分配','CPU型号','硬盘','驱动/CUDA','价格(单卡)']
+  const rows=table(root,columns)
+  const mapped=rows.map(({row,cells:[machine,gpu,stock,alloc,cpuModel,disk,versions,cost]})=>{
+    const id=txt(one(machine,'.machineId','主机编号'))
+    const label=one(row,'label[role=radio]','主机单选框')
+    const radio=unique([...label.querySelectorAll<HTMLInputElement>('input[type=radio]')],'主机控件')
+    const [model,ram,...rest]=txt(gpu).split(/\n+/).map(x=>x.trim())
+    const qty=/^(\d+)\s*\/\s*(\d+)$/.exec(txt(stock))
+    check(/^[A-Za-z0-9-]+机$/.test(id)&&model&&ram&&rest.length===0&&qty&&Number(qty[1])<=Number(qty[2]),'主机编号、型号或库存结构变化')
+    const value=(s:string,re:RegExp)=>{const m=re.exec(s);return m?Number(m[1]):null}
+    const host:Host={id,gpu:model,vram:value(ram,/^(\d+(?:\.\d+)?)GB$/),free:Number(qty[1]),total:Number(qty[2]),
+      enabled:enabled(label)&&!radio.disabled,selected:radio.checked&&label.getAttribute('aria-checked')==='true',
+      region:c.region,billing:c.billing,cpu:value(compact(alloc),/CPU：(\d+)核/),memory:value(compact(alloc),/内存：(\d+)GB/),
+      cpuModel:txt(cpuModel).slice(0,100),disk:value(compact(disk),/数据盘：(\d+)GB/),expand:value(compact(disk),/可扩容：(\d+)GB/),
+      driver:compact(versions).match(/驱动：([\d.]+)/)?.[1]||'',cuda:compact(versions).match(/CUDA：([\d.]+)/)?.[1]||'',
+      cents:price(cost),at:Date.now()}
+    return {host,label}
+  })
+  check(new Set(mapped.map(x=>x.host.id)).size===mapped.length,'同一主机编号出现多次')
+  return mapped
+}
+export function readClone(account:string,g?:Guard):ClonePage {
+  const c=context(account,g)
+  check(c.billing==='按量计费','当前仅支持按量计费，不会自动切换','费用')
+  const hosts=hostRows(c).map(x=>x.host)
+  const picked=hosts.filter(x=>x.selected)
+  check(picked.length<=1,'出现多个已选主机')
+  return {...c,hosts,at:Date.now(),selected:picked[0]?.id??''}
+}
+export function summary(){
+  const details=one(document,'.desc-right','实例规格')
+  const get=(s:string)=>txt(one(unique(all(details,'.item').filter(e=>all(e,'.ins-label').some(l=>txt(l)===s)),s),'.ins-value',s+'字段'))
+  const sum=one(document,'.pay-wrap .sum','费用摘要')
+  const fee=(name:string,unit:string)=>{
+    const box=exact(sum,'.pay-mode',name).parentElement!
+    if(txt(one(box,'.unit','价格单位'))!==unit||!/^元$|^[￥¥]$/.test(txt(one(box,'.rmb','币种'))))return null
+    return money(txt(one(box,'.num','价格')))
+  }
+  const inputs=all(document,'.data-disk input[role=spinbutton]') as HTMLInputElement[]
+  check(inputs.length<=1,'无法核实扩容设置','费用')
+  return {hour:fee('配置费用：','/时'),day:fee('日常费用：','/日'),gpu:get('GPU型号'),cpu:get('CPU'),memory:get('内存'),disk:get('数据盘'),extra:inputs[0]?.value??''}
+}
