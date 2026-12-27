@@ -2,9 +2,9 @@
 
 **在 Edge 侧栏给已关机的 AutoDL 实例找同区空闲 GPU。** 可以先模拟核价，也可以等到有卡时再提醒。仅在本人授权后，才会尝试付费克隆。
 
-**[下载 Edge 扩展](https://github.com/Violet2726/autodl-watch/releases/download/v1.0.11/AutoDL-Watch-edge.zip)**　[下载源码](https://github.com/Violet2726/autodl-watch/releases/download/v1.0.11/AutoDL-Watch-source.zip)　[v1.0.11 发行说明与校验值](https://github.com/Violet2726/autodl-watch/releases/tag/v1.0.11)　[使用指南](docs/user-guide.md)
+**[下载 Edge 扩展](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-edge.zip)**　[下载源码](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-source.zip)　[使用指南](docs/user-guide.md)　[测试报告](docs/test-report.md)
 
-Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
+v1.0.11 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 
 ## 适合谁
 
@@ -12,7 +12,7 @@ Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 
 ## 第一次使用
 
-1. 解压 **`AutoDL-Watch-edge.zip`** 到固定目录。GitHub 自动生成的 Source code 压缩包需要构建。
+1. 解压 **`AutoDL-Watch-edge.zip`** 到固定目录。如果上方下载链接打不开，进入仓库的 [release 目录](https://github.com/Violet2726/autodl-watch/tree/main/release)，点同名文件，再点下载图标。
 2. 在 Edge 地址栏输入 `edge://extensions`，开启「开发人员模式」，点「加载解压缩的扩展」，选择直接包含 `manifest.json` 和 `worker.js` 的目录。
 3. 登录 AutoDL，打开[容器实例](https://www.autodl.com/console/instance/list)。安装前已打开的页面请刷新。在工具栏的「扩展」里点 **AutoDL Watch**。
 4. 选择已关机的源实例，核对完整 ID。系统盘用作模板。若数据集在数据盘，勾选「同时复制数据盘」。设置型号与卡数，点「开始模拟（仅一轮）」。
@@ -60,6 +60,6 @@ Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 | `test.cmd` | 构建、自动化测试与静态检查 |
 | `release.cmd` | 完整校验、打包、解压比对及隔离 Edge 模拟验收 |
 
-[架构](docs/architecture.md) · [网页适配](docs/research.md) · [测试报告](docs/test-report.md) · [维护指南](docs/maintenance.md#网页适配)
+[架构](docs/architecture.md) · [网页适配](docs/research.md) · [维护指南](docs/maintenance.md#网页适配)
 
 Copyright © 2026 Violet2726，按 [MIT 许可证](LICENSE) 分发。[GitHub 标志](https://brand.github.com/foundations/logo) 属于 GitHub, Inc.，仅用于链接项目仓库。各平台名称及标志归各自权利人所有。
