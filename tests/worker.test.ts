@@ -1,105 +1,667 @@
-import {scope} from '../src/authorization'
-import {test} from 'node:test'
-import {readFileSync} from 'node:fs'
-import {runInNewContext} from 'node:vm'
+import { scope } from '../src/authorization'
+import { test } from 'node:test'
+import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
 import assert from 'node:assert/strict'
-import {SITE,LIST,CLONE,type State} from '../src/domain'
-import {clone,list,plan,source} from './fixture'
+import { SITE, LIST, CLONE, CREATE_PROMPT, type State } from '../src/domain'
+import { clone, list, plan, source, host } from './fixture'
 
-test('打包工作器使用同一闹钟，拒绝其他标签和旧任务，变更只唤醒本地复核',async()=>{
-  type Msg={op:string;channel:string;job?:string;input?:unknown;due?:number}
-  type Sender={tab?:{id:number};url:string;id:string;frameId:number}
-  type Result={ok?:boolean;message?:string}
-  type Listener=(msg:Msg,sender:Sender,reply:(r:Result)=>void)=>boolean|undefined
-  let receive!:Listener
-  const alarms=new Map<string,{scheduledTime:number}>()
-  const actions:string[]=[]
-  let free=0,armed=0
-  let activeTab=2
-  const testURL='chrome-extension://test/panel.html'
-  let state:State={presets:[],logs:[],revision:1,bind:{tab:2,at:100,page:clone}}
-  const ignore=async()=>{}
-  const stub={addListener:()=>{}}
-  const chrome={
-    sidePanel:{setPanelBehavior:ignore},
-    action:{setBadgeText:ignore,setBadgeBackgroundColor:ignore},
-    alarms:{onAlarm:stub,clear:async (id:string)=>alarms.delete(id),get:async(id:string)=>alarms.get(id),
-      create:async(id:string,o:{when?:number})=>{alarms.set(id,{scheduledTime:o.when??Date.now()+120000})}},
-    storage:{local:{setAccessLevel:ignore,get:async()=>({state:structuredClone(state)}),
-      set:async(o:{state:State})=>{state=structuredClone(o.state)}}},
-    runtime:{id:'test',getURL:()=>testURL,onInstalled:stub,onStartup:stub,
-      onMessage:{addListener:(cb:Listener)=>{receive=cb}},sendMessage:async()=>true},
-    offscreen:{hasDocument:async()=>true},notifications:{create:ignore},
-    tabs:{
-      query:async(q:{active?:boolean})=>q.active?[{id:activeTab,url:SITE+(activeTab===2?CLONE:LIST)}]:[{id:1,url:SITE+LIST}],
-      get:async(id:number)=>({id,url:SITE+(id===1?LIST:CLONE),active:id===2,status:'complete'}),
-      reload:async()=>actions.push('reload'),
-      sendMessage:async(id:number,m:Msg)=>{
-        actions.push(m.op)
-        if(m.op==='confirmOnce'){
-          assert.equal(state.job?.phase,'CONFIRMING')
-          assert.ok(state.job?.attempted)
+type Msg = {
+  op: string
+  channel: string
+  job?: string
+  input?: unknown
+  due?: number
+  turn?: number
+  revision?: number
+}
+type Sender = {
+  tab?: { id: number }
+  url: string
+  id: string
+  frameId: number
+  documentId?: string
+  documentLifecycle?: string
+}
+type Result = { ok?: boolean; message?: string }
+type Listener = (msg: Msg, sender: Sender, reply: (r: Result) => void) => boolean | undefined
+const target = { ...source, id: 'testtarget-87654321', machine: host.id, status: '运行中' }
+const code = readFileSync('dist/worker.js', 'utf8')
+
+function worker() {
+  let receive!: Listener
+  const alarms = new Map<string, { scheduledTime: number }>()
+  type Update = (id: number, info: { status: string }) => void
+  const updates = new Set<Update>()
+  const actions: string[] = []
+  const targets: [string, number, string | undefined][] = []
+  const env = {
+    tab: 2,
+    pageOffset: 0,
+    free: 0,
+    armed: 0,
+    list: structuredClone(list),
+    session: true,
+    failWrite: false,
+    offline: false,
+    hold: false,
+    loading: false,
+    deferLoad: false,
+    documentId: undefined as string | undefined
+  }
+  const testURL = 'chrome-extension://test/panel.html'
+  let state: State = { presets: [], logs: [], revision: 1, bind: { tab: 2, at: 100, page: clone } }
+  const ignore = async () => {}
+  const stub = { addListener: () => {} }
+  let reached!: () => void, unblock!: () => void
+  const selecting = new Promise<void>((r) => {
+    reached = r
+  })
+  const block = new Promise<void>((r) => {
+    unblock = r
+  })
+  const chrome = {
+    sidePanel: { setPanelBehavior: ignore },
+    action: { setBadgeText: ignore, setBadgeBackgroundColor: ignore },
+    alarms: {
+      onAlarm: stub,
+      clear: async (id: string) => alarms.delete(id),
+      get: async (id: string) => alarms.get(id),
+      create: async (id: string, o: { when?: number }) => {
+        alarms.set(id, { scheduledTime: o.when ?? Date.now() + 120000 })
+      }
+    },
+    storage: {
+      session: {
+        get: async () => ({ active: env.session }),
+        set: async () => {
+          env.session = true
         }
-        if(m.op==='listen')armed=m.due!
-        if(m.op==='listen'||m.op==='unlisten')return true
-        const p=structuredClone(clone)
-        p.hosts[0].free=free;p.hosts[0].at=Date.now()
-        return {ok:true,page:id===1?list:p}
+      },
+      local: {
+        setAccessLevel: ignore,
+        get: async () => ({ state: structuredClone(state) }),
+        set: async (o: { state: State }) => {
+          if (env.failWrite && o.state.job?.phase === 'CONFIRMING') throw new Error('storage full')
+          state = structuredClone(o.state)
+        }
+      }
+    },
+    runtime: {
+      id: 'test',
+      getURL: () => testURL,
+      onInstalled: stub,
+      onStartup: stub,
+      onMessage: {
+        addListener: (cb: Listener) => {
+          receive = cb
+        }
+      },
+      sendMessage: async () => true
+    },
+    offscreen: { hasDocument: async () => true },
+    notifications: { create: ignore },
+    tabs: {
+      query: async (q: { active?: boolean }) =>
+        q.active
+          ? [
+              {
+                id: env.tab,
+                url: SITE + (env.tab === 2 ? CLONE : LIST)
+              }
+            ]
+          : [{ id: 1, url: SITE + LIST }],
+      get: async (id: number) => ({
+        id,
+        url: SITE + (id === 2 ? CLONE : LIST),
+        active: id === env.tab,
+        status: id === 2 && env.loading ? 'loading' : 'complete'
+      }),
+      create: async () => {
+        actions.push('openList')
+        return { id: 8 }
+      },
+      onUpdated: {
+        addListener: (update: Update) => updates.add(update),
+        removeListener: (update: Update) => updates.delete(update)
+      },
+      reload: async (id: number) => {
+        actions.push('reload')
+        env.loading = env.deferLoad
+        for (const update of updates) {
+          update(id, { status: 'loading' })
+          if (!env.loading) update(id, { status: 'complete' })
+        }
+      },
+      sendMessage: async (id: number, m: Msg, opts: { documentId?: string }) => {
+        actions.push(m.op)
+        targets.push([m.op, id, opts.documentId])
+        if (m.op === 'cancel') {
+          unblock()
+          return true
+        }
+        if (m.op === 'select' && env.hold) {
+          reached()
+          await block
+        }
+        if (m.op === 'confirmOnce') {
+          assert.equal(state.job?.phase, 'CONFIRMING')
+          assert.ok(state.job?.attempted)
+          if (env.offline) throw new Error('connection closed')
+        }
+        if (m.op === 'listen') env.armed = m.due!
+        if (m.op === 'listen' || m.op === 'unlisten') return true
+        const p = structuredClone(clone)
+        p.hosts[0].free = env.free
+        p.hosts[0].at = p.at = Date.now() + env.pageOffset
+        return { ok: true, page: id === 2 ? p : structuredClone(env.list) }
       }
     }
   }
-  runInNewContext(readFileSync('dist/worker.js','utf8'),{chrome,structuredClone,crypto,URL,Date,setTimeout,clearTimeout,console})
-  const send=async(op:string,input?:unknown,tab?:number,job=state.job?.id)=>new Promise<Result>(resolve=>{
-    const m:Msg={op,input,job,due:typeof input==='number'?input:undefined,channel:tab?'watch-stock':'watch-panel'}
-    if(!receive(m,{frameId:0,tab:tab?{id:tab}:undefined,url:tab?SITE+CLONE:testURL,id:'test'},resolve))resolve({})
-  })
-  assert.ok((await send('autoScan')).ok)
-  assert.equal(state.bind?.page.kind,'clone')
-  assert.deepEqual(state.catalogs?.[0].choices,plan.models)
-  assert.deepEqual(actions,['scanReady'])
-  const request={tab:2,at:state.bind!.at,mode:'once',plan,permission:true,sourceId:source.id}
-  const grant={issued:Date.now(),platformAllowed:true,acceptPlatformRate:true,scope:scope(list.account,source.id,plan,true)}
-  assert.equal((await send('start',request)).ok,false)
-  assert.equal((await send('start',{...request,authorization:{...grant,platformAllowed:false}})).ok,false)
-  assert.equal((await send('start',{...request,authorization:grant,plan:{...plan,count:1}})).ok,false)
-  const res=await send('start',{...request,authorization:grant})
-  assert.ok(res.ok,res.message)
-  assert.equal(state.job!.phase,'MONITORING')
-  assert.equal(actions.at(-1),'listen')
-  const deadline=alarms.get('watch-next')
-  assert.equal(armed,state.job!.next)
-  assert.equal(armed-state.job!.last,1000)
-  assert.ok(deadline&&deadline.scheduledTime>armed)
-  const n=actions.length
-  activeTab=1
+  const restart = () =>
+    runInNewContext(code, {
+      chrome,
+      structuredClone,
+      crypto,
+      URL,
+      Date,
+      clearTimeout,
+      console,
+      setTimeout: (fn: () => void, delay: number) => setTimeout(fn, delay).unref()
+    })
+  restart()
+  function send(
+    op: string,
+    input?: unknown,
+    tab?: number,
+    job = state.job?.id,
+    turn = state.job?.checks,
+    revision = state.revision
+  ) {
+    return new Promise<Result>((resolve) => {
+      const m: Msg = {
+        op,
+        input,
+        job,
+        turn,
+        revision,
+        due: typeof input === 'number' ? input : undefined,
+        channel: tab ? 'watch-stock' : 'watch-panel'
+      }
+      if (
+        !receive(
+          m,
+          {
+            frameId: 0,
+            tab: tab ? { id: tab } : undefined,
+            url: tab ? SITE + CLONE : testURL,
+            id: 'test',
+            documentId: tab ? env.documentId : undefined
+          },
+          resolve
+        )
+      )
+        resolve({})
+    })
+  }
+  function request() {
+    const authorization = {
+      issued: Date.now(),
+      platformAllowed: true,
+      acceptPlatformRate: true,
+      scope: scope(list.account, source.id, plan, true)
+    }
+    return { tab: 2, at: state.bind!.at, mode: 'once', plan, permission: true, sourceId: source.id, authorization }
+  }
+  const start = () => send('start', request())
+  const paid = () => actions.filter((a) => a === 'confirmOnce').length
+  return {
+    send,
+    env,
+    restart,
+    actions,
+    alarms,
+    request,
+    start,
+    paid,
+    selecting,
+    targets,
+    updates,
+    loaded(fields: Partial<Sender> = {}) {
+      let accepted = false
+      receive(
+        { op: 'loaded', channel: 'watch-stock' },
+        {
+          id: 'test',
+          tab: { id: 2 },
+          frameId: 0,
+          url: SITE + CLONE,
+          documentId: 'new',
+          documentLifecycle: 'active',
+          ...fields
+        },
+        () => {
+          accepted = true
+        }
+      )
+      return accepted
+    },
+    complete() {
+      env.loading = false
+      for (const update of updates) update(2, { status: 'complete' })
+    },
+    get state() {
+      return state
+    }
+  }
+}
+
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
+test('新文档可在整页完成前恢复筛选，必须等加载结束并重读，再向同一文档提交', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  const w = worker()
+  w.env.documentId = 'old'
+  w.env.deferLoad = true
+  await w.start()
+  t.mock.timers.tick(1000)
+  const pending = w.send('due', w.env.armed, 2)
+  await flush()
+  assert.equal(w.actions.at(-1), 'reload')
+  for (const invalid of [
+    { documentId: 'old' },
+    { documentId: undefined },
+    { tab: { id: 7 } },
+    { url: SITE + CLONE + '?x=1' },
+    { frameId: 8 },
+    { id: 'other' },
+    { documentLifecycle: 'prerender' }
+  ])
+    assert.equal(w.loaded(invalid), false)
+  await flush()
+  assert.equal(w.actions.at(-1), 'reload')
+  w.env.free = 2
+  assert.equal(w.loaded(), true)
+  await flush()
+  assert.deepEqual(w.targets.at(-1), ['configure', 2, 'new'])
+  assert.equal(w.paid(), 0)
+  assert.equal(w.updates.size, 1)
+  w.complete()
+  await pending
+  assert.equal(w.updates.size, 0)
+  assert.equal(w.paid(), 1)
+  assert.deepEqual(
+    w.targets.filter((x) => x[2]).map((x) => x[0]),
+    ['configure', 'inspect', 'select', 'confirmOnce']
+  )
+  assert.ok(w.targets.every(([, tab, doc]) => !doc || (tab === 2 && doc === 'new')))
+  assert.equal(w.loaded(), false)
+})
+test('完整加载前出现的库存已经消失，拒绝使用提前返回的旧行', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  const w = worker()
+  w.env.documentId = 'old'
+  w.env.deferLoad = true
+  await w.start()
+  t.mock.timers.tick(1000)
+  const pending = w.send('due', w.env.armed, 2)
+  await flush()
+  w.env.free = 2
+  assert.equal(w.loaded(), true)
+  await flush()
+  w.env.free = 0
+  w.complete()
+  t.mock.timers.tick(250)
+  await pending
+  assert.equal(w.state.job?.phase, 'MONITORING')
+  assert.equal(w.state.job?.checks, 2)
+  assert.ok(!w.actions.includes('select'))
+  assert.equal(w.paid(), 0)
+})
+test('提前恢复筛选后收到停止，立即结束等待，不再复读或创建', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  const w = worker()
+  w.env.documentId = 'old'
+  w.env.deferLoad = true
+  await w.start()
+  t.mock.timers.tick(1000)
+  const attempt = w.send('due', w.env.armed, 2)
+  await flush()
+  w.env.free = 2
+  assert.equal(w.loaded(), true)
+  await flush()
+  assert.equal(w.actions.at(-1), 'configure')
+  const stopped = w.send('stop')
+  t.mock.timers.tick(250)
+  await Promise.all([attempt, stopped])
+  w.complete()
+  await flush()
+  assert.equal(w.state.job?.phase, 'STOPPED')
+  assert.equal(w.updates.size, 0)
+  assert.ok(!w.actions.includes('inspect'))
+  assert.equal(w.paid(), 0)
+})
+test('无文档标识时回到整页完成事件，加载超时清理监听、只退避不付费', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  for (const timeout of [false, true]) {
+    const w = worker()
+    w.env.deferLoad = true
+    await w.start()
+    t.mock.timers.tick(1000)
+    const attempt = w.send('due', w.env.armed, 2)
+    await flush()
+    assert.equal(w.loaded(), false)
+    assert.equal(w.actions.at(-1), 'reload')
+    if (timeout) t.mock.timers.tick(15000)
+    else w.complete()
+    await attempt
+    assert.equal(w.state.job?.phase, timeout ? 'BACKOFF' : 'MONITORING')
+    assert.equal(w.updates.size, 0)
+    assert.ok(w.targets.every(([, , doc]) => !doc))
+    assert.equal(w.paid(), 0)
+    await w.send('stop')
+  }
+})
+
+test('已释放实例由本人确认成功，不猜 ID，不重发，不要求列表仍有这台实例', async () => {
+  const w = worker()
+  w.env.free = 2
+  await w.start()
+  const j = w.state.job!
+  const revision = w.state.revision
+  assert.equal((await w.send('review', '已核实抢到', undefined, 'other')).ok, false)
+  assert.equal((await w.send('review', '已核实抢到', undefined, j.id, undefined, revision)).ok, false)
+  assert.equal(w.state.job?.phase, 'VERIFYING')
+  assert.equal((await w.send('review', '已核实抢到')).ok, true)
+  w.restart()
+  await w.send('changed', null, 2)
+  assert.equal(w.state.job?.phase, 'RECORDED')
+  assert.equal(w.state.job?.result?.id, undefined)
+  assert.equal(w.state.job?.attempted, j.attempted)
+  assert.equal((await w.send('review', '已核实抢到')).ok, false)
+  assert.equal(w.paid(), 1)
+})
+test('核对期间可配置下一次任务，但未确认前新授权不能覆盖交易', async () => {
+  const w = worker()
+  w.env.free = 2
+  await w.start()
+  const j = structuredClone(w.state.job!)
+  assert.equal((await w.send('settings', { minutes: 7, failures: 2, interval: 0.5 })).ok, true)
+  assert.equal((await w.send('presets', [{ name: '下次', plan }])).ok, true)
+  assert.equal((await w.start()).ok, false)
+  assert.deepEqual(w.state.job, j)
+  await w.send('review', '已核实抢到')
+  w.env.free = 0
+  assert.equal((await w.start()).ok, true)
+  assert.notEqual(w.state.job?.id, j.id)
+  assert.equal(w.paid(), 1)
+})
+test('待核对期间可运行模拟或提醒，重启及停止后仍保留上次待核对订单', async () => {
+  for (const mode of ['simulate', 'watch']) {
+    const w = worker()
+    w.env.free = 2
+    await w.start()
+    const old = structuredClone(w.state.job)
+    const r = { ...w.request(), authorization: undefined, mode }
+    assert.equal((await w.send('start', r)).ok, true)
+    assert.equal(w.state.job?.phase, 'READY')
+    assert.deepEqual(w.state.pendingOrder, old)
+    w.restart()
+    assert.equal((await w.start()).ok, false)
+    assert.equal((await w.send('forget')).ok, false)
+    assert.equal((await w.send('stop')).ok, true)
+    assert.deepEqual(w.state.job, old)
+    assert.equal(w.state.pendingOrder, undefined)
+    assert.equal(w.paid(), 1)
+  }
+})
+test('生产后台拒绝未授权、错误来源及重复的启动意图，第一次提交前已锁定', async () => {
+  const w = worker()
+  await w.send('autoScan')
+  assert.deepEqual(w.state.catalogs?.[0].choices, plan.models)
+  assert.deepEqual(w.actions, ['scanReady'])
+  const r = w.request()
+  for (const bad of [
+    null,
+    { ...r, authorization: undefined },
+    {
+      ...r,
+      authorization: { ...r.authorization, scope: r.authorization.scope.replace(CREATE_PROMPT, '只点击创建') }
+    },
+    { ...r, authorization: { ...r.authorization, platformAllowed: false } },
+    { ...r, plan: { ...plan, count: 1 } },
+    { ...r, sourceId: target.id }
+  ]) {
+    assert.equal((await w.send('start', bad)).ok, false)
+  }
+  w.env.free = 2
+  const before = w.state.revision
+  const results = await Promise.all([w.start(), w.start()])
+  assert.deepEqual(
+    results.map((x) => x.ok),
+    [true, false]
+  )
+  assert.equal(w.paid(), 1)
+  assert.equal(w.state.job?.phase, 'VERIFYING')
+  assert.equal(w.alarms.size, 0)
+  for (const op of ['start', 'stop', 'pause', 'forget', 'resume']) assert.equal((await w.send(op, r)).ok, false)
+  assert.equal((await w.send('start', r, undefined, undefined, undefined, before)).ok, false)
+  assert.equal(w.paid(), 1)
+})
+
+test('网页时间领先 1 毫秒，首次无卡只检查一轮时正常结束，持续等待时继续监听', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100000 })
+  for (const wait of [false, true]) {
+    const w = worker()
+    w.env.pageOffset = 1
+    const r = w.request()
+    r.permission = wait
+    r.authorization.scope = scope(list.account, source.id, plan, wait)
+    assert.ok((await w.send('start', r)).ok)
+    const j = w.state.job!
+    assert.equal(j.phase, wait ? 'MONITORING' : 'STOPPED', j.reason)
+    assert.equal(j.errors, 0)
+    assert.equal(j.checks, 1)
+    assert.equal(w.paid(), 0)
+    if (wait) {
+      w.env.free = 2
+      await w.send('changed', null, 2)
+      assert.equal(w.state.job?.phase, 'VERIFYING')
+      assert.equal(w.state.job?.picked?.at, Date.now())
+      assert.equal(w.paid(), 1)
+    }
+  }
+})
+test('持续抢一台时多轮缺货继续刷新，首次有货才提交，结束后忽略到期消息', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100000 })
+  const w = worker()
+  assert.ok((await w.start()).ok)
+  for (let round = 1; round <= 4; round++) {
+    const j = w.state.job!
+    assert.equal(j.phase, 'MONITORING')
+    assert.equal(j.checks, round)
+    assert.match(j.reason, /暂无足够的空闲卡。继续等卡/)
+    assert.equal(w.state.logs.filter((x) => x.message.includes('继续等卡')).length, 1)
+    assert.equal(j.errors, 0)
+    assert.equal(w.paid(), 0)
+    assert.equal(w.env.armed, Date.now() + 1000)
+    if (round === 4) w.env.free = 2
+    t.mock.timers.tick(1000)
+    await w.send('due', w.env.armed, 2)
+  }
+  assert.equal(w.state.job?.phase, 'VERIFYING')
+  await w.send('due', w.env.armed, 2)
+  // 第四次到期时页面已出现候选，直接复核这台，不能刷掉。
+  assert.equal(w.actions.filter((x) => x === 'reload').length, 3)
+  assert.equal(w.paid(), 1)
+})
+test('页面到期信号提前 1 毫秒或丢失时按原期限补查，两个来源不能双刷', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  const w = worker()
+  await w.start()
+  const due = w.env.armed
+  t.mock.timers.tick(999)
+  await w.send('due', due, 2)
+  assert.equal(w.state.job?.checks, 1)
+  t.mock.timers.tick(251)
+  await w.send('autoScan')
+  assert.equal(w.state.job?.checks, 2)
+  await w.send('due', due, 2)
+  assert.equal(w.actions.filter((a) => a === 'reload').length, 1)
+  t.mock.timers.tick(1250)
+  await w.send('autoScan')
+  assert.equal(w.state.job?.checks, 3)
+  assert.equal(w.paid(), 0)
+  await w.send('pause')
+  t.mock.timers.tick(60000)
+  await w.send('autoScan')
+  assert.equal(w.state.job?.phase, 'PAUSED')
+  assert.equal(w.actions.filter((a) => a === 'reload').length, 2)
+})
+test('暂时加载异常按退避时间重试，恢复后首次有卡仅发送一次提交', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  const w = worker()
+  await w.start()
+  w.env.pageOffset = -26000
+  await w.send('changed', null, 2)
+  assert.equal(w.state.job?.phase, 'BACKOFF')
+  w.env.pageOffset = 0
+  w.env.free = 2
+  t.mock.timers.tick(1999)
+  await w.send('autoScan')
+  assert.equal(w.paid(), 0)
+  t.mock.timers.tick(1)
+  await w.send('autoScan')
+  assert.equal(w.paid(), 1)
+  t.mock.timers.tick(30000)
+  await w.send('changed', null, 2)
+  assert.equal(w.paid(), 1)
+})
+test('仅当前任务的当前轮次和目标标签可唤醒，不改动刷新截止时间', async () => {
+  const w = worker()
+  assert.ok((await w.start()).ok)
+  const { env, send, actions } = w
+  assert.equal(actions.at(-1), 'listen')
+  const deadline = w.alarms.get('watch-next')
+  assert.equal(env.armed, w.state.job?.next)
+  assert.equal(env.armed - w.state.job!.last, 1000)
+  assert.ok(deadline && deadline.scheduledTime > env.armed)
+  const n = actions.length
+  env.tab = 1
   await send('autoScan')
-  assert.equal(state.bind?.tab,2)
-  activeTab=2
-  await send('due',armed,2)
-  await send('due',armed-10000,2)
-  await send('changed',null,3)
-  await send('changed',null,2,'earlier')
-  assert.equal(actions.length,n)
-  free=1;await send('changed',null,2)
-  assert.equal(alarms.get('watch-next'),deadline)
-  free=2;await send('changed',null,2)
-  assert.equal(state.job!.phase,'VERIFYING')
-  assert.equal(alarms.size,0);assert.equal(actions.at(-1),'unlisten')
+  env.tab = 2
+  assert.equal(w.state.bind?.tab, 2)
+  await send('due', env.armed - 10000, 2)
+  await send('changed', null, 3)
+  await send('changed', null, 2, 'earlier')
+  await send('changed', null, 2, w.state.job?.id, 0)
+  assert.equal(actions.length, n)
+  env.free = 1
+  await Promise.all([send('changed', null, 2), send('changed', null, 2)])
+  assert.equal(w.state.job?.checks, 2)
+  assert.equal(w.alarms.get('watch-next'), deadline)
+  env.free = 2
+  await Promise.all([send('changed', null, 2), send('changed', null, 2)])
   assert.ok(!actions.includes('reload'))
-  assert.equal(actions.filter(a=>a==='confirmOnce').length,1)
-  await send('confirmOnce',state.job!.id)
-  assert.equal(state.job!.phase,'VERIFYING')
-  const legacy={...plan,sort:'price',whole:1000,allow:['T1']}
-  state.presets=[{name:'old',plan:legacy}]
-  state.job!.plan=legacy
-  const savedId=state.job!.id
-  runInNewContext(readFileSync('dist/worker.js','utf8'),{chrome,structuredClone,crypto,URL,Date,setTimeout,clearTimeout,console})
-  await send('confirmOnce',savedId)
-  assert.equal(state.job!.phase,'VERIFYING')
-  assert.deepEqual(state.presets[0].plan,plan)
-  assert.deepEqual(state.job!.plan,plan)
-  await send('changed',null,2)
-  await send('confirmOnce',state.job!.id)
-  assert.equal(actions.filter(x=>x==='confirmOnce').length,1)
-  assert.equal(state.job!.phase,'VERIFYING')
+  assert.equal(w.paid(), 1)
+})
+test('确认期间进程中断、网页断线或锁写入失败均不重放', async () => {
+  for (const fault of ['offline', 'failWrite', 'crash'] as const) {
+    const w = worker()
+    w.env.free = 2
+    if (fault !== 'crash') w.env[fault] = true
+    await w.start()
+    if (fault === 'crash') w.state.job!.phase = 'CONFIRMING'
+    w.restart()
+    await w.send('changed', null, 2)
+    assert.equal(w.state.job?.phase, 'VERIFYING')
+    for (const op of ['start', 'stop', 'forget', 'resume']) assert.equal((await w.send(op, w.request())).ok, false)
+    assert.equal(w.paid(), fault === 'failWrite' ? 0 : 1)
+  }
+})
+test('恢复后允许同账号新标签核对唯一 ID，不把多条新增记录或不同账号误记为成功', async () => {
+  const w = worker()
+  w.env.free = 2
+  await w.start()
+  w.restart()
+  w.env.tab = 7
+  w.env.list.account = 'b'.repeat(64)
+  assert.equal((await w.send('scan')).ok, false)
+  w.env.list.account = list.account
+  w.env.list.sources.push(target, { ...source, id: 'anotherttt-87654321' })
+  await w.send('autoScan')
+  assert.equal((await w.send('review', target.id)).ok, false)
+  w.env.list.sources.pop()
+  await w.send('autoScan')
+  assert.equal((await w.send('review', target.id, undefined, 'other')).ok, false)
+  assert.equal((await w.send('review', target.id)).ok, true)
+  assert.equal(w.state.job?.result?.id, target.id)
+  assert.equal(w.state.job?.phase, 'RECORDED')
+  await w.send('changed', null, 2)
+  assert.equal(w.paid(), 1)
+})
+test('确认失败要求本任务读取及新列表复查，同毫秒操作不混用旧快照或授权', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100000 })
+  const w = worker()
+  w.env.free = 2
+  const r = w.request(),
+    revision = w.state.revision
+  await w.start()
+  assert.equal((await w.send('review', '确认失败')).ok, false)
+  w.env.tab = 1
+  await w.send('scan')
+  assert.equal(w.state.bind?.reviewFor, w.state.job?.id)
+  assert.equal(w.state.bind?.at, w.state.job?.attempted)
+  w.env.list.sources.push(target)
+  assert.equal((await w.send('review', '确认失败')).ok, false)
+  assert.equal(w.state.job?.phase, 'VERIFYING')
+  w.env.list.sources.pop()
+  assert.equal((await w.send('review', '确认失败')).ok, true)
+  assert.equal(w.state.job?.phase, 'REJECTED')
+  assert.equal(w.actions.filter((x) => x === 'openList').length, 2)
+  assert.equal((await w.send('start', r, undefined, undefined, undefined, revision)).ok, false)
+  assert.equal(w.paid(), 1)
+})
+test('选机中可立即暂停，过期的停止消息不能中断其他任务', async () => {
+  const w = worker()
+  w.env.hold = true
+  w.env.free = 2
+  const start = w.start()
+  await w.selecting
+  await Promise.all([start, w.send('pause')])
+  assert.equal(w.state.job?.phase, 'PAUSED')
+  assert.equal(w.paid(), 0)
+  assert.equal((await w.send('stop', null, undefined, 'other')).ok, false)
+  await w.send('stop')
+  assert.equal(w.state.job?.phase, 'STOPPED')
+  await w.send('changed', null, 2)
+  assert.equal(w.paid(), 0)
+})
+test('空闲回收重新监听，浏览器重启暂停，失效的页面回复不能提交', async () => {
+  const w = worker()
+  await w.start()
+  w.restart()
+  await w.send('autoScan')
+  assert.equal(w.state.job?.phase, 'MONITORING')
+  assert.ok(w.actions.filter((x) => x === 'listen').length >= 2)
+  w.env.session = false
+  w.restart()
+  await w.send('changed', null, 2)
+  assert.equal(w.state.job?.phase, 'PAUSED')
+  w.env.free = NaN
+  await w.send('resume')
+  assert.equal(w.state.job?.phase, 'PAUSED')
+  assert.match(w.state.job!.reason, /回复格式/)
+  assert.equal(w.paid(), 0)
+})
+test('默认运行设置与预设由后台校验后写入，拒绝过期覆盖', async () => {
+  const w = worker()
+  const settings = { interval: 0.5, failures: 3, minutes: 12 }
+  await w.send('settings', settings)
+  await w.send('presets', [{ plan, name: '训练' }])
+  assert.deepEqual(w.state.settings, settings)
+  const result = await w.send('presets', [], undefined, undefined, undefined, 1)
+  assert.equal(result.ok, false)
+  assert.deepEqual(w.state.presets, [{ plan, name: '训练' }])
+  await w.send('settings', null)
+  assert.equal(w.state.settings, undefined)
 })

@@ -19,7 +19,10 @@
         void ctx.close();
         reply(true);
       };
-    }).catch(() => reply(false));
+    }).catch(() => {
+      void ctx.close();
+      reply(false);
+    });
     return true;
   });
 })();

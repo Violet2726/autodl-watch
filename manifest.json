@@ -1,14 +1,14 @@
 {
   "manifest_version": 3,
   "name": "AutoDL 选机助手",
-  "version": "0.5.0",
-  "description": "自动读取 AutoDL 页面 GPU 型号。单次抢卡启动前授权，匹配后尝试付费创建一次，仅自动通过已核实的 Ada 兼容提示。",
+  "version": "1.0.7",
+  "description": "在 AutoDL 克隆页按网页顺序匹配主机。支持模拟检查、监控提醒和授权后单次创建，结果不明时锁定核对。",
   "permissions": ["storage", "alarms", "sidePanel", "notifications", "offscreen"],
   "host_permissions": ["https://www.autodl.com/*"],
   "content_scripts": [{
     "matches": ["https://www.autodl.com/*"],
     "js": ["content.js"],
-    "run_at": "document_idle"
+    "run_at": "document_end"
   }],
   "background": { "service_worker": "worker.js" },
   "side_panel": { "default_path": "panel.html" },

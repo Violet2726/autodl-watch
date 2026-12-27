@@ -1,98 +1,397 @@
-import {test} from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import {readFileSync} from 'node:fs'
-import {JSDOM} from 'jsdom'
-import {clone,list,source} from './fixture'
-import type {State} from '../src/domain'
-test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁止自动创建',async()=>{
-  const w=new JSDOM(readFileSync('dist/panel.html','utf8'),{runScripts:'outside-only',url:'https://extension.invalid/'}).window
-  let onChange!:(changes:object,area:string)=>void
-  const sent:unknown[]=[]
-  const state:State={logs:[],revision:1,presets:[],bind:{at:10000,tab:2,page:list}}
-  let saved:unknown
-  Object.assign(w,{chrome:{storage:{local:{get:async()=>({state}),set:async(data:unknown)=>{saved=data},remove:async()=>{saved=undefined}},onChanged:{addListener:(f:typeof onChange)=>{onChange=f}}},runtime:{sendMessage:async(m:unknown)=>{sent.push(m);return{ok:true}}}}})
-  try{
-    w.eval(readFileSync('dist/panel.js','utf8'))
-    await new Promise<void>(r=>setTimeout(r,15))
-    const node=(id:string)=>w.document.getElementById(id) as HTMLInputElement
-    assert.equal(w.document.querySelector('#modes .active')?.textContent,'模拟检查')
-    assert.ok(!w.document.querySelector('[data-mode=auto]'))
-    assert.equal(node('confirmOnce'),null)
-    assert.equal(node('interval').value,'1')
-    assert.equal(node('cuda').value,'13.0')
+import { readFileSync } from 'node:fs'
+import { JSDOM } from 'jsdom'
+import { clone, list, source, plan, host } from './fixture'
+import type { State, Job } from '../src/domain'
+test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁止自动创建', async () => {
+  const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), {
+    runScripts: 'outside-only',
+    url: 'https://extension.invalid/'
+  }).window
+  let onChange!: (changes: object, area: string) => void
+  const sent: unknown[] = []
+  const state: State = { logs: [], revision: 1, presets: [], bind: { at: 10000, tab: 2, page: list } }
+  Object.assign(w, {
+    chrome: {
+      storage: {
+        local: { get: async () => ({ state }) },
+        onChanged: {
+          addListener: (f: typeof onChange) => {
+            onChange = f
+          }
+        }
+      },
+      runtime: {
+        getManifest: () => ({ version: '1.0.7' }),
+        sendMessage: async (m: unknown) => {
+          sent.push(m)
+          return { ok: true }
+        }
+      }
+    }
+  })
+  try {
+    w.eval(readFileSync('dist/panel.js', 'utf8'))
+    await new Promise<void>((r) => setTimeout(r, 15))
+    const node = (id: string) => w.document.getElementById(id) as HTMLInputElement
+    assert.equal(w.document.querySelector('#modes .active')?.textContent, '模拟检查')
+    assert.equal(node('confirmOnce'), null)
+    assert.equal(node('interval').value, '1')
+    assert.equal(node('cuda').value, '13.0')
     w.document.querySelector<HTMLButtonElement>('[data-mode=once]')!.click()
-    assert.ok(!node('consent').hidden)
+    assert.ok(node('consent').hidden && !node('waitChoice').hidden)
     assert.ok(!node('authorization').hidden)
-    assert.equal(node('payConsent').checked,false)
-    assert.equal(node('start').disabled,true)
-    node('payConsent').click();node('start').click()
-    assert.equal(sent.length,0)
-    node('permission').checked=true;node('interval').value='45'
-    node('interval').dispatchEvent(new w.Event('input',{bubbles:true}))
-    assert.equal(node('permission').checked,false)
-    node('interval').value='0.5';node('minutes').value='19';node('failures').value='3'
-    node('saveRun').click();await new Promise<void>(r=>setTimeout(r,5))
-    assert.deepEqual(JSON.parse(JSON.stringify(saved)),{runDefaults:{interval:0.5,minutes:19,failures:3}})
-    node('fast').click();await new Promise<void>(r=>setTimeout(r,5));assert.equal(node('interval').value,'1')
+    assert.match(node('authorization').textContent!, /不判断弹框正文直接点「继续」.*费用提示/)
+    assert.ok(node('untilStock').checked)
+    assert.match(node('scope').textContent!, /持续等卡，最长 120 分钟/)
+    assert.match(node('grantText').textContent!, /每 1 秒监测/)
+    assert.match(node('start').textContent!, /持续等卡/)
+    assert.equal(node('payConsent').checked, false)
+    assert.equal(node('start').disabled, true)
+    node('payConsent').click()
+    node('start').click()
+    assert.equal(sent.length, 0)
+    node('oneRound').click()
+    assert.match(node('scope').textContent!, /只检查一轮/)
+    assert.doesNotMatch(node('grantText').textContent!, /监测/)
+    assert.match(node('start').textContent!, /只查一轮/)
+    assert.ok(!node('payConsent').checked && node('start').disabled)
+    node('untilStock').click()
+    node('interval').value = '45'
+    node('interval').dispatchEvent(new w.Event('input', { bubbles: true }))
+    assert.equal(node('permission').checked, false)
+    assert.match(node('scope').textContent!, /持续等卡/)
+    assert.match(node('grantText').textContent!, /每 45 秒监测/)
+    assert.ok(!node('payConsent').checked && node('start').disabled)
+    node('interval').value = '0.5'
+    node('minutes').value = '19'
+    node('failures').value = '3'
+    node('saveRun').click()
+    await new Promise<void>((r) => setTimeout(r, 5))
+    assert.deepEqual(JSON.parse(JSON.stringify(sent.pop())), {
+      channel: 'watch-panel',
+      op: 'settings',
+      revision: 1,
+      input: { interval: 0.5, minutes: 19, failures: 3 }
+    })
+    node('fast').click()
+    await new Promise<void>((r) => setTimeout(r, 5))
+    assert.equal(node('interval').value, '1')
+    sent.pop()
+    w.document.querySelector<HTMLButtonElement>('[data-mode=watch]')!.click()
+    assert.ok(node('waitChoice').hidden && !node('consent').hidden && node('start').disabled)
+    node('permission').click()
+    assert.ok(!node('start').disabled)
     w.document.querySelector<HTMLButtonElement>('[data-mode=simulate]')!.click()
-    assert.equal(node('source').value,source.id)
-    assert.equal(node('region').value,source.region)
-    for(const id of ['card','whole','sort','order','minCpu','minRam','minDisk','allow','deny','target'])
-      assert.equal(w.document.getElementById(id),null)
+    assert.ok(!node('permission').checked)
+    assert.match(node('start').textContent!, /仅一轮/)
+    assert.equal(node('source').value, source.id)
+    assert.equal(node('region').value, source.region)
     assert.ok(node('minExpand'))
     node('start').click()
-    await new Promise<void>(r=>setTimeout(r,15))
-    assert.equal(sent.length,1)
-    assert.equal((sent[0] as {input:{mode:string}}).input.mode,'simulate')
-    onChange({state:{newValue:{...state,revision:2,bind:{tab:3,at:11000,page:{...clone,hosts:[{...clone.hosts[0],cpuModel:'<script>no</script>'}]}}}}},'local')
-    assert.equal(node('total').textContent,'1')
-    assert.match(node('rows').textContent!,/候选/)
-    assert.equal(node('rows').querySelector('script'),null)
+    await new Promise<void>((r) => setTimeout(r, 15))
+    assert.equal(sent.length, 1)
+    assert.equal((sent[0] as { input: { mode: string } }).input.mode, 'simulate')
+    onChange(
+      {
+        state: {
+          newValue: {
+            ...state,
+            revision: 2,
+            bind: {
+              tab: 3,
+              at: 11000,
+              page: { ...clone, hosts: [{ ...clone.hosts[0], cpuModel: '<script>no</script>' }] }
+            }
+          }
+        }
+      },
+      'local'
+    )
+    assert.equal(node('total').textContent, '1')
+    assert.match(node('rows').textContent!, /候选/)
+    assert.equal(node('rows').querySelector('script'), null)
     assert.ok(node('copy').disabled)
-  }finally{w.close()}
+  } finally {
+    w.close()
+  }
 })
-test('新开面板加载自定义运行设置，不继承过往付费或刷新许可',async()=>{
-  const w=new JSDOM(readFileSync('dist/panel.html','utf8'),{runScripts:'outside-only',url:'https://extension.invalid/'}).window
-  const runDefaults={interval:0.3,minutes:17,failures:4}
-  Object.assign(w,{chrome:{storage:{local:{get:async()=>({runDefaults})},onChanged:{addListener:()=>{}}}}})
-  try{
-    w.eval(readFileSync('dist/panel.js','utf8'))
-    await new Promise<void>(r=>setTimeout(r,10))
-    const node=(id:string)=>w.document.getElementById(id) as HTMLInputElement
-    for(const [key,value] of Object.entries(runDefaults))assert.equal(node(key).value,String(value))
-    assert.ok(!node('permission').checked&&!node('payConsent').checked)
-    assert.equal(w.document.querySelector('#modes .active')?.textContent,'模拟检查')
-  }finally{w.close()}
+test('新开面板加载自定义运行设置，不继承过往付费或刷新许可', async () => {
+  const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), {
+    runScripts: 'outside-only',
+    url: 'https://extension.invalid/'
+  }).window
+  const settings = { interval: 0.3, minutes: 17, failures: 4 }
+  Object.assign(w, {
+    chrome: {
+      runtime: { getManifest: () => ({ version: '1.0.7' }) },
+      storage: {
+        local: { get: async () => ({ state: { logs: [], presets: [], revision: 0, settings } }) },
+        onChanged: { addListener: () => {} }
+      }
+    }
+  })
+  try {
+    w.eval(readFileSync('dist/panel.js', 'utf8'))
+    await new Promise<void>((r) => setTimeout(r, 10))
+    const node = (id: string) => w.document.getElementById(id) as HTMLInputElement
+    for (const [key, value] of Object.entries(settings)) assert.equal(node(key).value, String(value))
+    assert.ok(!node('permission').checked && !node('payConsent').checked)
+    assert.equal(w.document.querySelector('#modes .active')?.textContent, '模拟检查')
+  } finally {
+    w.close()
+  }
 })
-test('面板打开、页面加载、切换标签后自动读取，已有自选型号不被覆盖',async()=>{
-  const w=new JSDOM(readFileSync('dist/panel.html','utf8'),{runScripts:'outside-only',url:'https://extension.invalid/'}).window
-  const wait=()=>new Promise<void>(r=>setTimeout(r,160))
-  let notify!:(changes:object,area:string)=>void
-  let activated!:()=>void,updated!:(id:number,c:object,t:object)=>void
-  let count=0
-  const state:State={revision:0,logs:[],presets:[]}
-  const ops:string[]=[]
-  Object.assign(w,{chrome:{
-    storage:{local:{get:async()=>({state})},onChanged:{addListener:(fn:typeof notify)=>{notify=fn}}},
-    tabs:{onActivated:{addListener:(fn:typeof activated)=>{activated=fn},removeListener:()=>{}},
-      onUpdated:{addListener:(fn:typeof updated)=>{updated=fn},removeListener:()=>{}}},
-    runtime:{sendMessage:async(m:{op:string})=>{
-      ops.push(m.op);count++
-      notify({state:{newValue:{...state,revision:count,bind:{at:count,tab:2,page:clone}}}},'local')
-      return {ok:true}
-    }}
-  }})
-  try{
-    w.eval(readFileSync('dist/panel.js','utf8'))
+test('面板打开、页面加载、切换标签后自动读取，已有自选型号不被覆盖', async () => {
+  const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), {
+    runScripts: 'outside-only',
+    url: 'https://extension.invalid/'
+  }).window
+  const wait = () => new Promise<void>((r) => setTimeout(r, 160))
+  let notify!: (changes: object, area: string) => void
+  let activated!: () => void, updated!: (id: number, c: object, t: object) => void
+  let count = 0
+  const state: State = { revision: 0, logs: [], presets: [] }
+  const ops: string[] = []
+  Object.assign(w, {
+    chrome: {
+      storage: {
+        local: { get: async () => ({ state }) },
+        onChanged: {
+          addListener: (fn: typeof notify) => {
+            notify = fn
+          }
+        }
+      },
+      tabs: {
+        onActivated: {
+          addListener: (fn: typeof activated) => {
+            activated = fn
+          },
+          removeListener: () => {}
+        },
+        onUpdated: {
+          addListener: (fn: typeof updated) => {
+            updated = fn
+          },
+          removeListener: () => {}
+        }
+      },
+      runtime: {
+        getManifest: () => ({ version: '1.0.7' }),
+        sendMessage: async (m: { op: string }) => {
+          ops.push(m.op)
+          count++
+          notify(
+            { state: { newValue: { ...state, revision: count, bind: { at: count, tab: 2, page: clone } } } },
+            'local'
+          )
+          return { ok: true }
+        }
+      }
+    }
+  })
+  try {
+    w.eval(readFileSync('dist/panel.js', 'utf8'))
     await wait()
-    const field=w.document.querySelector<HTMLTextAreaElement>('#models')!
-    assert.equal(w.document.querySelectorAll('#available button').length,clone.choices.length)
-    assert.equal(field.value,clone.models.join(', '))
+    const field = w.document.querySelector<HTMLTextAreaElement>('#models')!
+    assert.equal(w.document.querySelectorAll('#available button').length, clone.choices.length)
+    assert.equal(field.value, clone.models.join(', '))
     w.document.querySelector<HTMLButtonElement>('#available button')!.click()
-    assert.equal(field.value,clone.models[1])
-    activated();activated();await wait()
-    updated(2,{status:'complete'},{active:true});await wait()
-    assert.equal(field.value,clone.models[1])
-    assert.deepEqual(ops,['autoScan','autoScan','autoScan'])
-  }finally{w.close()}
+    assert.equal(field.value, clone.models[1])
+    activated()
+    activated()
+    await wait()
+    updated(2, { status: 'complete' }, { active: true })
+    await wait()
+    assert.equal(field.value, clone.models[1])
+    assert.deepEqual(ops, ['autoScan', 'autoScan', 'autoScan'])
+  } finally {
+    w.close()
+  }
+})
+test('从列表导航到克隆页，启动期间丢失的切页事件在一轮结束后自动补读', async () => {
+  const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), { runScripts: 'outside-only' }).window
+  const state: State = { revision: 1, logs: [], presets: [], bind: { at: 1, tab: 1, page: list } }
+  const job: Job = {
+    id: 'single',
+    mode: 'simulate',
+    phase: 'NAVIGATING',
+    plan,
+    source,
+    account: list.account,
+    sourceId: source.id,
+    listTab: 1,
+    tab: 2,
+    baseline: [source.id],
+    baselineComplete: true,
+    started: 5,
+    until: 120005,
+    next: 0,
+    last: 0,
+    waitForStock: false,
+    checks: 0,
+    errors: 0,
+    reason: '进入克隆页',
+    hosts: [],
+    lastError: ''
+  }
+  let changed!: (event: object, area: string) => void, activated!: () => void
+  const emit = () => changed({ state: { newValue: structuredClone(state) } }, 'local')
+  const sent: { op: string; input?: { tab: number; permission: boolean } }[] = []
+  let onClone = false
+  const stub = { addListener: () => {}, removeListener: () => {} }
+  Object.assign(w, {
+    chrome: {
+      storage: {
+        local: { get: async () => ({ state: structuredClone(state) }) },
+        onChanged: {
+          addListener: (fn: typeof changed) => {
+            changed = fn
+          }
+        }
+      },
+      tabs: {
+        onActivated: {
+          ...stub,
+          addListener: (fn: typeof activated) => {
+            activated = fn
+          }
+        },
+        onUpdated: stub
+      },
+      runtime: {
+        getManifest: () => ({ version: '1.0.7' }),
+        sendMessage: async (m: (typeof sent)[number]) => {
+          sent.push(m)
+          if (m.op === 'autoScan' && onClone) {
+            state.bind = { at: 10, tab: 2, page: clone }
+            state.revision++
+            emit()
+          }
+          if (m.op === 'start' && !onClone) {
+            state.job = job
+            state.revision++
+            emit()
+            onClone = true
+            activated()
+            job.phase = 'STOPPED'
+            job.checks = 1
+            job.reason = '模拟只查一轮，未提交'
+            state.revision++
+            emit()
+          }
+          return { ok: true }
+        }
+      }
+    }
+  })
+  try {
+    w.eval(readFileSync('dist/panel.js', 'utf8'))
+    const node = (id: string) => w.document.getElementById(id) as HTMLInputElement
+    await new Promise((r) => setTimeout(r, 10))
+    node('start').click()
+    await new Promise((r) => setTimeout(r, 180))
+    assert.equal(sent.filter((x) => x.op === 'start').length, 1)
+    assert.match(node('connected').textContent!, /#2 · 克隆选机/)
+    assert.equal(node('copy').disabled, true)
+    w.document.querySelector<HTMLButtonElement>('[data-mode=once]')!.click()
+    assert.match(node('modeBadge').textContent!, /上次 · 模拟检查/)
+    assert.match(node('scope').textContent!, /持续等卡/)
+    assert.ok(!node('payConsent').checked)
+    w.document.querySelector<HTMLButtonElement>('[data-mode=simulate]')!.click()
+    node('start').click()
+    assert.equal(sent.at(-1)?.input?.tab, 2)
+    assert.equal(sent.at(-1)?.input?.permission, false)
+  } finally {
+    w.close()
+  }
+})
+test('运行参数和核对结果独立显示，重新绑定和结束任务不覆盖输入中的草稿', async () => {
+  const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), { runScripts: 'outside-only' }).window
+  const state: State = { revision: 1, logs: [], presets: [], bind: { at: 1, tab: 2, page: clone } }
+  let changed!: (event: object, area: string) => void
+  Object.assign(w, {
+    chrome: {
+      storage: {
+        local: { get: async () => ({ state }) },
+        onChanged: {
+          addListener: (f: typeof changed) => {
+            changed = f
+          }
+        }
+      },
+      runtime: { getManifest: () => ({ version: '1.0.7' }) }
+    }
+  })
+  const node = (id: string) => w.document.getElementById(id) as HTMLInputElement
+  const update = (job: Job, at: number) =>
+    changed(
+      {
+        state: { newValue: { ...state, revision: at, job, bind: { at, tab: 9, page: list, reviewFor: job.id } } }
+      },
+      'local'
+    )
+  try {
+    w.eval(readFileSync('dist/panel.js', 'utf8'))
+    await new Promise((r) => setTimeout(r, 10))
+    for (const [id, value] of [
+      ['models', '用户型号'],
+      ['count', '4'],
+      ['interval', '0.2'],
+      ['cuda', '13.1']
+    ]) {
+      node(id).value = value
+      node(id).dispatchEvent(new w.Event('input', { bubbles: true }))
+    }
+    const j: Job = {
+      id: 'task',
+      phase: 'VERIFYING',
+      mode: 'once',
+      account: list.account,
+      sourceId: source.id,
+      source,
+      plan,
+      listTab: 1,
+      tab: 2,
+      baseline: [source.id],
+      baselineComplete: true,
+      started: 1,
+      last: 2,
+      attempted: 3,
+      next: 0,
+      until: 10000,
+      waitForStock: false,
+      checks: 1,
+      errors: 0,
+      reason: '待核对',
+      hosts: [host],
+      picked: host,
+      lastError: ''
+    }
+    update(j, 4)
+    assert.ok(!node('settings').hidden && !node('settings').disabled && !node('controls').hidden)
+    assert.ok(!node('modes').hidden && !node('start').disabled)
+    w.document.querySelector<HTMLButtonElement>('[data-mode=once]')!.click()
+    assert.equal(node('start').textContent, '核对上次抢卡结果')
+    assert.ok(node('authorization').hidden)
+    assert.ok(!node('acknowledge').hidden)
+    node('acknowledge').click()
+    assert.equal(node('phase').textContent, '待人工核对')
+    assert.equal(node('phase').textContent, '待人工核对')
+    assert.match(node('pick').textContent!, /¥6.40/)
+    assert.ok(!node('confirmedFailure').hidden && node('record').hidden)
+    const target = { ...source, id: 'testtarget-87654321', machine: host.id }
+    update({ ...j, phase: 'RECORDED', result: target }, 5)
+    assert.match(node('outcome').textContent!, /testtarget-87654321/)
+    assert.ok(!node('settings').hidden && !node('controls').hidden)
+    assert.equal(w.document.querySelector('#modes .active')?.textContent, '模拟检查')
+    assert.deepEqual(
+      ['models', 'count', 'interval', 'cuda'].map((k) => node(k).value),
+      ['用户型号', '4', '0.2', '13.1']
+    )
+  } finally {
+    w.close()
+  }
 })

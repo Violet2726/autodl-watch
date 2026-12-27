@@ -5,7 +5,9 @@
   var LIST = "/console/instance/list";
   var CLONE = "/cloneInstance";
   var MIN_REFRESH_SECONDS = 0.1;
+  var CREATE_PROMPT = "创建后不判断正文，自动点击一次继续";
   var instancePattern = /^[a-z0-9]{10}-[a-z0-9]{8}$/;
+  var issues = ["登录", "权限", "网页", "网络", "加载", "配置", "库存", "费用", "身份", "任务"];
   var Fault = class extends Error {
     constructor(kind, message) {
       super(message);
@@ -31,12 +33,35 @@
     extraPage: false
   };
   var busy = (j) => !!j && ["PRECHECK", "NAVIGATING", "MONITORING", "MATCH_FOUND", "VALIDATING", "BACKOFF"].includes(j.phase);
-  var resumable = (j) => !!j && ["PAUSED", "LOGIN_REQUIRED", "ERROR"].includes(j.phase);
-  var locked = (j) => busy(j) || resumable(j) || j?.phase === "READY" || j?.phase === "VERIFYING" || j?.phase === "CONFIRMING";
+  var resumable = (j) => !!j && ["PAUSED", "LOGIN_REQUIRED"].includes(j.phase);
+  var pendingReview = (j) => !!j && (j.phase === "VERIFYING" || j.phase === "READY" && j.mode === "watch");
+  var unresolved = (j) => !!j && (j.phase === "CONFIRMING" || j.phase === "VERIFYING" || j.attempted !== void 0 && j.phase !== "REJECTED" && !(j.phase === "RECORDED" && j.result));
+  var locked = (j) => !!j && (unresolved(j) || !["STOPPED", "RECORDED", "REJECTED"].includes(j.phase));
+  var editable = (j) => !locked(j) || j?.phase === "VERIFYING";
   var continuous = (j) => j.mode === "watch" || j.mode === "once" && j.waitForStock === true;
-  var listening = (j) => continuous(j) && j.phase === "MONITORING" && j.next > 0 && !j.attempted && !j.picked;
-  var inventoryKey = (hosts) => JSON.stringify(hosts.map(({ at: _, ...rest }) => rest));
-  var sameList = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
+  var listening = (j) => continuous(j) && j.phase === "MONITORING" && j.next > 0 && j.attempted === void 0 && !j.picked;
+  var inventoryKey = (hosts) => JSON.stringify(
+    hosts.map((h) => [
+      h.id,
+      h.gpu,
+      h.vram,
+      h.free,
+      h.total,
+      h.enabled,
+      h.selected,
+      h.region,
+      h.billing,
+      h.cpu,
+      h.memory,
+      h.cpuModel,
+      h.disk,
+      h.expand,
+      h.driver,
+      h.cuda,
+      h.cents
+    ])
+  );
+  var sameList = (a, b) => a.length === b.length && new Set(a).size === a.length && a.every((x) => b.includes(x));
 
   // src/filters.ts
   function runSettings(input) {
@@ -46,29 +71,38 @@
       "刷新间隔须为 0.1 至 86400 秒，最多一位小数",
       "配置"
     );
-    check(Number.isInteger(minutes) && minutes >= 1 && minutes <= 10080, "最长时长须为 1 至 10080 分钟的整数", "配置");
+    check(
+      Number.isInteger(minutes) && minutes >= 1 && minutes <= 10080,
+      "最长时长须为 1 至 10080 分钟的整数",
+      "配置"
+    );
     check(Number.isInteger(failures) && failures >= 1 && failures <= 100, "连续异常次数须为 1 至 100 的整数", "配置");
     return { interval, minutes, failures };
   }
-  var removed = ["card", "whole", "sort", "minCpu", "minRam", "minDisk", "allow", "deny", "target"];
-  function upgradePlan(raw) {
-    if (!raw || !removed.some((k) => Object.hasOwn(raw, k))) return raw;
-    const copy = { ...raw };
-    for (const key of removed) delete copy[key];
-    return copy;
-  }
-  function validate(p) {
+  function validate(input) {
+    check(input && typeof input === "object" && !Array.isArray(input), "配置格式不正确", "配置");
+    const p = input;
     const valid = (v, msg = "配置格式不正确") => check(v, msg, "配置");
-    valid(p && Object.keys(p).length === Object.keys(defaults).length && Object.keys(defaults).every((k) => Object.hasOwn(p, k)));
+    valid(
+      Object.keys(p).length === Object.keys(defaults).length && Object.keys(defaults).every((k) => Object.hasOwn(p, k))
+    );
     runSettings(p);
-    for (const [key, max, min] of [["count", 64, 1], ["minExpand", 1e6, 0]]) {
+    for (const [key, max, min] of [
+      ["count", 64, 1],
+      ["minExpand", 1e6, 0]
+    ]) {
       valid(Number.isSafeInteger(p[key]) && p[key] >= min && p[key] <= max, "请检查 GPU 数量及可扩容空间");
     }
     valid(p.billing === "按量计费" && typeof p.copy === "boolean" && typeof p.extraPage === "boolean");
     valid(typeof p.region === "string" && /^[\p{L}\d -]{1,32}$/u.test(p.region), "请读取源实例所在地区");
-    for (const v of [p.cuda, p.driver]) valid(typeof v === "string" && (!v || /^\d{1,4}(\.\d{1,4}){0,3}$/.test(v)), "版本号格式有误");
+    for (const v of [p.cuda, p.driver])
+      valid(typeof v === "string" && (!v || /^\d{1,4}(\.\d{1,4}){0,3}$/.test(v)), "版本号格式有误");
     valid(Array.isArray(p.models) && p.models.length >= 1 && p.models.length <= 8, "请填写 1 至 8 种 GPU 型号");
-    valid(p.models.every((x) => typeof x === "string" && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>]/u.test(x)));
+    valid(
+      p.models.every(
+        (x) => typeof x === "string" && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>]/u.test(x)
+      )
+    );
     valid(new Set(p.models).size === p.models.length, "请去掉重复型号");
     return p;
   }
@@ -76,16 +110,21 @@
     check(Array.isArray(input) && input.length <= 50, "最多保存 50 个方案", "配置");
     const seen = /* @__PURE__ */ new Set();
     return input.map((x) => {
-      check(x && typeof x.name === "string" && x.name.trim() === x.name && /^[^\p{C}<>]{1,40}$/u.test(x.name) && !seen.has(x.name), "方案名无效或重复", "配置");
+      check(
+        x && typeof x.name === "string" && x.name.trim() === x.name && /^[^\p{C}<>]{1,40}$/u.test(x.name) && !seen.has(x.name),
+        "方案名无效或重复",
+        "配置"
+      );
       seen.add(x.name);
-      return { name: x.name, plan: validate(upgradePlan(x.plan)) };
+      return { name: x.name, plan: validate(x.plan) };
     });
   }
   function versionOK(v, min) {
     if (!min) return true;
     if (!/^\d+(\.\d+){0,3}$/.test(v)) return false;
     const a = v.split(".").map(Number), b = min.split(".").map(Number);
-    for (let i = 0; i < Math.max(a.length, b.length); i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+    for (let i = 0; i < Math.max(a.length, b.length); i++)
+      if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
     return true;
   }
   var FRESH = 25e3;
@@ -95,27 +134,36 @@
     if (!p.models.includes(h.gpu)) r.push("型号不符");
     if (!h.region || h.region !== p.region) r.push("地区不符");
     if (h.billing !== p.billing) r.push("计费不符");
-    if (!Number.isInteger(h.free) || !Number.isInteger(h.total) || h.free < 0 || h.free > h.total || h.total < 1) r.push("库存无效");
+    if (!Number.isSafeInteger(h.free) || !Number.isSafeInteger(h.total) || h.free < 0 || h.free > h.total || h.total < 1)
+      r.push("库存无效");
     else if (h.free < p.count) r.push("空闲不足");
     if (!h.enabled) r.push("页面不可选");
-    if (!h.cents || !Number.isSafeInteger(h.cents) || h.cents < 0) r.push("单价或单位未知");
-    for (const [v, name] of [[h.cpu, "CPU"], [h.memory, "内存"], [h.disk, "数据盘"], [h.expand, "可扩容"]])
+    if (!h.cents || h.cents > 99999999 || !Number.isSafeInteger(h.cents) || h.cents < 0) r.push("单价或单位未知");
+    for (const [v, name] of [
+      [h.cpu, "CPU"],
+      [h.memory, "内存"],
+      [h.disk, "数据盘"],
+      [h.expand, "可扩容"]
+    ])
       if (v === null || !Number.isFinite(v) || v < 0) r.push(name + "未知");
     if (h.expand !== null && h.expand < p.minExpand) r.push("可扩容不足");
-    if (!versionOK(h.cuda, p.cuda)) r.push(h.cuda ? "CUDA " + h.cuda + " 不满足 ≥ " + p.cuda : "CUDA 版本未知");
+    if (p.cuda && !h.driver && h.cuda === "99") r.push("驱动缺失，CUDA 99 无法核实");
+    else if (!versionOK(h.cuda, p.cuda)) r.push(h.cuda ? "CUDA " + h.cuda + " 不满足 ≥ " + p.cuda : "CUDA 版本未知");
     if (!versionOK(h.driver, p.driver)) r.push("驱动不符");
-    if (!h.id.trim()) r.push("主机编号未知");
+    if (!/^[A-Za-z0-9-]+机$/.test(h.id)) r.push("主机编号未知");
     return r;
+  }
+  function sameOffer(a, b) {
+    return a.id === b.id && a.gpu === b.gpu && a.cents === b.cents && a.region === b.region && a.billing === b.billing && a.vram === b.vram && a.cpu === b.cpu && a.cpuModel === b.cpuModel && a.memory === b.memory && a.disk === b.disk && a.expand === b.expand && a.driver === b.driver && a.cuda === b.cuda && a.total === b.total;
   }
 
   // src/authorization.ts
-  var authorizationVersion = "single-v2-ada-11.3";
-  function scope(account, sourceId, p, wait) {
+  function scope(account2, sourceId, p, wait) {
     validate(p);
-    check(account && instancePattern.test(sourceId), "请先选择来源并核对完整 ID", "身份");
+    check(account2 && instancePattern.test(sourceId), "请先选择来源并核对完整 ID", "身份");
     return JSON.stringify([
-      authorizationVersion,
-      account,
+      CREATE_PROMPT,
+      account2,
       sourceId,
       p.region,
       p.billing,
@@ -144,12 +192,16 @@
   }
   function assertAuthorized(job, now) {
     const a = job.authorization;
-    check(job.mode === "once" && a && a.task === job.id && a.platformAllowed === true && a.acceptPlatformRate === true && a.scope === scope(job.account, job.sourceId, job.plan, job.waitForStock === true) && job.until === a.issued + job.plan.minutes * 6e4 && now >= a.issued && now < job.until && job.source.id === job.sourceId && job.source.region === job.plan.region && job.source.status === "已关机" && job.baselineComplete && job.baseline.includes(job.sourceId), "本次任务缺少有效付费授权，请停止后重新开始", "权限");
+    check(
+      job.mode === "once" && a && a.task === job.id && a.platformAllowed === true && a.acceptPlatformRate === true && a.scope === scope(job.account, job.sourceId, job.plan, job.waitForStock === true) && job.until === a.issued + job.plan.minutes * 6e4 && now >= a.issued && now < job.until && job.source.id === job.sourceId && job.source.region === job.plan.region && job.source.status === "已关机" && job.baselineComplete === true && job.baseline.includes(job.sourceId) && job.baseline.every((id2) => instancePattern.test(id2)) && new Set(job.baseline).size === job.baseline.length && Number.isSafeInteger(a.issued) && a.issued <= job.started && job.started - a.issued <= 3e4,
+      "本次任务缺少有效付费授权，请停止后重新开始",
+      "权限"
+    );
   }
 
   // src/workflow.ts
-  function getSource(page, id, p) {
-    const items = page.sources.filter((x) => x.id === id);
+  function getSource(page2, id2, p) {
+    const items = page2.sources.filter((x) => x.id === id2);
     check(items.length === 1, "实例列表未唯一匹配源 ID，请清空搜索并核对分页", "身份");
     const s = items[0];
     check(s.status === "已关机", "源实例未关机，助手不会关机", "身份");
@@ -161,16 +213,27 @@
     job.lastError = fault.message;
     const temporary = ["网络", "加载", "库存"].includes(fault.kind);
     job.errors = temporary ? job.errors + 1 : 0;
-    const retry = temporary && continuous(job) && !job.attempted && job.errors < job.plan.failures;
-    job.next = retry ? now + Math.min(Math.max(job.plan.interval, 2400), Math.max(1, job.plan.interval) * 2 ** Math.min(job.errors, 6)) * 1e3 : 0;
+    const retry = temporary && continuous(job) && job.attempted === void 0 && job.errors < job.plan.failures;
+    job.next = retry ? now + Math.max(job.plan.interval, Math.min(2400, Math.max(1, job.plan.interval) * 2 ** Math.min(job.errors, 6))) * 1e3 : 0;
     job.phase = fault.kind === "登录" ? "LOGIN_REQUIRED" : retry ? "BACKOFF" : "PAUSED";
     job.reason = fault.message + (temporary && continuous(job) ? " · 连续异常 " + job.errors + "/" + job.plan.failures : "");
     return fault;
   }
-  function matchNew(job, page) {
-    if (!job.baselineComplete || !job.picked || page.account !== job.account || !page.complete || !job.baseline.every((id) => page.sources.some((s) => s.id === id))) return [];
+  function matchNew(job, page2) {
+    if (!job.baselineComplete || !job.picked || page2.sources.length !== job.baseline.length + 1 || page2.account !== job.account || !page2.complete || !job.baseline.every((id2) => page2.sources.some((s) => s.id === id2)))
+      return [];
     const h = job.picked;
-    return page.sources.filter((s) => s.id !== job.sourceId && !job.baseline.includes(s.id) && s.region === h.region && s.machine === h.id && s.gpu === h.gpu && s.count === job.plan.count);
+    return page2.sources.filter(
+      (s) => s.id !== job.sourceId && !job.baseline.includes(s.id) && s.region === h.region && s.machine === h.id && s.gpu === h.gpu && s.count === job.plan.count
+    );
+  }
+  function verifyPage(page2, j) {
+    check(
+      page2.kind === "clone" && page2.account === j.account && page2.sourceId === j.sourceId && page2.region === j.plan.region && page2.copy === j.plan.copy && page2.billing === j.plan.billing,
+      "选机页账号、源实例、地区、磁盘或计费方式已变化",
+      "身份"
+    );
+    return page2;
   }
   var Workflow = class {
     constructor(io) {
@@ -188,30 +251,111 @@
       await this.io.save(j);
       this.alive();
     }
+    async inventory(j, cmd) {
+      const sent = this.io.now();
+      const page2 = verifyPage(await this.io.ask(j.tab, cmd), j);
+      const configured = page2.count === j.plan.count && sameList(page2.models, j.plan.models) && page2.hosts.every((h) => j.plan.models.includes(h.gpu));
+      check(cmd.op === "reloadCheck" || configured, "选机页筛选条件变化", "配置");
+      this.alive(j);
+      const received = this.io.now();
+      check(received >= sent, "系统时间发生回拨，请校准后继续", "任务");
+      check(received - sent <= FRESH, "读取主机耗时超过 25 秒，未使用本轮数据", "加载");
+      for (const h of page2.hosts) {
+        const age = received - h.at;
+        check(Number.isSafeInteger(h.at) && age >= -1e3, "网页与后台时间不一致，请刷新选机页后继续", "任务");
+        check(age <= FRESH, "主机数据已超过 25 秒，未使用本轮数据", "加载");
+        if (age < 0) h.at = sent;
+      }
+      return { hosts: page2.hosts, received, configured };
+    }
+    async verifyList(j) {
+      const list = await this.io.ask(j.listTab, { op: "scan" });
+      this.alive(j);
+      check(list.kind === "list" && list.account === j.account, "请核对原列表及登录账号", "身份");
+      const source2 = getSource(list, j.sourceId, j.plan);
+      check(
+        source2.machine === j.source.machine && source2.gpu === j.source.gpu && source2.count === j.source.count,
+        "源实例规格发生变化",
+        "身份"
+      );
+      if (j.baselineComplete)
+        check(
+          list.complete && sameList(
+            j.baseline,
+            list.sources.map((s) => s.id)
+          ),
+          "实例清单已变化，请人工核对",
+          "身份"
+        );
+      j.sourceCheckedAt = this.io.now();
+    }
+    async submitOnce(j) {
+      const io = this.io, h = j.picked;
+      check(j.phase === "VALIDATING" && h?.selected && j.attempted === void 0, "没有可提交的单次任务", "任务");
+      await this.verifyList(j);
+      check(await io.activeClone(j.tab), "请先定位至当前选机页", "网页");
+      this.alive(j);
+      const now = io.now();
+      assertAuthorized(j, now);
+      check(!reasons(h, j.plan, now).length, "报价已过期或主机不符，请重查", "费用");
+      j.attempted = now;
+      await this.phase(j, "CONFIRMING", "已锁定本次提交，等待官网二次确认");
+      const saved = await io.readJob();
+      this.alive(j);
+      check(
+        saved?.id === j.id && saved.phase === "CONFIRMING" && saved.attempted === now && saved.tab === j.tab && saved.listTab === j.listTab && saved.authorization?.scope === j.authorization?.scope && sameList(saved.baseline, j.baseline) && saved.picked?.selected && saved.picked.at === h.at && sameOffer(saved.picked, h),
+        "无法核实本次提交记录",
+        "任务"
+      );
+      assertAuthorized(saved, io.now());
+      check(!reasons(h, j.plan, io.now()).length, "报价已过期", "费用");
+      await io.ask(j.tab, {
+        op: "confirmOnce",
+        prompt: CREATE_PROMPT,
+        taskId: j.id,
+        account: j.account,
+        sourceId: j.sourceId,
+        expected: h,
+        plan: j.plan,
+        until: j.until
+      });
+      j.phase = "VERIFYING";
+      j.reason = "已点击「创建并开机」和「继续」，请核对新实例";
+      await io.save(j);
+      await io.notify("请核对新实例", h.id + " · " + h.gpu + " × " + j.plan.count + "，请查看官网受理结果和新 ID");
+    }
     async start(input, bound, listTab) {
       check(input.mode === "simulate" || input.mode === "watch" || input.mode === "once", "运行模式无效", "权限");
       check(input.mode !== "watch" || input.permission === true, "请先确认平台允许持续监测及所选频率", "权限");
       const plan = structuredClone(validate(input.plan));
       const at = this.io.now();
-      const wait = input.permission === true;
-      if (input.mode === "once") checkGrant(input.authorization, scope(bound.page.account, input.sourceId, plan, wait), at);
+      check(typeof input.permission === "boolean", "请核对监控许可", "权限");
+      const wait = input.permission;
+      if (input.mode === "once")
+        checkGrant(input.authorization, scope(bound.page.account, input.sourceId, plan, wait), at);
+      this.alive();
       const live = await this.io.ask(bound.tab, { op: "scan" });
       check(live.account === bound.page.account && live.kind === bound.page.kind, "页面已切换，请重新读取", "身份");
       if (live.kind === "clone") {
-        check(live.sourceId === input.sourceId && live.copy === plan.copy && live.region === plan.region && live.billing === plan.billing, "克隆页源、地区、数据盘或计费与方案不符", "配置");
+        check(
+          live.sourceId === input.sourceId && live.copy === plan.copy && live.region === plan.region && live.billing === plan.billing,
+          "克隆页源、地区、数据盘或计费与方案不符",
+          "配置"
+        );
       }
       this.alive();
       const srcTab = live.kind === "list" ? bound.tab : listTab ?? await this.io.openList();
       const list = live.kind === "list" ? live : await this.io.ask(srcTab, { op: "scan" });
       check(list.kind === "list" && list.account === live.account, "未找到同账号的实例列表", "身份");
-      const source = getSource(list, input.sourceId, plan);
-      if (input.mode === "once") check(list.complete, "单次抢卡要求无筛选且全部实例在同一页，请调整列表后重读", "身份");
+      const source2 = getSource(list, input.sourceId, plan);
+      if (input.mode === "once")
+        check(list.complete, "单次抢卡要求无筛选且全部实例在同一页，请调整列表后重读", "身份");
       this.alive();
       const job = {
         id: crypto.randomUUID(),
         account: live.account,
-        sourceId: source.id,
-        source,
+        sourceId: source2.id,
+        source: source2,
         plan,
         mode: input.mode,
         phase: "PRECHECK",
@@ -221,6 +365,7 @@
         until: at + plan.minutes * 6e4,
         next: 0,
         last: 0,
+        sourceCheckedAt: this.io.now(),
         checks: 0,
         waitForStock: input.mode === "once" && input.permission === true,
         errors: 0,
@@ -231,6 +376,7 @@
         lastError: ""
       };
       if (input.mode === "once") {
+        check(input.authorization, "缺少本次授权", "权限");
         job.authorization = { ...input.authorization, task: job.id };
         job.until = job.authorization.issued + plan.minutes * 6e4;
         assertAuthorized(job, this.io.now());
@@ -240,31 +386,29 @@
     }
     async cycle(j, why) {
       const io = this.io;
-      if (j.attempted || why === "change" && !listening(j)) return;
+      if (j.attempted !== void 0 || why === "change" && !listening(j)) return;
       if (why === "resume") check(resumable(j), "当前任务不能继续", "任务");
       else if (!busy(j)) return;
       if (io.now() >= j.until) return this.phase(j, "STOPPED", "已达到最大监控时长");
       if (why === "alarm" && j.next > io.now()) return;
       const local = why === "change";
+      const routine = why === "alarm" && listening(j);
       const refreshAt = j.nextRefresh ?? j.next;
       try {
         this.alive(j);
         if (j.mode === "once") assertAuthorized(j, io.now());
         j.next = 0;
+        j.picked = void 0;
         if (why !== "start" && !local) {
           check(j.tab >= 0 && j.tab !== j.listTab, "导航未完成，请停止后重新开始", "网页");
-          await this.phase(j, "PRECHECK", "重新核对账号与源实例");
+          if (routine) await this.phase(j, "MONITORING", "正在刷新主机库存");
+          else await this.phase(j, "PRECHECK", "重新核对账号与源实例");
         }
         const g = { account: j.account, sourceId: j.sourceId, plan: j.plan, until: j.until };
-        const verifyList = async () => {
-          const list = await io.ask(j.listTab, { op: "scan" });
-          this.alive(j);
-          check(list.kind === "list" && list.account === j.account, "原实例列表已关闭或账号发生变化", "身份");
-          const source = getSource(list, j.sourceId, j.plan);
-          check(source.machine === j.source.machine && source.gpu === j.source.gpu && source.count === j.source.count, "源实例规格发生变化", "身份");
-          if (j.baselineComplete) check(list.complete && sameList(j.baseline, list.sources.map((s) => s.id)), "实例清单已变化，请人工核对", "身份");
-        };
-        if (!local && why !== "start") await verifyList();
+        const sourceAge = io.now() - (j.sourceCheckedAt ?? 0);
+        if (why !== "start" && (!local && !routine || !j.sourceCheckedAt || sourceAge < 0 || sourceAge >= 3e4))
+          await this.verifyList(j);
+        let ready;
         if (j.tab < 0) {
           await this.phase(j, "NAVIGATING", "在独立标签页进入克隆设置");
           j.tab = await io.openList(true);
@@ -274,67 +418,71 @@
           await io.ask(j.tab, { ...g, op: "enter" });
           await io.waitTab(j.tab, "clone");
         } else if (why !== "start" && !local) {
-          const existing = await io.ask(j.tab, { ...g, op: "reloadCheck" });
-          check(existing.kind === "clone", "请在受控标签页手动进入相同来源的克隆选机页，然后继续");
-          check(existing.sourceId === j.sourceId && existing.account === j.account && existing.copy === j.plan.copy && existing.region === j.plan.region && existing.billing === j.plan.billing, "原克隆页身份或配置发生变化", "身份");
-          if (continuous(j) && io.now() >= refreshAt) {
-            this.alive(j);
-            j.lastReload = io.now();
-            j.nextRefresh = j.lastReload + j.plan.interval * 1e3;
-            await io.save(j);
+          const existing = await this.inventory(j, { ...g, op: "reloadCheck" });
+          if (routine && existing.configured && existing.received >= j.last && existing.received - j.last <= FRESH && existing.hosts.some((h2) => !reasons(h2, j.plan, existing.received).length)) {
+            ready = existing;
+          } else if (continuous(j) && io.now() >= refreshAt) {
             this.alive(j);
             await io.reload(j.tab);
           }
         }
         this.alive(j);
-        if (!local) await this.phase(j, "MONITORING", "同步网页型号和卡数，读取主机");
-        const page = await io.ask(j.tab, { ...g, op: local ? "inspect" : "configure" });
-        this.alive(j);
-        check(page.kind === "clone" && page.sourceId === j.sourceId && page.account === j.account && page.copy === j.plan.copy && page.count === j.plan.count && sameList(page.models, j.plan.models), "选机页校验失败", "身份");
-        if (local) j.changes = (j.changes ?? 0) + 1;
+        if (!local && !routine) await this.phase(j, "MONITORING", "同步网页型号和卡数，读取主机");
+        const page2 = ready ?? await this.inventory(j, { ...g, op: local ? "inspect" : "configure" });
         j.checks++;
-        j.last = io.now();
-        j.hosts = page.hosts;
-        j.picked = void 0;
-        const first = page.hosts.find((h2) => !reasons(h2, j.plan, j.last).length);
-        if (!page.hosts.length) throw new Fault("加载", "主机列表暂无数据");
+        j.last = page2.received;
+        j.hosts = page2.hosts;
+        const first = page2.hosts.find((h2) => !reasons(h2, j.plan, j.last).length);
         if (!first) {
           j.errors = 0;
-          if (!continuous(j)) return this.phase(j, "STOPPED", "已加载行暂无匹配，未提交");
+          if (!continuous(j)) {
+            const result = j.hosts.length ? "未找到匹配主机" : "主机表为空";
+            const hint = j.mode === "simulate" ? "模拟只查一轮。要持续等卡，请选「监控提醒」或「单次抢卡」。" : "本次只查一轮。需要继续等待，请选「持续等卡」。";
+            return this.phase(j, "STOPPED", result + "，未提交。" + hint);
+          }
           if (local || why === "resume" && refreshAt > j.last) j.nextRefresh = refreshAt;
           else j.nextRefresh = j.last + j.plan.interval * 1e3;
           j.next = j.nextRefresh;
-          return this.phase(j, "MONITORING", "暂无匹配，正在监听网页库存变化");
+          const reason = !j.hosts.length ? "主机表为空" : j.hosts.some((h2) => h2.free >= j.plan.count) ? "有空闲卡，当前配置未匹配，可在「主机」查看原因" : "已读 " + j.hosts.length + " 台，暂无足够的空闲卡";
+          return this.phase(j, "MONITORING", reason + "。继续等卡");
         }
         await this.phase(j, "MATCH_FOUND", "已找到首台匹配主机，正在核对 " + first.id);
-        await verifyList();
+        await this.verifyList(j);
         await this.phase(j, "VALIDATING", "核对已选主机、配置费用和日费");
         this.alive(j);
-        const final = await io.ask(j.tab, { ...g, op: "select", expected: first });
-        this.alive(j);
-        check(final.kind === "clone" && final.account === j.account && final.sourceId === j.sourceId && final.copy === j.plan.copy && final.count === j.plan.count, "复核失败", "身份");
-        const h = final.hosts.find((h2) => h2.selected && h2.id === first.id && h2.cents === first.cents && h2.gpu === first.gpu && !reasons(h2, j.plan, io.now()).length);
-        check(h, "复核时库存或价格变化", "库存");
+        const final = await this.inventory(j, {
+          ...g,
+          op: "select",
+          expected: first,
+          taskId: j.mode === "once" ? j.id : void 0
+        });
+        const h = final.hosts.find((h2) => h2.selected && sameOffer(first, h2) && !reasons(h2, j.plan, io.now()).length);
+        check(h && !reasons(first, j.plan, io.now()).length, "复核时库存、报价或配置已变化", "库存");
         j.hosts = final.hosts;
-        j.picked = h;
+        j.picked = { ...h, at: first.at };
         j.errors = 0;
         j.next = 0;
         if (j.mode === "once") {
-          this.alive(j);
-          assertAuthorized(j, io.now());
-          await io.dispatchOnce(j);
-          await io.notify("已发出一次创建操作", h.id + " · " + h.gpu + " × " + j.plan.count + "，请核实新实例与复制进度");
+          await this.submitOnce(j);
           return;
         }
-        await this.phase(j, "READY", j.mode === "watch" ? "已备好表单并停止刷新，请人工核价" : "模拟通过，表单已核对，未提交");
-        if (continuous(j)) await io.notify("发现符合条件的主机", h.id + " · " + h.gpu + " × " + j.plan.count + " · ¥" + (h.cents * j.plan.count / 100).toFixed(2) + "/时，最终由你核价创建");
+        await this.phase(
+          j,
+          "READY",
+          j.mode === "watch" ? "已备好表单并停止刷新，请人工核价" : "模拟通过，表单已核对，未提交"
+        );
+        if (continuous(j))
+          await io.notify(
+            "发现符合条件的主机",
+            h.id + " · " + h.gpu + " × " + j.plan.count + " · ¥" + (h.cents * j.plan.count / 100).toFixed(2) + "/时，最终由你核价创建"
+          );
       } catch (error) {
         if (j.attempted !== void 0) {
           j.phase = "VERIFYING";
           j.next = 0;
           j.lastError = error instanceof Fault ? error.message : "未取得明确回执";
           j.reason = j.lastError + "。已锁定，请核对官网，勿重复下单";
-          await io.save(j, "警告", "任务");
+          await io.save(j, "警告", error instanceof Fault ? error.kind : "任务");
           await io.notify("请核实创建结果", j.reason);
           return;
         }
@@ -352,24 +500,74 @@
     }
   };
 
+  // src/protocol.ts
+  function object(v) {
+    return !!v && typeof v === "object" && !Array.isArray(v);
+  }
+  var text = (v, max = 128) => typeof v === "string" && v.length <= max;
+  var nonempty = (v, max = 128) => text(v, max) && !!v.trim();
+  var id = (v) => text(v) && instancePattern.test(v);
+  var int = (v, min = 0) => typeof v === "number" && Number.isSafeInteger(v) && v >= min;
+  var machine = (v) => text(v) && /^[A-Za-z0-9-]+机$/.test(v);
+  var names = (v) => Array.isArray(v) && v.length <= 150 && new Set(v).size === v.length && v.every((x) => nonempty(x, 64));
+  var account = (v) => nonempty(v, 64) && /^[\da-f]{64}$/.test(v);
+  function source(v) {
+    return object(v) && id(v.id) && text(v.name, 256) && nonempty(v.status) && machine(v.machine) && nonempty(v.gpu, 64) && int(v.count, 1) && nonempty(v.region, 32);
+  }
+  function host(v) {
+    return object(v) && machine(v.id) && nonempty(v.gpu, 64) && nonempty(v.region, 32) && nonempty(v.billing) && typeof v.enabled === "boolean" && typeof v.selected === "boolean" && int(v.at, 1) && typeof v.free === "number" && typeof v.total === "number" && int(v.free) && int(v.total, 1) && v.free <= v.total && text(v.driver) && text(v.cuda) && text(v.cpuModel) && (v.vram === null || typeof v.vram === "number" && Number.isFinite(v.vram) && v.vram > 0) && [v.cpu, v.memory, v.disk, v.expand, v.cents].every((n) => n === null || int(n));
+  }
+  function rows(v, isRow) {
+    return Array.isArray(v) && v.length <= 2e3 && v.every(isRow) && new Set(v.map((x) => x.id)).size === v.length;
+  }
+  function catalog(v) {
+    return object(v) && account(v.account) && nonempty(v.region, 32) && names(v.choices) && v.choices.length > 0 && int(v.at, 1);
+  }
+  function page(v) {
+    if (!object(v) || !account(v.account)) return false;
+    if (v.kind === "list") return typeof v.complete === "boolean" && rows(v.sources, source);
+    return v.kind === "clone" && catalog(v) && id(v.sourceId) && text(v.name, 256) && typeof v.copy === "boolean" && nonempty(v.billing) && int(v.count, 1) && names(v.models) && v.models.every((x) => v.choices.includes(x)) && rows(v.hosts, host) && v.hosts.every((h) => h.billing === v.billing && h.region === v.region && h.at <= v.at) && v.hosts.filter((h) => h.selected).length <= 1;
+  }
+  function reply(v) {
+    return object(v) && (v.ok === true ? page(v.page) : v.ok === false && issues.some((x) => x === v.kind) && nonempty(v.message, 256));
+  }
+  function startRequest(v) {
+    check(
+      object(v) && int(v.tab) && int(v.at) && id(v.sourceId) && typeof v.permission === "boolean" && (v.mode === "once" || v.mode === "watch" || v.mode === "simulate"),
+      "启动参数不完整",
+      "配置"
+    );
+    validate(v.plan);
+    const a = v.authorization;
+    if (v.mode === "once")
+      check(
+        object(a) && a.platformAllowed === true && a.acceptPlatformRate === true && int(a.issued, 1) && nonempty(a.scope, 2048),
+        "请确认本次付费授权",
+        "权限"
+      );
+  }
+
   // src/background/browser.ts
-  var delay = (ms) => new Promise((r) => setTimeout(r, ms));
   async function limit(work, ms, error) {
     let t;
     try {
-      return await Promise.race([work, new Promise((_, reject) => {
-        t = setTimeout(() => reject(new Fault("加载", error)), ms);
-      })]);
+      return await Promise.race([
+        work,
+        new Promise((_, reject) => {
+          t = setTimeout(() => reject(new Fault("加载", error)), ms);
+        })
+      ]);
     } finally {
       clearTimeout(t);
     }
   }
-  function cancel(id) {
-    if (id >= 0) void chrome.tabs.sendMessage(id, { channel: "watch-page", op: "cancel" }, { frameId: 0 }).catch(() => {
-    });
+  function cancel(id2) {
+    if (id2 >= 0)
+      void chrome.tabs.sendMessage(id2, { channel: "watch-page", op: "cancel" }, { frameId: 0 }).catch(() => {
+      });
   }
-  async function tabInfo(id) {
-    const tab = await chrome.tabs.get(id).catch(() => void 0);
+  async function tabInfo(id2) {
+    const tab = await chrome.tabs.get(id2).catch(() => void 0);
     check(tab, "受控标签页已关闭，请停止任务后重新读取", "网页");
     check(tab.url?.startsWith(SITE + "/"), "请切换到 www.autodl.com 的实例列表或克隆页面");
     const path = new URL(tab.url).pathname;
@@ -377,33 +575,58 @@
     check(!tab.discarded && !tab.frozen, "受控标签页已休眠，请激活后继续", "网页");
     return { path, tab };
   }
-  async function ask(tab, command) {
+  async function ask(tab, command, documentId) {
     const { path } = await tabInfo(tab);
     check(path === LIST || path === CLONE, "请打开容器实例列表或克隆选机页");
     let result;
     try {
-      result = await limit(chrome.tabs.sendMessage(tab, { ...command, channel: "watch-page" }, { frameId: 0 }), 26e3, "等待页面超时");
+      result = await limit(
+        chrome.tabs.sendMessage(
+          tab,
+          { ...command, channel: "watch-page" },
+          documentId ? { documentId } : { frameId: 0 }
+        ),
+        26e3,
+        "等待页面超时"
+      );
     } catch (e) {
       cancel(tab);
       if (e instanceof Fault) throw e;
       throw new Fault("加载", "网页脚本未连接，请刷新 AutoDL 标签页后重试");
     }
-    check(result, "页面响应为空", "加载");
+    check(reply(result), "网页回复格式异常，请刷新 AutoDL 页面");
     if (!result.ok) throw new Fault(result.kind, result.message);
     return result.page;
   }
-  async function waitTab(tab, kind, oldDoc = false) {
+  async function waitTab(tab, kind, cancelled) {
     const start = Date.now();
-    for (; ; ) {
-      const t = await chrome.tabs.get(tab).catch(() => void 0);
-      check(t, "受控标签页已关闭");
-      if (t.url?.startsWith(SITE + "/")) {
-        const path = new URL(t.url).pathname;
-        check(path !== "/login", "请在官网重新登录", "登录");
-        if (t.status === "complete" && path === (kind === "list" ? LIST : CLONE) && (!oldDoc || Date.now() - start > 700)) return;
+    let wake;
+    function updated(id2, change) {
+      if (id2 === tab && (change.url || change.status === "complete")) wake?.();
+    }
+    chrome.tabs.onUpdated.addListener(updated);
+    try {
+      for (; ; ) {
+        check(!cancelled?.(), "已取消", "任务");
+        const t = await chrome.tabs.get(tab).catch(() => void 0);
+        check(t, "受控标签页已关闭");
+        if (t.url?.startsWith(SITE + "/")) {
+          const path = new URL(t.url).pathname;
+          check(path !== "/login", "请在官网重新登录", "登录");
+          if (t.status === "complete" && path === (kind === "list" ? LIST : CLONE)) return;
+        }
+        check(Date.now() - start < 15e3, "导航未完成，请核对页面", "加载");
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 250);
+          wake = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+        wake = void 0;
       }
-      check(Date.now() - start < 15e3, "导航未完成，请核对页面", "加载");
-      await delay(250);
+    } finally {
+      chrome.tabs.onUpdated.removeListener(updated);
     }
   }
   async function openList(active = false) {
@@ -412,11 +635,39 @@
     await waitTab(tab.id, "list");
     return tab.id;
   }
-  async function reload(id) {
-    const { path } = await tabInfo(id);
+  var waiting;
+  function acceptDocument(sender) {
+    return waiting?.(sender) === true;
+  }
+  async function reload(id2, previousDocument) {
+    const { path, tab } = await tabInfo(id2);
     check(path === CLONE, "标签页不再是克隆页面");
-    await chrome.tabs.reload(id);
-    await waitTab(id, "clone", true);
+    let finish;
+    const loaded = new Promise((resolve) => {
+      finish = resolve;
+    });
+    let started = false;
+    function updated(tabId, change) {
+      if (tabId !== id2) return;
+      if (change.status === "loading") started = true;
+      if (started && change.status === "complete") finish();
+    }
+    waiting = (sender) => {
+      if (!started || !previousDocument || !sender.documentId || sender.documentId === previousDocument || sender.documentLifecycle !== "active" || sender.tab?.id !== id2 || sender.frameId !== 0 || sender.id !== chrome.runtime.id || !sender.url || sender.url !== tab.url)
+        return false;
+      finish(sender.documentId);
+      return true;
+    };
+    chrome.tabs.onUpdated.addListener(updated);
+    try {
+      await chrome.tabs.reload(id2);
+      const documentId = await limit(loaded, 15e3, "等待选机页刷新超时");
+      check((await tabInfo(id2)).path === CLONE, "刷新后选机页发生变化");
+      return documentId;
+    } finally {
+      waiting = void 0;
+      chrome.tabs.onUpdated.removeListener(updated);
+    }
   }
 
   // src/background/notify.ts
@@ -425,7 +676,11 @@
       chrome.notifications.create({ type: "basic", iconUrl: "icon128.png", title, message, priority: 2 }),
       (async () => {
         if (!await chrome.offscreen.hasDocument()) {
-          await chrome.offscreen.createDocument({ url: "audio.html", reasons: [chrome.offscreen.Reason.AUDIO_PLAYBACK], justification: "仅在任务提醒或用户测试时播放本地提示音" });
+          await chrome.offscreen.createDocument({
+            url: "audio.html",
+            reasons: [chrome.offscreen.Reason.AUDIO_PLAYBACK],
+            justification: "仅在任务提醒或用户测试时播放本地提示音"
+          });
         }
         const played = await chrome.runtime.sendMessage({ channel: "watch-sound" });
         if (!played) throw new Error();
@@ -442,89 +697,149 @@
   }
   var lifetime = 24 * 36e5;
   function addCatalog(old, entry, now) {
-    const { account, region, choices } = entry;
-    if (!account || !region || !Array.isArray(choices) || !choices.length || choices.length > 150 || !choices.every((x) => typeof x === "string" && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>]/u.test(x))) return old;
-    const previous = old.find((x) => x.account === account && x.region === region);
-    if (previous && now >= previous.at && now - previous.at < 6e4 && JSON.stringify(choices) === JSON.stringify(previous.choices)) return old;
+    const { account: account2, region, choices } = entry;
+    if (!account2 || !region || !Array.isArray(choices) || !choices.length || choices.length > 150 || !choices.every(
+      (x) => typeof x === "string" && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>]/u.test(x)
+    ))
+      return old;
+    const previous = old.find((x) => x.account === account2 && x.region === region);
+    if (previous && now >= previous.at && now - previous.at < 6e4 && JSON.stringify(choices) === JSON.stringify(previous.choices))
+      return old;
     return [
-      { account, region, choices: [...new Set(choices)], at: now },
-      ...old.filter((x) => x.account === account && x.region !== region && now - x.at < lifetime)
+      { account: account2, region, choices: [...new Set(choices)], at: now },
+      ...old.filter((x) => x.account === account2 && x.region !== region && now - x.at < lifetime)
     ].slice(0, 12);
   }
 
   // src/background/index.ts
   var WAKE = "watch-next";
   var WATCHDOG = "watch-guard";
+  var wakeTimer;
   var epoch = 0;
   var current = -1;
+  var working = "";
+  var stopping = /* @__PURE__ */ new Set();
   var chain = Promise.resolve();
   function queue(run2) {
-    const task = chain.then(run2);
-    chain = task.then(() => {
-    }, () => {
+    const task = chain.then(run2).finally(() => {
+      working = "";
+      current = -1;
     });
+    chain = task.then(
+      () => {
+      },
+      () => {
+      }
+    );
     return task;
   }
   async function load() {
-    return (await chrome.storage.local.get("state")).state ?? { presets: [], logs: [], revision: 0 };
+    const { state } = await chrome.storage.local.get("state");
+    if (state === void 0) return { presets: [], logs: [], revision: 0 };
+    check(
+      object(state) && Array.isArray(state.logs) && Array.isArray(state.presets) && Number.isSafeInteger(state.revision) && (state.pendingOrder === void 0 || object(state.pendingOrder) && state.pendingOrder.phase === "VERIFYING" && object(state.job) && (state.job.mode === "simulate" || state.job.mode === "watch")) && (state.job === void 0 || object(state.job) && typeof state.job.id === "string" && typeof state.job.phase === "string" && Array.isArray(state.job.baseline) && Array.isArray(state.job.hosts) && object(state.job.plan)),
+      "本地任务记录不完整，请先核对官网订单，禁止清除记录",
+      "任务"
+    );
+    return state;
   }
   function log(s, message, kind = "任务", level = "信息") {
     s.logs.unshift({ time: Date.now(), message: message.slice(0, 220), kind, level });
     s.logs.length = Math.min(300, s.logs.length);
   }
   async function observe(j) {
-    if (j.tab < 0) return;
-    const cmd = listening(j) ? { op: "listen", job: j.id, baseline: inventoryKey(j.hosts), due: Math.min(j.until, j.next) } : { op: "unlisten" };
-    await chrome.tabs.sendMessage(j.tab, { channel: "watch-page", ...cmd }, { frameId: 0 }).catch(() => {
+    if (j.tab < 0 || !listening(j) && busy(j) && j.phase !== "BACKOFF" && j.phase !== "PRECHECK") return;
+    const cmd = listening(j) ? { op: "listen", job: j.id, turn: j.checks, baseline: inventoryKey(j.hosts), due: Math.min(j.until, j.next) } : { op: "unlisten" };
+    await limit(
+      chrome.tabs.sendMessage(j.tab, { channel: "watch-page", ...cmd }, { frameId: 0 }),
+      1500,
+      "网页监听超时"
+    ).catch(() => {
     });
   }
   async function schedule(j) {
-    if (!j || !busy(j)) {
-      await chrome.alarms.clear(WAKE);
-      await chrome.alarms.clear(WATCHDOG);
+    clearTimeout(wakeTimer);
+    wakeTimer = void 0;
+    if (!busy(j)) {
+      await Promise.all([chrome.alarms.clear(WAKE), chrome.alarms.clear(WATCHDOG)]);
       return;
     }
     const next = Math.min(j.until, j.next || Date.now() + 9e4);
+    if (j.next && next - Date.now() < 3e4) {
+      const grace = listening(j) && next < j.until ? 250 : 0;
+      const timer = setTimeout(
+        () => {
+          void queue(async () => {
+            if (wakeTimer === timer) await tick();
+          });
+        },
+        Math.max(0, next + grace - Date.now())
+      );
+      wakeTimer = timer;
+    }
     const scheduled = await chrome.alarms.get(WAKE);
     const when = Math.max(next, Date.now() + 3e4);
-    if (!scheduled || scheduled.scheduledTime > when + 500)
-      await chrome.alarms.create(WAKE, { when });
+    if (!scheduled || scheduled.scheduledTime > when + 500) await chrome.alarms.create(WAKE, { when });
     if (!await chrome.alarms.get(WATCHDOG)) await chrome.alarms.create(WATCHDOG, { periodInMinutes: 2 });
   }
-  async function store(s) {
-    if (s.job && ["READY", "STOPPED", "RECORDED"].includes(s.job.phase)) s.job.ended ??= Date.now();
+  async function store(s, taskChanged = false) {
+    if (s.pendingOrder && s.job && !locked(s.job)) {
+      await observe(s.job);
+      s.job = s.pendingOrder;
+      delete s.pendingOrder;
+    }
+    const j = s.job;
+    if (j && ["READY", "STOPPED", "RECORDED", "REJECTED"].includes(j.phase)) j.ended ??= Date.now();
     s.revision++;
     await chrome.storage.local.set({ state: s });
-    const j = s.job;
-    await Promise.all([schedule(j), j ? observe(j) : void 0]);
-    const text = j?.phase === "READY" ? "✓" : busy(j) ? "ON" : locked(j) ? "!" : "";
-    await chrome.action.setBadgeText({ text });
-    if (text) await chrome.action.setBadgeBackgroundColor({ color: text === "!" ? "#bf5418" : "#5145ca" });
+    if (!taskChanged || !j) return;
+    const text2 = j.phase === "READY" ? "✓" : busy(j) ? "ON" : locked(j) ? "!" : "";
+    const badge = chrome.action.setBadgeText({ text: text2 });
+    const color = text2 ? chrome.action.setBadgeBackgroundColor({ color: text2 === "!" ? "#bf5418" : "#5145ca" }) : void 0;
+    await Promise.allSettled([badge, color, observe(j)]);
+    await schedule(j);
   }
-  function ports(s, token) {
+  function ports(s, token, previousDocument) {
+    working = s.job?.id ?? "";
+    let documentId;
+    const cancelled = () => token !== epoch || stopping.has(working);
     return {
       now: Date.now,
       openList,
-      waitTab,
-      reload,
-      cancelled: () => token !== epoch,
-      async dispatchOnce(job) {
-        check(s.job === job, "任务已更换", "身份");
-        await submitOnce(s, job.id, this);
+      waitTab: (tab, kind) => waitTab(tab, kind, cancelled),
+      async reload(tab) {
+        documentId = await reload(tab, previousDocument);
+      },
+      cancelled,
+      async activeClone(id2) {
+        const { path, tab } = await tabInfo(id2);
+        return tab.active && path === CLONE && tab.status === "complete";
+      },
+      async readJob() {
+        return (await load()).job;
       },
       async ask(tab, c) {
-        check(token === epoch, "已取消", "任务");
+        check(!cancelled(), "已取消", "任务");
         current = tab;
         try {
-          return await ask(tab, c);
+          const doc = tab === s.job?.tab ? documentId : void 0;
+          const page2 = await ask(tab, c, doc);
+          if (doc && c.op === "configure") {
+            await waitTab(tab, "clone", cancelled);
+            check(!cancelled(), "已取消", "任务");
+            return await ask(tab, { ...c, op: "inspect" }, doc);
+          }
+          return page2;
         } finally {
           current = -1;
         }
       },
       async save(job, level = "信息", kind = "任务") {
+        working = job.id;
         s.job = job;
-        if (s.logs[0]?.message !== job.reason) log(s, job.reason, kind, level);
-        await store(s);
+        const checking = job.checks > 0 && (job.phase === "PRECHECK" || job.phase === "MONITORING" && !job.next);
+        if ((!checking || level !== "信息") && s.logs[0]?.message !== job.reason) log(s, job.reason, kind, level);
+        await store(s, true);
       },
       async notify(title, message) {
         const failed = await limit(notify(title, message), 4500, "通知超时").catch(() => ["通知"]);
@@ -535,153 +850,202 @@
       }
     };
   }
-  async function tick(restart = false) {
+  async function tick() {
     const s = await load(), j = s.job;
-    if (!j || !busy(j)) return;
-    if (j.next && j.next > Date.now() && j.until > Date.now()) {
+    if (!j || !busy(j) || unresolved(j)) return;
+    if (!j.next) {
+      j.phase = "PAUSED";
+      j.reason = "上次网页操作中断，请核对页面后继续";
+      log(s, j.reason, "任务", "警告");
+      await store(s, true);
+      return;
+    }
+    if (j.next > Date.now() && j.until > Date.now()) {
       await schedule(j);
       return;
     }
-    if (!j.next && restart) {
-      j.phase = "PAUSED";
-      j.reason = "上次网页操作被中断，请确认页面后继续";
-      log(s, j.reason, "任务", "警告");
-      await store(s);
+    await new Workflow(ports(s, epoch)).cycle(j, "alarm");
+  }
+  var activeTab = async () => (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
+  async function readActive(s, automatic) {
+    const j = s.job;
+    if (locked(j) && !pendingReview(j)) {
+      if (automatic) return;
+      throw new Fault("任务", "任务已绑定页面，请先停止或核对订单");
+    }
+    const tab = await activeTab();
+    if (tab?.id === void 0 || !pagePath(tab.url) || tab.frozen || tab.discarded) {
+      if (automatic) {
+        if (s.bind && !locked(j)) {
+          delete s.bind;
+          await store(s);
+        }
+        return;
+      }
+      throw new Fault("网页", "请切换至已加载的实例列表或克隆选机页");
+    }
+    const page2 = await ask(tab.id, { op: automatic ? "scanReady" : "scan" });
+    const latest = await activeTab();
+    check(tab.id === latest?.id && latest.url === tab.url, "页面已切换，请重新读取");
+    if (pendingReview(j)) {
+      check(page2.account === j?.account, "请打开相同账号的页面", "身份");
+    }
+    const at = Date.now();
+    if (page2.kind === "clone") s.catalogs = addCatalog(s.catalogs ?? [], page2, at);
+    s.bind = { tab: tab.id, page: page2, at, reviewFor: pendingReview(j) ? j?.id : void 0 };
+    if (!automatic)
+      log(
+        s,
+        page2.kind === "list" ? "已读取 " + page2.sources.length + " 个实例" : "已读取 " + page2.hosts.length + " 行主机",
+        "网页"
+      );
+    await store(s);
+    return page2.kind === "clone" && !page2.hosts.length;
+  }
+  async function review(s, j, outcome) {
+    check(pendingReview(j) && j.picked, "尚无待核对的克隆", "任务");
+    if (outcome === "已核实抢到") {
+      check(j.phase === "VERIFYING" && j.mode === "once" && j.attempted, "没有待确认的单次提交", "任务");
+      j.phase = "RECORDED";
+      j.result = { status: "本人已确认创建成功，未关联新 ID" };
+      j.reason = "已人工确认抢到，本次任务已结束";
+      log(
+        s,
+        "本人已确认 " + j.sourceId + " → " + j.picked.id + " " + j.picked.gpu + " × " + j.plan.count + " 已创建，未关联新 ID"
+      );
+      await store(s, true);
       return;
     }
-    const flow = new Workflow(ports(s, epoch));
-    await flow.cycle(j, "alarm");
-  }
-  async function readActive() {
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    check(tab?.id !== void 0, "未找到当前标签页");
-    const page = await ask(tab.id, { op: "scan" });
-    return { page, tab: tab.id, at: Date.now() };
-  }
-  async function syncActive(s) {
-    const j = s.job;
-    if (locked(j) && j?.phase !== "VERIFYING") return;
-    const active = async () => (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
-    const tab = await active();
-    if (tab?.id === void 0 || !pagePath(tab.url) || tab.frozen || tab.discarded) return;
-    if (j?.phase === "VERIFYING" && (j.listTab !== tab.id || pagePath(tab.url) !== LIST)) return;
-    const page = await ask(tab.id, { op: "scanReady" });
-    const latest = await active();
-    if (tab.id !== latest?.id || latest.url !== tab.url) return;
-    if (j?.phase === "VERIFYING" && (page.account !== j.account || page.kind !== "list")) return;
-    const at = Date.now();
-    if (page.kind === "clone") s.catalogs = addCatalog(s.catalogs ?? [], page, at);
-    s.bind = { tab: tab.id, page, at };
-    await store(s);
-  }
-  async function record(s, id) {
-    const j = s.job;
-    check(j && (j.phase === "READY" && j.mode === "watch" || j.phase === "VERIFYING" && j.mode === "once"), "尚无待人工核实的克隆");
-    const page = await ask(j.listTab, { op: "scan" });
-    check(page.kind === "list", "请返回原实例列表");
-    const matches = matchNew(j, page);
-    check(matches.length === 1 && matches[0].id === id, "新 ID、主机与规格未唯一对应，请人工核对", "身份");
-    j.result = matches[0];
-    j.phase = "RECORDED";
-    j.reason = "已人工核对并记录新 ID，未验证磁盘进度";
-    log(s, j.reason);
-    await store(s);
-    await notify("新实例 ID 已记录", j.result.id + " · " + j.result.status + "，请核对磁盘复制进度");
-  }
-  async function submitOnce(s, id, io) {
-    const j = s.job;
-    check(j && j.id === id && j.mode === "once" && j.phase === "VALIDATING" && j.picked && j.attempted === void 0 && j.baselineComplete, "没有可确认的单次抢卡任务", "任务");
-    assertAuthorized(j, Date.now());
-    const h = j.picked;
-    const list = await io.ask(j.listTab, { op: "scan" });
-    check(list.kind === "list" && list.complete && list.account === j.account && sameList(j.baseline, list.sources.map((x) => x.id)) && list.sources.some((x) => x.id === j.sourceId && x.status === "已关机" && x.region === j.plan.region && x.machine === j.source.machine), "实例清单或来源已变化", "身份");
-    const { path, tab } = await tabInfo(j.tab);
-    check(tab.active && path === CLONE && !io.cancelled(), "请先定位至当前选机页", "网页");
-    check(Date.now() < j.until && Date.now() >= h.at && Date.now() - h.at < FRESH, "报价已过期，请重新核对", "费用");
-    j.attempted = Date.now();
-    j.phase = "CONFIRMING";
-    j.next = 0;
-    j.reason = "已锁定本次提交，等待官网二次确认，仅自动处理已授权的 Ada 提示";
-    await io.save(j);
-    const stored = (await load()).job;
-    check(stored?.id === id && stored.attempted === j.attempted && stored.phase === "CONFIRMING" && stored.tab === j.tab && stored.picked?.id === h.id && stored.picked.cents === h.cents && stored.authorization?.scope === j.authorization?.scope, "没有确认提交记录", "任务");
-    assertAuthorized(stored, Date.now());
-    await io.ask(j.tab, { op: "confirmOnce", prompt: "ada-11.3", taskId: id, account: j.account, sourceId: j.sourceId, expected: h, plan: j.plan, until: j.until });
-    j.phase = "VERIFYING";
-    j.reason = "已通过 Ada 兼容提示，请核对官网是否受理和新实例 ID";
-    log(s, j.reason, "任务");
-    await store(s);
+    const b = s.bind;
+    check(
+      b && b.page.kind === "list" && b.page.account === j.account && b.reviewFor === j.id,
+      "请先刷新并读取同账号的实例列表",
+      "身份"
+    );
+    if (outcome === "确认失败") {
+      check(
+        j.mode === "once" && j.phase === "VERIFYING" && j.baselineComplete && b.page.complete && sameList(
+          j.baseline,
+          b.page.sources.map((x) => x.id)
+        ),
+        "列表不完整或有变动，不能确认失败",
+        "身份"
+      );
+      const fresh = await ask(await openList(true), { op: "scan" });
+      check(
+        fresh.kind === "list" && fresh.account === j.account && fresh.complete && sameList(
+          j.baseline,
+          fresh.sources.map((x) => x.id)
+        ),
+        "新列表与提交前不同，仍保持锁定",
+        "身份"
+      );
+      j.phase = "REJECTED";
+      j.reason = "已人工确认官网拒绝，完整列表无变化";
+      log(s, j.reason, "任务", "警告");
+    } else {
+      check(typeof outcome === "string" && matchNew(j, b.page)[0]?.id === outcome, "请重新核对目标 ID", "身份");
+      const page2 = await ask(b.tab, { op: "scan" });
+      check(page2.kind === "list", "请返回实例列表");
+      const [target] = matchNew(j, page2);
+      check(target && target.id === outcome, "新 ID 或主机规格发生变化，请核对官网", "身份");
+      j.result = target;
+      j.phase = "RECORDED";
+      j.reason = "已确认抢到，本次任务已结束";
+      log(s, "已核对新实例 " + target.id);
+    }
+    await store(s, true);
+    if (j.result) await ports(s, epoch).notify("新实例 ID 已记录", j.result.id + " · " + j.result.status);
   }
   async function run(msg, token) {
     const s = await load(), j = s.job, io = ports(s, token);
-    const flow = new Workflow(io);
+    const input = msg.input;
+    const currentJob = () => {
+      check(j && j.id === msg.job, "任务已变化，请核对当前任务", "任务");
+      return j;
+    };
     try {
       switch (msg.op) {
         case "autoScan":
-          return await syncActive(s);
-        case "scan": {
-          check(!busy(j) && j?.phase !== "CONFIRMING", "监控期间请先暂停再读取");
-          s.bind = await readActive();
-          if (s.bind.page.kind === "clone") s.catalogs = addCatalog(s.catalogs ?? [], s.bind.page, Date.now());
-          log(s, s.bind.page.kind === "list" ? "已读取当前页 " + s.bind.page.sources.length + " 个实例" : "已读取克隆页 " + s.bind.page.hosts.length + " 行主机", "网页");
-          break;
-        }
+          return readActive(s, true);
+        case "scan":
+          return await readActive(s, false);
         case "start": {
-          check(!locked(j), "存在未结束任务，请先停止或核对结果", "任务");
-          check(s.bind, "请先读取当前页");
-          check(s.bind.tab === msg.input.tab && s.bind.at === msg.input.at, "绑定页面已变更，请重读");
+          startRequest(input);
+          check(editable(j) && !s.pendingOrder, "请先结束当前任务", "任务");
+          if (j?.phase === "VERIFYING") {
+            check(input.mode !== "once", "再次付费前请先确认上次抢卡结果", "任务");
+            s.pendingOrder = j;
+          }
+          check(
+            msg.revision === s.revision && s.bind && s.bind.tab === input.tab && s.bind.at === input.at,
+            "配置或页面已更新，请重新检查"
+          );
+          check((await activeTab())?.id === s.bind.tab, "标签页已切换，本次未启动。请核对当前页后重新开始", "身份");
           const tabs = s.bind.page.kind === "clone" ? await chrome.tabs.query({ url: SITE + LIST + "*" }) : [];
-          const list = tabs.find((t) => t.id !== void 0 && !t.discarded && !t.frozen && t.url && new URL(t.url).pathname === LIST);
-          await flow.start(msg.input, s.bind, list?.id);
+          const list = tabs.find((t) => t.id !== void 0 && !t.discarded && !t.frozen && pagePath(t.url) === LIST);
+          await new Workflow(io).start(input, s.bind, list?.id);
           return;
         }
         case "pause":
         case "stop": {
-          if (!j || !locked(j)) return;
-          check(j.phase !== "VERIFYING" && j.phase !== "CONFIRMING", "提交记录已锁定，请先核对新实例", "任务");
-          if (msg.op === "pause" && !busy(j)) return;
-          j.phase = msg.op === "pause" ? "PAUSED" : "STOPPED";
-          j.next = 0;
-          j.reason = msg.op === "pause" ? "手动暂停" : "手动停止，未操作网页订单";
-          log(s, j.reason);
-          break;
+          const job = currentJob();
+          check(!unresolved(job), "已锁定，请先核对新实例", "任务");
+          if (!locked(job) || msg.op === "pause" && !busy(job)) return;
+          job.phase = msg.op === "pause" ? "PAUSED" : "STOPPED";
+          job.next = 0;
+          job.reason = msg.op === "pause" ? "手动暂停" : "已停止，官网实例及订单不受影响";
+          return await io.save(job);
         }
         case "resume": {
-          check(j, "没有可继续的任务");
-          if (j.errors >= j.plan.failures) j.errors = 0;
-          await flow.cycle(j, "resume");
+          const job = currentJob();
+          check(msg.revision === s.revision && !unresolved(job), "状态已变化，请重新核对", "任务");
+          if (job.errors >= job.plan.failures) job.errors = 0;
+          await new Workflow(io).cycle(job, "resume");
           return;
         }
         case "presets":
-          s.presets = presets(msg.input);
+          check(editable(j) && s.revision === msg.revision, "方案已变化或有活动任务，请重试", "配置");
+          s.presets = presets(input);
+          break;
+        case "settings":
+          check(editable(j) && s.revision === msg.revision, "请先核对当前设置", "配置");
+          if (input === null) delete s.settings;
+          else {
+            check(
+              object(input) && typeof input.interval === "number" && typeof input.minutes === "number" && typeof input.failures === "number",
+              "设置无效",
+              "配置"
+            );
+            s.settings = runSettings({ interval: input.interval, minutes: input.minutes, failures: input.failures });
+          }
           break;
         case "test":
           await io.notify("AutoDL 选机助手", "这是本机提醒测试");
           return;
         case "focus": {
-          check(j && j.tab >= 0, "尚未绑定选机页");
-          const { tab } = await tabInfo(msg.input === "list" ? j.listTab : j.tab);
-          await chrome.tabs.update(tab.id, { active: true });
+          const job = currentJob();
+          if (input === "list") {
+            const info = await tabInfo(job.listTab).catch(() => void 0);
+            if (info?.path !== LIST) {
+              await openList(true);
+              return;
+            }
+          }
+          const id2 = input === "list" ? job.listTab : job.tab;
+          const { tab } = await tabInfo(id2);
+          await chrome.tabs.update(id2, { active: true });
           await chrome.windows.update(tab.windowId, { focused: true });
           return;
         }
-        case "result":
-          await record(s, msg.input);
-          return;
-        case "confirmedFailure": {
-          check(j && j.mode === "once" && j.id === msg.input && j.phase === "VERIFYING", "当前没有待核实订单", "任务");
-          const page = await ask(j.listTab, { op: "scan" });
-          check(page.kind === "list" && page.complete && page.account === j.account && sameList(j.baseline, page.sources.map((x) => x.id)), "实例清单不同，不能解除锁定", "身份");
-          j.phase = "STOPPED";
-          j.reason = "已人工确认失败，停止本次任务";
-          log(s, j.reason, "任务", "警告");
-          break;
-        }
+        case "review":
+          check(msg.revision === s.revision, "列表已更新，请重新核对");
+          return await review(s, currentJob(), input);
         case "clear":
           s.logs = [];
           break;
         case "forget":
-          check(!locked(j), "请先停止当前任务");
+          check(!s.pendingOrder && !locked(j) && msg.revision === s.revision, "请先核对并结束当前任务");
           delete s.bind;
           delete s.job;
           delete s.catalogs;
@@ -693,100 +1057,100 @@
       await store(s);
     } catch (error) {
       if (token !== epoch) return;
-      const fault = error instanceof Fault ? error : new Fault("任务", "操作未完成，请核对页面并重试");
-      if (msg.op === "autoScan") throw fault;
-      if (msg.op === "scan") delete s.bind;
-      log(s, fault.message, fault.kind, "错误");
-      await store(s);
+      const fault = error instanceof Fault ? error : new Fault("任务", "操作未完成，请检查扩展存储及官网状态");
+      const saved = await load();
+      if (msg.op === "scan" && !locked(saved.job)) delete saved.bind;
+      log(saved, fault.message, fault.kind, "错误");
+      await store(saved);
       throw fault;
     }
   }
-  chrome.runtime.onMessage.addListener((m, sender, reply) => {
-    if (m?.channel === "watch-stock") {
+  chrome.runtime.onMessage.addListener((m, sender, reply2) => {
+    if (sender.id !== chrome.runtime.id || !object(m)) return;
+    if (m.channel === "watch-stock") {
       const tab = sender.tab?.id;
-      if (sender.id !== chrome.runtime.id || sender.frameId !== 0 || tab === void 0 || !sender.url || new URL(sender.url).origin !== SITE || new URL(sender.url).pathname !== CLONE) return;
+      if (sender.frameId !== 0 || tab === void 0 || pagePath(sender.url) !== CLONE) return;
+      if (m.op === "loaded" && acceptDocument(sender)) {
+        reply2(true);
+        return;
+      }
       const token2 = epoch;
       void queue(async () => {
         const s = await load(), j = s.job;
-        if (m.op === "catalog" && m.item) {
+        if (m.op === "catalog" && catalog(m.item)) {
           const old = s.catalogs ?? [];
           const next = addCatalog(old, m.item, Date.now());
           if (next !== old) {
             s.catalogs = next;
-            s.revision++;
-            await chrome.storage.local.set({ state: s });
+            await store(s);
           }
           return;
         }
         if (token2 !== epoch || !j || j.tab !== tab || !listening(j)) return;
         if (m.op === "loaded") return observe(j);
-        if (m.job !== j.id) return;
+        if (m.job !== j.id || m.turn !== j.checks) return;
         const due = Math.min(j.until, j.next);
         if (m.op === "due" && m.due === due && Date.now() >= due)
-          await new Workflow(ports(s, token2)).cycle(j, "alarm");
-        if (m.op === "changed") await new Workflow(ports(s, token2)).cycle(j, "change");
-      }).then(() => reply(true), () => reply(false));
+          return new Workflow(ports(s, token2, sender.documentId)).cycle(j, "alarm");
+        if (m.op === "changed")
+          return new Workflow(ports(s, token2)).cycle(j, Date.now() - due > FRESH ? "alarm" : "change");
+      }).then(
+        () => reply2(true),
+        () => reply2(false)
+      );
       return true;
     }
-    if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("panel.html") || m?.channel !== "watch-panel") return;
-    if (["pause", "stop"].includes(m.op)) {
-      epoch++;
-      cancel(current);
+    if (sender.url !== chrome.runtime.getURL("panel.html") || m.channel !== "watch-panel") return;
+    const stop = (m.op === "pause" || m.op === "stop") && typeof m.job === "string" ? m.job : "";
+    if (stop) {
+      stopping.add(stop);
+      if (working === stop) {
+        epoch++;
+        cancel(current);
+      }
     }
     const token = epoch;
-    void queue(() => run(m, token)).then(() => reply({ ok: true }), (err) => reply({ ok: false, message: err instanceof Fault ? err.message : "任务异常，请检查扩展存储" }));
+    void queue(() => run(m, token)).finally(() => {
+      if (stop) stopping.delete(stop);
+    }).then(
+      (retry) => reply2({ ok: true, retry }),
+      (err) => reply2({ ok: false, message: err instanceof Fault ? err.message : "任务异常，请检查扩展存储" })
+    );
     return true;
   });
   chrome.alarms.onAlarm.addListener((a) => {
-    if (a.name === WAKE || a.name === WATCHDOG) void queue(() => tick(true));
+    if (a.name === WAKE || a.name === WATCHDOG) void queue(tick);
   });
   async function initialize() {
     await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
     await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
     const s = await load(), j = s.job;
-    let changed = false;
-    for (const item of s.presets) {
-      const next = upgradePlan(item.plan);
-      if (next !== item.plan) {
-        item.plan = next;
-        changed = true;
-      }
-    }
-    if (j) {
-      if (j.phase === "CONFIRMING") {
-        j.phase = "VERIFYING";
+    const { active } = await chrome.storage.session.get("active");
+    if (j && unresolved(j) && j.phase !== "VERIFYING") {
+      j.phase = "VERIFYING";
+      j.next = 0;
+      j.reason = "创建期间连接中断，请核对官网，禁止重复提交";
+      log(s, j.reason, "任务", "警告");
+      await store(s, true);
+    } else if (j && busy(j)) {
+      if (!active) {
+        j.phase = "PAUSED";
         j.next = 0;
-        j.reason = "二次确认期间连接中断，请核对官网，禁止重复提交";
+        j.reason = "浏览器或扩展已重启，请核对原页面后继续";
         log(s, j.reason, "任务", "警告");
-        changed = true;
-      }
-      if (j.mode === "once" && !j.authorization?.scope?.startsWith('["' + authorizationVersion + '",') && !j.attempted && locked(j) && j.phase !== "VERIFYING") {
-        j.phase = "STOPPED";
-        j.next = 0;
-        j.reason = "旧版任务没有预授权，已停止";
-        log(s, j.reason, "权限", "警告");
-        changed = true;
-      }
-      const next = upgradePlan(j.plan);
-      if (next !== j.plan) {
-        j.plan = next;
-        changed = true;
-        if (!j.attempted && locked(j) && j.phase !== "VERIFYING" && !(j.phase === "READY" && j.mode === "watch")) {
-          j.phase = "STOPPED";
-          j.next = 0;
-          j.reason = "选机条件已更新，请核对后重新开始";
-          log(s, j.reason, "配置", "警告");
-        }
+        await store(s, true);
+      } else {
+        if (listening(j) && j.next > Date.now()) await observe(j);
+        await tick();
       }
     }
-    if (changed) await store(s);
-    if (busy(j)) await tick(true);
+    if (!active) await chrome.storage.session.set({ active: true });
   }
-  chrome.runtime.onInstalled.addListener(() => {
-    void queue(initialize);
-  });
   chrome.runtime.onStartup.addListener(() => {
-    void queue(initialize);
+    void queue(tick);
+  });
+  chrome.runtime.onInstalled.addListener(() => {
+    void queue(tick);
   });
   void queue(initialize);
 })();

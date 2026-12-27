@@ -1,6 +1,6 @@
 {
   "name": "autodl-watch",
-  "version": "0.5.0",
+  "version": "1.0.7",
   "private": true,
   "type": "module",
   "engines": {
@@ -8,16 +8,17 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "pretest": "npm run build",
     "test": "node --import tsx --test tests/*.test.ts",
     "build": "npm run typecheck && node scripts/build.mjs",
-    "verify": "npm run build && npm test && node scripts/verify.mjs"
+    "verify": "npm test && node scripts/verify.mjs",
+    "release": "npm run verify && powershell.exe -NoProfile -File scripts/release.ps1"
   },
   "devDependencies": {
     "@types/chrome": "0.3.10",
     "@types/jsdom": "30.0.0",
     "@types/node": "24.19.5",
     "esbuild": "0.28.2",
-    "fake-indexeddb": "6.2.9",
     "jsdom": "31.3.0",
     "pngjs": "7.0.0",
     "tsx": "4.23.16",

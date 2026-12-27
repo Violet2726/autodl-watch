@@ -1,8 +1,8 @@
 @echo off
 cd /d "%~dp0"
-call npm.cmd run verify
+call npm.cmd run build
 if errorlevel 1 goto fail
-echo Verified. Load the dist folder in Microsoft Edge.
+echo Built. Load the dist folder in Microsoft Edge.
 pause
 exit /b 0
 :fail

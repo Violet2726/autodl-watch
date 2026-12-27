@@ -1,27 +1,38 @@
 // 浏览器只报告标签变化，后台会重新检查当前窗口和页面归属。
-export function followActivePage(canRead:()=>boolean,scan:()=>Promise<boolean>){
-  let timer:ReturnType<typeof setTimeout>|undefined,token=0
-  const delays=[80,200,500,1000,2000,3500]
-  function schedule(){
-    const current=++token
+export function followActivePage(canRead: () => boolean, scan: () => Promise<boolean>) {
+  let timer: ReturnType<typeof setTimeout> | undefined,
+    token = 0
+  const delays = [80, 200, 500, 1000, 2000, 3500]
+  function schedule() {
+    const current = ++token
     clearTimeout(timer)
-    function retry(index:number){
-      if(current!==token||index>=delays.length||!canRead())return
-      timer=setTimeout(async()=>{
-        if(current!==token||!canRead())return
-        try{if(await scan())return}catch{/* 内容脚本可能还没随页面加载完成。 */}
-        retry(index+1)
-      },delays[index])
+    function retry(index: number) {
+      if (current !== token || index >= delays.length || !canRead()) return
+      timer = setTimeout(async () => {
+        if (current !== token || !canRead()) return
+        try {
+          if (await scan()) return
+        } catch {
+          /* 内容脚本可能还没随页面加载完成。 */
+        }
+        retry(index + 1)
+      }, delays[index])
     }
     retry(0)
   }
-  function updated(_id:number,change:chrome.tabs.OnUpdatedInfo,tab:chrome.tabs.Tab){
-    if(tab.active&&(change.url||change.status==='complete'))schedule()
+  function updated(_id: number, change: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) {
+    if (tab.active && (change.url || change.status === 'complete')) schedule()
   }
   chrome.tabs.onActivated.addListener(schedule)
   chrome.tabs.onUpdated.addListener(updated)
   chrome.windows?.onFocusChanged?.addListener(schedule)
   schedule()
-  return ()=>{++token;clearTimeout(timer);chrome.tabs.onActivated.removeListener(schedule)
-    chrome.tabs.onUpdated.removeListener(updated);chrome.windows?.onFocusChanged?.removeListener(schedule)}
+  function stop() {
+    ++token
+    clearTimeout(timer)
+    chrome.tabs.onActivated.removeListener(schedule)
+    chrome.tabs.onUpdated.removeListener(updated)
+    chrome.windows?.onFocusChanged?.removeListener(schedule)
+  }
+  return { schedule, stop }
 }

@@ -1,24 +1,68 @@
-import {check,instancePattern,type Job,type Plan,type Authorization} from './domain'
-import {validate} from './filters'
+import { check, CREATE_PROMPT, instancePattern, type Job, type Plan, type Authorization } from './domain'
+import { validate } from './filters'
 
-export const authorizationVersion='single-v2-ada-11.3'
 // 固定字段顺序，序列化与浏览器重启都不能改变授权的含义。
-export function scope(account:string,sourceId:string,p:Plan,wait:boolean){
+export function scope(account: string, sourceId: string, p: Plan, wait: boolean) {
   validate(p)
-  check(account&&instancePattern.test(sourceId),'请先选择来源并核对完整 ID','身份')
-  return JSON.stringify([authorizationVersion,account,sourceId,p.region,p.billing,p.models,p.count,p.copy,
-    p.cuda,p.driver,p.minExpand,p.extraPage,p.minutes,p.interval,p.failures,wait,1,'开机时平台价',0])
+  check(account && instancePattern.test(sourceId), '请先选择来源并核对完整 ID', '身份')
+  return JSON.stringify([
+    CREATE_PROMPT,
+    account,
+    sourceId,
+    p.region,
+    p.billing,
+    p.models,
+    p.count,
+    p.copy,
+    p.cuda,
+    p.driver,
+    p.minExpand,
+    p.extraPage,
+    p.minutes,
+    p.interval,
+    p.failures,
+    wait,
+    1,
+    '开机时平台价',
+    0
+  ])
 }
-export function checkGrant(grant:Authorization|undefined,expected:string,now:number){
-  check(grant&&grant.platformAllowed===true&&grant.acceptPlatformRate===true&&grant.scope===expected&&
-    Number.isSafeInteger(grant.issued)&&grant.issued<=now&&now-grant.issued<=30000,
-    '本次授权无效或条件变化，请重新检查单次抢卡范围','权限')
+export function checkGrant(grant: Authorization | undefined, expected: string, now: number) {
+  check(
+    grant &&
+      grant.platformAllowed === true &&
+      grant.acceptPlatformRate === true &&
+      grant.scope === expected &&
+      Number.isSafeInteger(grant.issued) &&
+      grant.issued <= now &&
+      now - grant.issued <= 30000,
+    '本次授权无效或条件变化，请重新检查单次抢卡范围',
+    '权限'
+  )
 }
-export function assertAuthorized(job:Job,now:number){
-  const a=job.authorization
-  check(job.mode==='once'&&a&&a.task===job.id&&a.platformAllowed===true&&a.acceptPlatformRate===true&&
-    a.scope===scope(job.account,job.sourceId,job.plan,job.waitForStock===true)&&
-    job.until===a.issued+job.plan.minutes*60000&&now>=a.issued&&now<job.until&&
-    job.source.id===job.sourceId&&job.source.region===job.plan.region&&job.source.status==='已关机'&&
-    job.baselineComplete&&job.baseline.includes(job.sourceId),'本次任务缺少有效付费授权，请停止后重新开始','权限')
+export function assertAuthorized(job: Job, now: number) {
+  const a = job.authorization
+  check(
+    job.mode === 'once' &&
+      a &&
+      a.task === job.id &&
+      a.platformAllowed === true &&
+      a.acceptPlatformRate === true &&
+      a.scope === scope(job.account, job.sourceId, job.plan, job.waitForStock === true) &&
+      job.until === a.issued + job.plan.minutes * 60000 &&
+      now >= a.issued &&
+      now < job.until &&
+      job.source.id === job.sourceId &&
+      job.source.region === job.plan.region &&
+      job.source.status === '已关机' &&
+      job.baselineComplete === true &&
+      job.baseline.includes(job.sourceId) &&
+      job.baseline.every((id) => instancePattern.test(id)) &&
+      new Set(job.baseline).size === job.baseline.length &&
+      Number.isSafeInteger(a.issued) &&
+      a.issued <= job.started &&
+      job.started - a.issued <= 30000,
+    '本次任务缺少有效付费授权，请停止后重新开始',
+    '权限'
+  )
 }
