@@ -4,7 +4,7 @@ import { CREATE_PROMPT, type Command, type Reply } from '../src/domain'
 import assert from 'node:assert/strict'
 import { account } from '../src/content/dom'
 import { execute } from '../src/content/actions'
-import { waitForPrompt } from '../src/content/confirmation'
+import { continueButton, waitForPrompt } from '../src/content/confirmation'
 import { adaMarkup, adaText, host, install, plan, source } from './fixture'
 
 async function simulate(html: string, mutate?: () => void) {
@@ -255,5 +255,31 @@ test('创建前已挂载的隐藏确认框稍后显示也不具备本次授权',
     assert.deepEqual(events, ['first'])
   } finally {
     w.close()
+  }
+})
+
+test('兼容提示必须与当前卡型及网页可核实的 CUDA 能力一致', async (t) => {
+  for (const [gpu, cuda, message] of [
+    ['RTX 4090', '13.2', blackwell],
+    ['RTX 5090', '13.2', adaText],
+    ['RTX 5090', '12.6', blackwell],
+    ['RTX 3090', '13.2', adaText],
+    ['vGPU-32GB', '11.2', adaText]
+  ]) {
+    const w = install()
+    t.after(() => w.close())
+    document.body.insertAdjacentHTML('beforeend', adaMarkup.replace(adaText, message))
+    const box = document.querySelector<HTMLElement>('.el-message-box')!
+    const cmd: Command = {
+      op: 'confirmOnce',
+      prompt: CREATE_PROMPT,
+      taskId: 'quoted',
+      account: await account(),
+      plan: { ...plan, models: [gpu], cuda: '' },
+      sourceId: source.id,
+      until: Date.now() + 30000,
+      expected: { ...host, gpu, cuda, at: Date.now() }
+    }
+    assert.throws(() => continueButton(box, cmd), /不符/)
   }
 })

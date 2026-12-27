@@ -1,5 +1,5 @@
 import { check, CLONE, Fault, type Command } from '../domain'
-import { money } from '../filters'
+import { money, versionOK } from '../filters'
 import { all, compact, enabled, exact, inspectSafety, one, visibleDialogs } from './dom'
 
 type Confirm = Extract<Command, { op: 'confirmOnce' }>
@@ -9,10 +9,12 @@ const boxSelector = '.el-overlay.is-message-box > .el-message-box[aria-modal=tru
 function permitted(text: string, cmd: Confirm) {
   const normalized = text.replaceAll('（', '(').replaceAll('）', ')').replaceAll('，', ',').replace(/。$/, '')
   const gpu = cmd.expected.gpu.replace(/\s/g, '')
+  const supports = (min: string) =>
+    (cmd.expected.cuda !== '99' || !!cmd.expected.driver) && versionOK(cmd.expected.cuda, min)
   if (normalized === '您当前选择的为Ada架构的GPU(40系列、H800等),该架构的GPU需使用CUDA11.3及以上版本的CUDA')
-    return !/^RTX50/i.test(gpu)
+    return !/^(?:RTX(?:20|30|50)|GTX)/i.test(gpu) && supports('11.3')
   if (normalized === '您当前选择的为Blackwell架构的GPU(如50系列等),该架构的GPU需使用CUDA12.8及以上版本的CUDA')
-    return !/^(RTX40|H800)/i.test(gpu)
+    return !/^(?:RTX(?:20|30|40)|GTX|H800)/i.test(gpu) && supports('12.8')
   const fee =
     /^创建并开机[:：]?([^,]+),([^,]+),配置费用[:：][￥¥](\d+(?:\.\d{1,2})?)\/时,日常费用[:：][￥¥](\d+(?:\.\d{1,2})?)\/日$/.exec(
       normalized
@@ -55,9 +57,14 @@ export function continueButton(box: HTMLElement, cmd: Confirm) {
 
 export function onTakeover(intervene: () => void) {
   const events = ['pointerdown', 'keydown', 'pagehide', 'visibilitychange', 'popstate', 'hashchange'] as const
+  const manualClick = (event: MouseEvent) => {
+    if (event.isTrusted) intervene()
+  }
+  window.addEventListener('click', manualClick, true)
   for (const event of events) window.addEventListener(event, intervene, true)
   window.addEventListener('blur', intervene)
   return () => {
+    window.removeEventListener('click', manualClick, true)
     for (const event of events) window.removeEventListener(event, intervene, true)
     window.removeEventListener('blur', intervene)
   }

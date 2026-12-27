@@ -6,43 +6,55 @@ export function observeInventory(baseline: string, wake: () => void, deadline?: 
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | undefined
   const observer = new MutationObserver((mutations) => {
-    if (
-      mutations.some((change) => {
-        const el = change.target.nodeType === 1 ? (change.target as Element) : change.target.parentElement
-        // 替换等值纯文本没有改变库存。元素替换仍须核对，不能跳过禁用或选中状态。
-        if (change.type === 'characterData' && change.oldValue === change.target.nodeValue) return false
-        if (
-          change.type === 'childList' &&
-          change.addedNodes.length === 1 &&
-          change.removedNodes.length === 1 &&
-          change.addedNodes[0].nodeType === 3 &&
-          change.removedNodes[0].nodeType === 3 &&
-          change.addedNodes[0].nodeValue === change.removedNodes[0].nodeValue
+    let relevant = false
+    for (const change of mutations) {
+      const el = change.target.nodeType === 1 ? (change.target as Element) : change.target.parentElement
+      let old = change.oldValue,
+        value = change.target.nodeValue
+      if (
+        change.type === 'childList' &&
+        change.addedNodes.length === 1 &&
+        change.removedNodes.length === 1 &&
+        change.addedNodes[0].nodeType === 3 &&
+        change.removedNodes[0].nodeType === 3
+      ) {
+        old = change.removedNodes[0].nodeValue
+        value = change.addedNodes[0].nodeValue
+      }
+      if (value != null && value === old) continue
+      // 明确的库存文本变化只发一次信号。后台会读完整页面，不在观察器内再解析一遍。
+      if (
+        el?.closest('.user-info,.instanceID') ||
+        (value && /^\s*\d+\s*\/\s*\d+\s*$/.test(value) && el?.closest('.machine-table tbody td'))
+      )
+        return signal()
+      if (
+        el?.closest(
+          '.machine-table,.filter-item,[role=alert],[role=dialog],[aria-modal=true],.el-message,.el-overlay'
         )
-          return false
-        if (
-          el?.closest(
-            '.machine-table,.filter-item,.user-info,.instanceID,[role=alert],[role=dialog],[aria-modal=true],.el-message,.el-overlay'
-          )
-        )
-          return true
-        if (change.type !== 'childList') return false
-        const relevant =
-          '.machine-table,[role=dialog],[role=alert],[role=alertdialog],[aria-modal=true],.el-overlay,.el-message,.el-notification,input[type=password],iframe'
-        return [...change.addedNodes, ...change.removedNodes].some((node) => {
-          if (node.nodeType !== 1) return false
-          const elem = node as Element
-          return elem.matches(relevant) || !!elem.querySelector(relevant)
-        })
+      )
+        relevant = true
+      if (relevant || change.type !== 'childList') continue
+      const selector =
+        '.machine-table,[role=dialog],[role=alert],[role=alertdialog],[aria-modal=true],.el-overlay,.el-message,.el-notification,input[type=password],iframe'
+      relevant = [...change.addedNodes, ...change.removedNodes].some((node) => {
+        if (node.nodeType !== 1) return false
+        const elem = node as Element
+        return elem.matches(selector) || !!elem.querySelector(selector)
       })
-    )
-      compare()
+    }
+    if (relevant) compare()
   })
+  function signal() {
+    if (stopped) return
+    stop()
+    wake()
+  }
   function stop() {
     stopped = true
     clearTimeout(timer)
     observer.disconnect()
-    window.removeEventListener('popstate', compare)
+    window.removeEventListener('popstate', signal)
     window.removeEventListener('pageshow', compare)
   }
   function compare() {
@@ -55,8 +67,7 @@ export function observeInventory(baseline: string, wake: () => void, deadline?: 
     } catch {
       // 空表、弹窗及异步切页交给正常读表链路检查，不把异常当成有库存。
     }
-    stop()
-    wake()
+    signal()
   }
   observer.observe(document.body, {
     subtree: true,
@@ -66,7 +77,7 @@ export function observeInventory(baseline: string, wake: () => void, deadline?: 
     attributes: true,
     attributeFilter: ['aria-disabled', 'disabled', 'aria-checked', 'aria-busy', 'hidden']
   })
-  window.addEventListener('popstate', compare)
+  window.addEventListener('popstate', signal)
   window.addEventListener('pageshow', compare)
   // 填补后台刚完成快照到注册观察器之间的窗口。
   compare()

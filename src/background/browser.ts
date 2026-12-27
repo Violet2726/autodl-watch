@@ -64,6 +64,8 @@ export async function ask(
   }
   check(reply(result), '网页回复格式异常，请刷新 AutoDL 页面')
   if (!result.ok) throw new Fault(result.kind, result.message)
+  if (command.op === 'scan' || command.op === 'scanReady')
+    check(result.page.documentKey, '网页脚本尚未更新，请刷新 AutoDL 页面后重试', '网页')
   return result.page
 }
 export async function waitTab(tab: number, kind: 'list' | 'clone', cancelled?: () => boolean) {

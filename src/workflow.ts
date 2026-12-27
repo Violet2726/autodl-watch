@@ -152,7 +152,7 @@ export class Workflow {
       '源实例规格发生变化',
       '身份'
     )
-    if (j.baselineComplete)
+    if (j.mode === 'once')
       check(
         list.complete &&
           sameList(
@@ -242,6 +242,7 @@ export class Workflow {
       checkGrant(input.authorization, scope(bound.page.account, input.sourceId, plan, wait), at)
     this.alive()
     const live = await this.io.ask(bound.tab, { op: 'scan' })
+    check(live.documentKey === bound.page.documentKey, '网页已经刷新，请等待读取新页面后再开始', '身份')
     check(live.account === bound.page.account && live.kind === bound.page.kind, '页面已切换，请重新读取', '身份')
     if (live.kind === 'clone') {
       check(
@@ -367,7 +368,7 @@ export class Workflow {
             j.mode === 'simulate'
               ? '模拟只查一轮。要持续等卡，请选「监控提醒」或「单次抢卡」。'
               : '本次只查一轮。需要继续等待，请选「持续等卡」。'
-          return this.phase(j, 'STOPPED', result + '，未提交。' + hint)
+          return this.phase(j, 'READY', result + '，未提交。' + hint)
         }
         // 计时从读表完成算起，慢加载不会造成连续补刷。仅 DOM 变更沿用原截止时间。
         if (change || (why === 'resume' && refreshAt > j.last)) j.nextRefresh = refreshAt

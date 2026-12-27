@@ -128,3 +128,39 @@ test('存储重排字段及扫描时间变化不触发额外复查', () => {
   assert.notEqual(inventoryKey([h]), inventoryKey([{ ...h, free: 0 }]))
   w.close()
 })
+
+test('库存直接变动仅唤醒后台重新读取，不在监听回调内反复解析价格', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  let wakes = 0,
+    reads = 0
+  const price = document.querySelector('.price-slot .price')!
+  Object.defineProperty(price, 'innerText', {
+    get() {
+      reads++
+      return this.textContent
+    }
+  })
+  const stop = observeInventory(current(), () => wakes++)
+  const initial = reads
+  assert.ok(initial > 0)
+  document.querySelector('.machine-table tbody tr')!.children[3].textContent = '3 / 4'
+  await flush()
+  assert.equal(wakes, 1)
+  assert.equal(reads, initial)
+  stop()
+})
+test('账号或路由改变即使库存未变也通知后台复查且不重复唤醒', async (t) => {
+  for (const kind of ['account', 'route']) {
+    const w = install()
+    t.after(() => w.close())
+    let calls = 0
+    const stop = observeInventory(current(), () => calls++)
+    if (kind === 'account') document.querySelector('.user-info span')!.textContent = 'another'
+    else w.dispatchEvent(new w.Event('popstate'))
+    await flush()
+    w.dispatchEvent(new w.Event('popstate'))
+    assert.equal(calls, 1)
+    stop()
+  }
+})

@@ -174,10 +174,10 @@ export function options(name: string, allowMissing = false, filters = filterGrou
     return { label, input }
   })
 }
-const selected = (name: string, filters: ReturnType<typeof filterGroups>) =>
+const selected = (name: string, items: ReturnType<typeof options>) =>
   txt(
     unique(
-      options(name, false, filters).filter((x) => x.input.checked),
+      items.filter((x) => x.input.checked),
       name + '选中项'
     ).label
   )
@@ -203,15 +203,15 @@ export function gpuOptions(filters = filterGroups()) {
   check(new Set(items.map((x) => x.input.value)).size === items.length, '型号重复')
   return items
 }
-function labeledCard(name: string) {
-  return unique(
-    all(document, '.create-wrap .card').filter((e) => all(e, ':scope > .label').some((l) => txt(l) === name)),
-    name
-  )
-}
 export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | 'at'> {
   check(location.pathname === CLONE, '需要进入克隆选机页面')
   const params = new URL(location.href).searchParams
+  const labels = all(document, '.create-wrap .card > .label')
+  const labeledCard = (name: string) =>
+    unique(
+      labels.filter((l) => txt(l) === name && visible(l.parentElement!)),
+      name
+    ).parentElement!
   const source = txt(one(labeledCard('源实例:'), ':scope > .value', '源实例'))
   const [sourceId, ...names] = source.split(' / ')
   check(
@@ -225,9 +225,15 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
   const copy = disk[0] === '1'
   const billing = txt(one(labeledCard('计费方式:'), 'label[role=radio][aria-checked=true]', '计费方式'))
   const filters = filterGroups()
-  const region = selected('选择地区:', filters),
-    count = Number(selected('GPU数量:', filters))
+  const region = selected('选择地区', options('选择地区:', false, filters))
+  const amounts = options('GPU数量:', false, filters)
+  const count = Number(selected('GPU 数量', amounts))
   check(Number.isSafeInteger(count) && count > 0, 'GPU 数量未知')
+  const counts = amounts.filter((x) => !x.input.disabled && enabled(x.label)).map((x) => Number(txt(x.label)))
+  check(
+    counts.every((v) => Number.isSafeInteger(v) && v > 0),
+    '可选 GPU 卡数无法识别，请核对官网'
+  )
   const opts = gpuOptions(filters),
     models = opts.filter((x) => x.input.checked).map((x) => x.input.value)
   if (g) {
@@ -252,6 +258,7 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
     billing,
     region,
     count,
+    counts,
     account,
     models,
     choices: opts.map((x) => x.input.value)

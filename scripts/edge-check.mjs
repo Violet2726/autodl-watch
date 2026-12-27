@@ -100,6 +100,20 @@ function website(round, last, prompt) {
     }
   }
 }
+// 列表入口只做无库存的模拟与暂停检查，不能触发交易夹具。
+function sourceMenu(sourceId) {
+  const menu = document.getElementById('dropdown-menu-1')
+  const dialog = document.querySelector('.copy-dialog')
+  document.querySelector('.el-dropdown').onmouseenter = () => (menu.hidden = false)
+  menu.querySelector('li').onclick = () => {
+    menu.hidden = true
+    dialog.hidden = false
+  }
+  dialog.querySelector('button:last-child').onclick = () => {
+    if (dialog.querySelector('label input:not(:disabled)').checked)
+      location.assign('/cloneInstance?id=' + sourceId + '&copy_data_disk=1&expand_size=0')
+  }
+}
 async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target) {
   const out = document.getElementById('bench')
   let writes = 0,
@@ -170,7 +184,6 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
         bytes,
         hiddenRows
       }
-      await send('stop', { job: j.id })
       if (orderPlan && j.phase === 'READY') {
         // 只在回环测试副本中发送本地夹具的授权消息，不模拟真实用户勾选。
         const state = async () => (await chrome.storage.local.get('state')).state
@@ -178,13 +191,15 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
         do {
           await pause(100)
           bound = await state()
-          if (Date.now() > end) throw Error('停止后未同步最新选机页')
+          if (Date.now() > end) throw Error('命中后未同步最新选机页')
         } while (bound.bind?.tab !== tab.id || bound.bind.at < j.last || !bound.bind.page.hosts[0]?.selected)
+        if (!document.getElementById('stop').hidden || document.getElementById('settings').hidden)
+          throw Error('提醒命中后应允许直接配置下一轮')
         const request = {
           revision: bound.revision,
           input: {
             tab: tab.id,
-            at: bound.bind.at,
+            documentKey: bound.bind.page.documentKey,
             sourceId,
             permission: false,
             mode: 'once',
@@ -210,6 +225,67 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
           result.order = [lock.phase, final.phase, final.result?.id, final.result?.status]
           break
         }
+        const until = async (check, message) => {
+          while (Date.now() < end) {
+            await pause(100)
+            const current = await state()
+            if (check(current)) return current
+          }
+          throw Error(
+            message + ' · ' + (await state())?.job?.reason + ' · ' + document.getElementById('notice').textContent
+          )
+        }
+        const set = (id, value) => {
+          const field = document.getElementById(id)
+          field.value = value
+          for (const type of ['input', 'change']) field.dispatchEvent(new Event(type, { bubbles: true }))
+        }
+        await until((s) => s.bind?.tab === list.id && s.job.phase === 'RECORDED', '核对后未返回列表')
+        const click = (id) => document.getElementById(id).click()
+        document.querySelector('[data-mode=simulate]').click()
+        set('source', sourceId)
+        set('models', 'TEST GPU')
+        set('interval', '60')
+        if (!document.getElementById('copy').checked) click('copy')
+        await until(() => !start.disabled, '无法从实例列表模拟')
+        start.click()
+        const after = await until(
+          (s) => s.job.phase === 'READY' && s.bind?.page.kind === 'clone' && !start.disabled,
+          '未自动进入克隆页'
+        )
+        if (
+          after.job.picked ||
+          after.job.mode !== 'simulate' ||
+          after.job.attempted ||
+          !after.bind.page.copy ||
+          after.job.sourceId !== sourceId ||
+          after.bind.tab !== after.job.tab ||
+          !document.getElementById('stop').hidden
+        )
+          throw Error('无库存模拟未自然结束')
+        document.querySelector('[data-mode=watch]').click()
+        click('permission')
+        await until(() => !start.disabled, '模拟结束后不能继续提醒')
+        start.click()
+        const waiting = await until((s) => s.job.phase === 'MONITORING' && s.job.checks === 1, '未持续等卡')
+        click('pause')
+        await until((s) => s.job.phase === 'PAUSED' && !start.disabled, '未暂停')
+        start.click()
+        await until((s) => s.job.phase === 'MONITORING' && s.job.checks === 2, '未复用当前表单继续')
+        click('stop')
+        const stopped = await until(
+          (s) => s.job.phase === 'STOPPED' && s.bind?.page.kind === 'clone',
+          '停止后未恢复表单'
+        )
+        if (
+          stopped.job.id !== waiting.job.id ||
+          stopped.job.tab !== after.job.tab ||
+          stopped.job.attempted ||
+          document.getElementById('settings').hidden ||
+          !document.getElementById('stop').hidden
+        )
+          throw Error('非付费任务在暂停或停止时发生错误')
+        result.navigation = [after.job.phase, waiting.job.phase, stopped.job.phase]
       }
       out.textContent = JSON.stringify(result)
       return
@@ -255,11 +331,32 @@ const server = createServer((req, res) => {
         .replace('已关机', '创建中')
       rows = rows.replace('</tbody>', added + '</tbody>').replace('共 1 条', '共 2 条')
     }
-    return res.end(shell + rows)
+    return res.end(
+      shell +
+        rows.replace(
+          '<button type="button" aria-controls="dropdown-menu-1">更多</button>',
+          '<div class="el-dropdown"><button type="button" aria-haspopup="list" aria-controls="dropdown-menu-1">更多</button></div>'
+        ) +
+        '<ul hidden class="el-dropdown-menu" id="dropdown-menu-1"><li aria-disabled="false"><span>克隆实例</span></li></ul>' +
+        '<div class="copy-dialog" role="dialog" hidden><div class="el-dialog__title">克隆实例</div>克隆后源实例不受影响' +
+        '<label><input type="checkbox" checked disabled>系统盘</label><label><input type="checkbox">数据盘</label>' +
+        '<div class="el-dialog__footer">今天剩余克隆次数：1次<button type="button">取消</button><button type="button">继续</button></div></div>' +
+        '<script>(' +
+        sourceMenu +
+        ')(' +
+        JSON.stringify(source.id) +
+        ')</script>'
+    )
   }
   if (u.pathname === '/cloneInstance') {
-    round++
     const rows = markup.replace('value="TEST Plus" checked', 'value="TEST Plus"').replace('2 / 4', '0 / 4')
+    if (u.searchParams.get('copy_data_disk') === '1')
+      return res.end(
+        shell +
+          rows.replace('2 / 4', '0 / 4') +
+          '<script>document.querySelector(".operation button").onclick=()=>new Image().src="/log?key=unexpected"</script>'
+      )
+    round++
     return res.end(
       shell +
         rows +
@@ -281,7 +378,7 @@ const server = createServer((req, res) => {
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 const site = 'http://127.0.0.1:' + server.address().port
-const timeout = rounds * 4200 + 14000
+const timeout = rounds * 4200 + (order ? 45000 : 14000)
 try {
   cpSync(dist, dir, { recursive: true })
   const read = (f) => readFileSync(join(dir, f), 'utf8')
@@ -382,11 +479,13 @@ try {
   assert.ok(delta('available', 'selected') >= 0)
   assert.ok(!events.some((e) => e.key === 'unexpected'))
   if (order) assert.equal(r.hiddenRows, 0, '隐藏的主机页发生渲染')
+  if (order) assert.equal(r.writes, rounds, '常规等卡期间不应有重复写入')
   assert.deepEqual(
     events.filter((e) => e.key === 'create' || e.key === 'continue').map((e) => e.key),
     order ? ['create', 'continue'] : []
   )
   if (order) assert.deepEqual(r.order, ['VERIFYING', 'RECORDED', target, '创建中'])
+  if (order) assert.deepEqual(r.navigation, ['READY', 'MONITORING', 'STOPPED'])
 } finally {
   server.close()
   server.closeAllConnections()

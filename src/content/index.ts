@@ -8,6 +8,7 @@ import { onTakeover } from './confirmation'
 import { observeCatalog } from './catalog'
 
 let running: AbortController | undefined
+const documentKey = crypto.randomUUID()
 type Selection = Extract<Command, { op: 'select' }>
 let prepared: { request: Selection; url: string; clear: () => void } | undefined
 
@@ -97,6 +98,7 @@ chrome.runtime.onMessage.addListener((msg: unknown, sender, send: (r: Reply | bo
       const page = await execute(request, controller.signal)
       if (controller.signal.aborted) throw new Fault('任务', '网页操作已取消')
       if (request.op === 'select' && request.taskId) remember(request)
+      if (request.op === 'scan' || request.op === 'scanReady') page.documentKey = documentKey
       send({ ok: true, page })
     } catch (error) {
       const e = error instanceof Fault ? error : new Fault('网页', '网页结构异常，请检查后重试')

@@ -11,6 +11,8 @@ const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 async function switchGpu(t: TestContext) {
   const w = install()
   t.after(() => w.close())
+  if (document.readyState !== 'complete')
+    await new Promise((resolve) => w.addEventListener('load', resolve, { once: true }))
   const [old, next] = [...document.querySelectorAll<HTMLInputElement>('.filter-item input[type=checkbox]')]
   next.checked = false
   const row = document.querySelector('tbody tr')!
@@ -244,4 +246,20 @@ test('仅使用同账号同地区最近读到的选项，无缓存回退到该�
   assert.equal(pagePath(SITE + CLONE + '?id=test'), CLONE)
   assert.equal(pagePath(SITE + '/login'), undefined)
   assert.equal(pagePath(SITE + '.invalid' + CLONE), undefined)
+})
+
+test('慢资源仍在加载时只应用筛选，完成后才读取主机，瞬时库存不作为结果', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  const cmd = { account: await account(), plan, sourceId: source.id, until: Date.now() + 15000 }
+  const signal = new AbortController().signal
+  Object.defineProperty(document, 'readyState', { configurable: true, value: 'interactive' })
+  const early = await execute({ ...cmd, op: 'configure' }, signal)
+  assert.ok(early.kind === 'clone' && early.loading)
+  assert.deepEqual(early.hosts, [])
+  document.querySelector('tbody tr')!.children[3].textContent = '0 / 4'
+  Object.defineProperty(document, 'readyState', { value: 'complete' })
+  const final = await execute({ ...cmd, op: 'inspect' }, signal)
+  assert.ok(final.kind === 'clone' && !final.loading)
+  assert.equal(final.hosts[0].free, 0)
 })

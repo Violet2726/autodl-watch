@@ -211,7 +211,7 @@ test('登录失效或清单变化暂停，网络失败指数退避至上限', as
   for (const cause of ['login', 'offline', 'changed']) {
     const { env, start, resume } = mock()
     env.clone.hosts[0].free = 0
-    await start()
+    await start(cause === 'changed' ? 'once' : 'watch')
     env.fault = cause
     env.now = env.job!.next
     if (cause === 'changed') {
@@ -334,7 +334,7 @@ test('未启用等待、模拟、已暂停、退避、提交不明时不响应�
     env.clone.hosts[0].free = 0
     await start(mode, false)
     const n = env.calls.length
-    assert.equal(env.job!.phase, 'STOPPED')
+    assert.equal(env.job!.phase, 'READY')
     await resume('change')
     assert.equal(n, env.calls.length)
   }
@@ -433,4 +433,23 @@ test('两次读表之间时钟倒退即暂停，不延长付费授权', async ()
   await resume('change')
   assert.equal(env.job?.phase, 'PAUSED')
   assert.equal(env.job?.attempted, undefined)
+})
+
+test('模拟和提醒只要求来源不变，其他实例变动不拦截选机，付费仍须完整清单', async () => {
+  for (const mode of ['simulate', 'watch', 'once'] as const) {
+    const { env, start, resume } = mock()
+    env.clone.hosts[0].free = 0
+    if (mode === 'simulate') {
+      env.clone.hosts[0].free = 2
+      env.fault = 'baseline'
+      await start(mode, true, true)
+    } else {
+      await start(mode, true, true)
+      env.list.sources.push(target)
+      env.clone.hosts[0].free = 2
+      await resume('change')
+    }
+    assert.equal(env.job!.phase, mode === 'once' ? 'PAUSED' : 'READY')
+    assert.ok(!env.calls.includes('confirmOnce'))
+  }
 })

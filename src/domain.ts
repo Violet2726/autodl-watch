@@ -98,11 +98,12 @@ export type ClonePage = {
   count: number
   models: string[]
   choices: string[]
+  counts?: number[]
   hosts: Host[]
   loading?: true
   at: number
 }
-export type Page = InstancePage | ClonePage
+export type Page = (InstancePage | ClonePage) & { documentKey?: string }
 export interface Guard {
   account: string
   sourceId: string
@@ -121,7 +122,7 @@ export const phases = {
   NAVIGATING: '进入克隆页',
   MONITORING: '监控中',
   VALIDATING: '复核配置',
-  READY: '表单已准备',
+  READY: '检查完成',
   PAUSED: '已暂停',
   STOPPED: '已停止',
   BACKOFF: '等待重试',
@@ -190,15 +191,18 @@ export const busy = (j?: Job) =>
   !!j && ['PRECHECK', 'NAVIGATING', 'MONITORING', 'VALIDATING', 'BACKOFF'].includes(j.phase)
 export const resumable = (j?: Job) =>
   !!j && j.tab >= 0 && j.listTab >= 0 && ['PAUSED', 'LOGIN_REQUIRED'].includes(j.phase)
-export const pendingReview = (j?: Job) =>
-  !!j && (j.phase === 'VERIFYING' || (j.phase === 'READY' && j.mode === 'watch'))
 export const unresolved = (j?: Job) =>
   !!j &&
   (j.phase === 'CONFIRMING' ||
     j.phase === 'VERIFYING' ||
     (j.attempted !== undefined && j.phase !== 'REJECTED' && !(j.phase === 'RECORDED' && j.result)))
-export const locked = (j?: Job) => !!j && (unresolved(j) || !['STOPPED', 'RECORDED', 'REJECTED'].includes(j.phase))
+export const locked = (j?: Job) =>
+  !!j && (unresolved(j) || !['READY', 'STOPPED', 'RECORDED', 'REJECTED'].includes(j.phase))
 export const editable = (j?: Job) => !locked(j) || j?.phase === 'VERIFYING'
+export function reviewTarget({ pendingOrder, job }: State) {
+  if (pendingOrder) return pendingOrder
+  if (job?.phase === 'VERIFYING' || (job?.phase === 'READY' && job.mode === 'watch' && job.picked)) return job
+}
 export const continuous = (j: Job) => j.mode === 'watch' || (j.mode === 'once' && j.waitForStock === true)
 export const listening = (j: Job) =>
   continuous(j) && j.phase === 'MONITORING' && j.next > 0 && j.attempted === undefined && !j.picked

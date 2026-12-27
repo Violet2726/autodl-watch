@@ -114,7 +114,8 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
     assert.equal(node('total').textContent, '1')
     assert.equal(node('rows').children.length, 0)
     w.document.querySelector<HTMLButtonElement>('[data-view=hosts]')!.click()
-    assert.match(node('rows').textContent!, /候选/)
+    assert.match(node('rows').textContent!, /当时匹配/)
+    assert.match(node('snapshot').textContent!, /历史快照/)
     assert.equal(node('rows').querySelector('script'), null)
     assert.ok(node('copy').disabled)
   } finally {
@@ -383,7 +384,7 @@ test('运行参数和核对结果独立显示，重新绑定和结束任务不�
     assert.ok(!node('acknowledge').hidden)
     node('acknowledge').click()
     assert.equal(node('phase').textContent, '待人工核对')
-    assert.equal(node('phase').textContent, '待人工核对')
+    assert.ok(node('report').hasAttribute('open'))
     assert.match(node('pick').textContent!, /¥6.40/)
     assert.ok(!node('confirmedFailure').hidden && node('record').hidden)
     const target = { ...source, id: 'testtarget-87654321', machine: host.id }
@@ -464,7 +465,8 @@ test('自动读取不重建正在编辑的方案、来源和隐藏页，修改�
   draft.value = plan.models[0]
   draft.dispatchEvent(new w.Event('input', { bubbles: true }))
   view('hosts')
-  assert.match(node('rows').textContent!, /候选/)
+  assert.match(node('rows').textContent!, /当时匹配/)
+  assert.match(node('snapshot').textContent!, /历史快照/)
 })
 test('来源暂时不可见时保留同账号选择，拒绝未关机来源、尚未就绪的表格与非法草稿', async (t) => {
   const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), { runScripts: 'outside-only' }).window
@@ -498,6 +500,14 @@ test('来源暂时不可见时保留同账号选择，拒绝未关机来源、�
   assert.ok(!node('start').disabled)
   bind()
   assert.ok(node('start').disabled)
+  bind(state.bind)
+  assert.equal(node('source').value, source.id)
+  bind({ at: 4, tab: 1, page: { ...list, sources: [{ ...second, status: '已关机' }] } })
+  assert.equal(node('source').value, '')
+  assert.ok(node('start').disabled)
+  assert.match(node('blocked').textContent!, /上次来源/)
+  bind({ at: 6, tab: 3, page: { ...clone, sourceId: second.id } })
+  assert.equal(node('source').value, second.id)
   bind(state.bind)
   assert.equal(node('source').value, source.id)
   bind({ at: 10, tab: 2, page: { ...clone, hosts: [], loading: true } })
@@ -572,4 +582,135 @@ test('保存方案时先验证名称，回执早于存储事件也能选中，�
   assert.equal(node('name').value, '测试方案')
   assert.equal(node('presets').value, '')
   assert.equal(state.presets[0].plan.minutes, 7)
+})
+
+test('模拟和提醒结果折叠展示，下一次配置可直接编辑，切换来源不串用历史库存', async (t) => {
+  const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), {
+    runScripts: 'outside-only',
+    pretendToBeVisual: true
+  }).window
+  t.after(() => w.close())
+  const other = { ...source, id: 'bbbbbbbbbb-45671234' }
+  const now = Date.now()
+  const job: Job = {
+    id: 'preview',
+    phase: 'READY',
+    mode: 'watch',
+    account: list.account,
+    sourceId: source.id,
+    source,
+    plan,
+    tab: 2,
+    listTab: 1,
+    baseline: [source.id],
+    baselineComplete: true,
+    started: now - 1000,
+    ended: now,
+    last: now,
+    until: now + 10000,
+    checks: 1,
+    next: 0,
+    errors: 0,
+    hosts: [{ ...host, at: now }],
+    picked: host,
+    reason: '已备好表单',
+    waitForStock: false,
+    lastError: ''
+  }
+  let changed!: (event: object, area: string) => void
+  const state: State = {
+    revision: 1,
+    logs: [],
+    presets: [],
+    job,
+    bind: { at: now, tab: 2, page: { ...clone, documentKey: 'current', counts: [1, 2] } }
+  }
+  Object.assign(w, {
+    chrome: {
+      runtime: { getManifest: () => manifest },
+      storage: {
+        local: { get: async () => ({ state: structuredClone(state) }) },
+        onChanged: { addListener: (cb: typeof changed) => (changed = cb) }
+      }
+    }
+  })
+  w.eval(readFileSync('dist/panel.js', 'utf8'))
+  await new Promise<void>((r) => setImmediate(r))
+  const node = (k: string) => w.document.getElementById(k) as HTMLInputElement
+  const emit = () => changed({ state: { newValue: structuredClone(state) } }, 'local')
+  const view = (v: string) => w.document.querySelector<HTMLButtonElement>('[data-view=' + v + ']')!.click()
+  assert.ok(node('stop').hidden && !node('settings').hidden && !node('start').disabled)
+  assert.ok(!node('report').hasAttribute('open'))
+  assert.match(node('phase').textContent!, /发现主机/)
+  assert.match(node('brief').textContent!, /T1机.*¥6.40/)
+  assert.ok(node('copySwitch').hidden && !node('diskHint').hidden)
+  assert.match(node('diskHint').textContent!, /列表/)
+  const chip = w.document.querySelector<HTMLButtonElement>('#available button')!
+  chip.focus()
+  chip.click()
+  assert.equal(w.document.activeElement, chip)
+  assert.equal(chip.getAttribute('aria-pressed'), 'false')
+  node('count').value = '3'
+  node('count').dispatchEvent(new w.Event('input', { bubbles: true }))
+  assert.ok(node('start').disabled)
+  assert.match(node('blocked').textContent!, /可选卡数/)
+  node('count').value = '2'
+  node('count').dispatchEvent(new w.Event('input', { bubbles: true }))
+  state.bind = { at: now + 1, tab: 1, page: { ...list, sources: [source, other] }, reviewFor: job.id }
+  emit()
+  assert.equal(node('total').textContent, '1')
+  view('hosts')
+  assert.ok(node('controls').hidden)
+  assert.match(node('snapshot').textContent!, /上次任务.*aaaaaaaaaa-12345678/)
+  assert.match(node('rows').textContent!, /当时匹配/)
+  view('task')
+  node('source').value = other.id
+  node('source').dispatchEvent(new w.Event('change'))
+  assert.equal(node('total').textContent, '0')
+  view('hosts')
+  assert.doesNotMatch(node('rows').textContent!, /T1机/)
+  state.bind = { at: now - 9000, tab: 3, page: { ...clone, sourceId: other.id, hosts: [] } }
+  emit()
+  assert.equal(node('total').textContent, '0')
+  assert.equal(node('models').value, plan.models[1])
+})
+
+test('短暂的空表会补读，页面切换使旧回执失效，退出侧栏清理计时与监听', async (t) => {
+  const { followActivePage } = await import('../src/panel/sync')
+  const callbacks = new Set<() => void>()
+  const event = {
+    addListener: (fn: () => void) => callbacks.add(fn),
+    removeListener: (fn: () => void) => callbacks.delete(fn)
+  }
+  Object.defineProperty(globalThis, 'chrome', {
+    value: { tabs: { onActivated: event, onUpdated: event }, windows: { onFocusChanged: event } },
+    configurable: true
+  })
+  t.after(() => Reflect.deleteProperty(globalThis, 'chrome'))
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const calls: boolean[] = []
+  let release!: (done: boolean) => void
+  const pending = new Promise<boolean>((r) => (release = r))
+  const tick = async (ms: number) => {
+    t.mock.timers.tick(ms)
+    await new Promise<void>((r) => setImmediate(r))
+  }
+  const sync = followActivePage(
+    () => true,
+    async (last) => {
+      calls.push(last)
+      return calls.length === 1 ? pending : false
+    }
+  )
+  await tick(80)
+  sync.schedule()
+  release(false)
+  await tick(0)
+  for (const ms of [80, 200, 500, 1000, 2000, 3500, 8000]) await tick(ms)
+  assert.deepEqual(calls, [false, false, false, false, false, false, true])
+  sync.schedule()
+  sync.stop()
+  await tick(9000)
+  assert.equal(calls.length, 7)
+  assert.equal(callbacks.size, 0)
 })

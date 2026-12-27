@@ -43,7 +43,7 @@ function Write-VerifiedArchive([string]$base, [string[]]$names, [string]$kind) {
     Write-Host "$kind - $($names.Count) files verified"
 }
 
-$files = @('.gitignore','manifest.json','package.json','package-lock.json','tsconfig.json','README.md',
+$files = @('.gitattributes','.gitignore','manifest.json','package.json','package-lock.json','tsconfig.json','README.md',
            'install.cmd','build.cmd','test.cmd','release.cmd')
 foreach ($dir in @('src','tests','scripts','docs')) {
     foreach ($item in Get-ChildItem -LiteralPath $dir -File -Recurse -Force) {

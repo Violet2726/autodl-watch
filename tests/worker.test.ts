@@ -11,6 +11,7 @@ type Msg = {
   channel: string
   job?: string
   input?: unknown
+  item?: unknown
   due?: number
   key?: string
   turn?: number
@@ -24,7 +25,7 @@ type Sender = {
   documentId?: string
   documentLifecycle?: string
 }
-type Result = { ok?: boolean; message?: string }
+type Result = { ok?: boolean; message?: string; retry?: boolean }
 type Listener = (msg: Msg, sender: Sender, reply: (r: Result) => void) => boolean | undefined
 const target = { ...source, id: 'testtarget-87654321', machine: host.id, status: '运行中' }
 const code = readFileSync('dist/worker.js', 'utf8')
@@ -51,14 +52,24 @@ function worker() {
     lost: false,
     writes: 0,
     foreground: true,
+    documentKey: 'page-one',
+    rotating: false,
+    switchDuringStart: false,
+    waitForScan: false,
     offline: false,
     hold: false,
     loading: false,
     deferLoad: false,
+    emptyTable: false,
     documentId: undefined as string | undefined
   }
   const testURL = 'chrome-extension://test/panel.html'
-  let state: State = { presets: [], logs: [], revision: 1, bind: { tab: 2, at: 100, page: clone } }
+  let state: State = {
+    presets: [],
+    logs: [],
+    revision: 1,
+    bind: { tab: 2, at: 100, page: { ...clone, documentKey: env.documentKey } }
+  }
   const ignore = async () => {}
   const stub = { addListener: () => {} }
   let reached!: () => void, unblock!: () => void
@@ -167,6 +178,11 @@ function worker() {
           reached()
           await block
         }
+        if (m.op === 'scan' && env.waitForScan) {
+          reached()
+          await block
+        }
+        if (m.op === 'scan' && env.switchDuringStart) env.tab = 3
         if (m.op === 'confirmOnce') {
           assert.equal(state.job?.phase, 'CONFIRMING')
           assert.ok(state.job?.attempted)
@@ -180,7 +196,17 @@ function worker() {
         const p = structuredClone(clone)
         p.hosts[0].free = env.free
         p.hosts[0].at = p.at = Date.now() + env.pageOffset
-        return { ok: true, page: id === 2 ? p : structuredClone(env.list) }
+        if (env.loading && m.op === 'configure') {
+          p.hosts = []
+          p.loading = true
+        }
+        if (env.emptyTable) p.hosts = []
+        const documentKey = env.documentKey
+        if (env.rotating && m.op === 'scanReady') {
+          for (const update of updates) update(id, { status: 'loading' })
+          env.documentKey = 'another'
+        }
+        return { ok: true, page: { ...(id === 2 ? p : structuredClone(env.list)), documentKey } }
       }
     }
   }
@@ -209,6 +235,7 @@ function worker() {
       const m: Msg = {
         op,
         input,
+        item: op === 'catalog' ? input : undefined,
         job,
         turn,
         key,
@@ -239,7 +266,15 @@ function worker() {
       acceptPlatformRate: true,
       scope: scope(list.account, source.id, plan, true)
     }
-    return { tab: 2, at: state.bind!.at, mode: 'once', plan, permission: true, sourceId: source.id, authorization }
+    return {
+      tab: 2,
+      documentKey: state.bind?.page.documentKey ?? env.documentKey,
+      mode: 'once',
+      plan,
+      permission: true,
+      sourceId: source.id,
+      authorization
+    }
   }
   const start = () => send('start', request())
   const paid = () => actions.filter((a) => a === 'confirmOnce').length
@@ -253,6 +288,7 @@ function worker() {
     start,
     paid,
     selecting,
+    unblock,
     targets,
     updates,
     closeTab: (id: number) => removed(id),
@@ -319,10 +355,14 @@ test('新文档可在整页完成前恢复筛选，必须等加载结束并重�
   assert.equal(w.updates.size, 0)
   assert.equal(w.paid(), 1)
   assert.deepEqual(
-    w.targets.filter((x) => x[2]).map((x) => x[0]),
+    w.targets.filter((x) => x[2] === 'new').map((x) => x[0]),
     ['configure', 'inspect', 'select', 'confirmOnce']
   )
-  assert.ok(w.targets.every(([, tab, doc]) => !doc || (tab === 2 && doc === 'new')))
+  assert.deepEqual(
+    w.targets.filter((x) => x[2] === 'old'),
+    [['reloadCheck', 2, 'old']]
+  )
+  assert.ok(w.targets.every(([, tab, doc]) => !doc || tab === 2))
   assert.equal(w.loaded(), false)
 })
 test('完整加载前出现的库存已经消失，拒绝使用提前返回的旧行', async (t) => {
@@ -398,7 +438,7 @@ test('已释放实例由本人确认成功，不猜 ID，不重发，不要求�
   const j = w.state.job!
   const revision = w.state.revision
   assert.equal((await w.send('review', '已核实抢到', undefined, 'other')).ok, false)
-  assert.equal((await w.send('review', '已核实抢到', undefined, j.id, undefined, revision)).ok, false)
+  assert.equal((await w.send('review', '已核实抢到', undefined, j.id, undefined, revision - 1)).ok, false)
   assert.equal(w.state.job?.phase, 'VERIFYING')
   assert.equal((await w.send('review', '已核实抢到')).ok, true)
   w.restart()
@@ -419,6 +459,7 @@ test('核对期间可配置下一次任务，但未确认前新授权不能覆�
   assert.equal((await w.start()).ok, false)
   assert.deepEqual(w.state.job, j)
   await w.send('review', '已核实抢到')
+  await w.send('autoScan')
   w.env.free = 0
   assert.equal((await w.start()).ok, true)
   assert.notEqual(w.state.job?.id, j.id)
@@ -429,7 +470,8 @@ test('待核对期间可运行模拟或提醒，重启及停止后仍保留上�
     const w = worker()
     w.env.free = 2
     await w.start()
-    const old = structuredClone(w.state.job)
+    const old = structuredClone(w.state.job!)
+    await w.send('autoScan')
     const r = { ...w.request(), authorization: undefined, mode }
     assert.equal((await w.send('start', r)).ok, true)
     assert.equal(w.state.job?.phase, 'READY')
@@ -438,7 +480,15 @@ test('待核对期间可运行模拟或提醒，重启及停止后仍保留上�
     assert.equal((await w.start()).ok, false)
     assert.equal((await w.send('forget')).ok, false)
     assert.equal((await w.send('stop')).ok, true)
-    assert.deepEqual(w.state.job, old)
+    assert.deepEqual(w.state.pendingOrder, old)
+    assert.equal((await w.send('autoScan')).ok, true)
+    w.env.free = 0
+    assert.equal((await w.send('start', r)).ok, true)
+    if (mode === 'watch') await w.send('stop')
+    assert.deepEqual(w.state.pendingOrder, old)
+    assert.equal((await w.send('review', '已核实抢到', undefined, old.id)).ok, true)
+    assert.equal(w.state.job?.id, old.id)
+    assert.equal(w.state.job?.phase, 'RECORDED')
     assert.equal(w.state.pendingOrder, undefined)
     assert.equal(w.paid(), 1)
   }
@@ -487,7 +537,7 @@ test('网页时间领先 1 毫秒，首次无卡只检查一轮时正常结束�
     r.authorization.scope = scope(list.account, source.id, plan, wait)
     assert.ok((await w.send('start', r)).ok)
     const j = w.state.job!
-    assert.equal(j.phase, wait ? 'MONITORING' : 'STOPPED', j.reason)
+    assert.equal(j.phase, wait ? 'MONITORING' : 'READY', j.reason)
     assert.equal(j.errors, 0)
     assert.equal(j.checks, 1)
     assert.equal(w.paid(), 0)
@@ -578,7 +628,8 @@ test('仅当前任务的当前轮次和目标标签可唤醒，不改动刷新�
   env.tab = 1
   await send('autoScan')
   env.tab = 2
-  assert.equal(w.state.bind?.tab, 2)
+  assert.equal(w.state.bind, undefined)
+  assert.equal(w.state.job?.tab, 2)
   await send('due', env.armed - 10000, 2)
   await send('changed', null, 3)
   await send('changed', null, 2, 'earlier')
@@ -806,10 +857,7 @@ test('手动刷新后只向新文档应用一次条件，等待完整加载再�
   assert.equal(w.state.job?.phase, 'MONITORING')
   assert.deepEqual(
     w.targets.slice(n).filter((x) => x[2]),
-    [
-      ['configure', 2, 'manual'],
-      ['inspect', 2, 'manual']
-    ]
+    [['configure', 2, 'manual']]
   )
   assert.ok(!w.actions.includes('reload'))
   assert.equal(w.paid(), 0)
@@ -851,4 +899,143 @@ test('持久化订单损坏时拒绝覆盖、清除和再次授权，原记录�
   for (const cmd of ['forget', 'start', 'stop', 'clear']) assert.equal((await w.send(cmd, r)).ok, false)
   assert.deepEqual(w.state, original)
   assert.equal(w.paid(), 1)
+})
+
+test('模拟与提醒命中后可直接开始下一轮，旧的启动消息不能重新执行', async () => {
+  for (const mode of ['simulate', 'watch']) {
+    const w = worker()
+    w.env.free = 2
+    const input = { ...w.request(), mode, authorization: undefined }
+    const revision = w.state.revision
+    assert.ok((await w.send('start', input)).ok)
+    assert.equal(w.state.job?.phase, 'READY')
+    const id = w.state.job?.id
+    assert.ok(!(await w.send('start', input, undefined, id, undefined, revision)).ok)
+    await w.send('autoScan')
+    assert.ok((await w.send('start', { ...input, documentKey: w.state.bind!.page.documentKey })).ok)
+    assert.notEqual(w.state.job?.id, id)
+    assert.equal(w.paid(), 0)
+  }
+})
+
+test('清空日志、型号缓存和自动同步不作废任务或设置，真实的并发编辑仍拒绝', async () => {
+  const w = worker()
+  const initial = w.state.revision
+  await w.send('clear')
+  await w.send('autoScan')
+  assert.ok((await w.send('settings', { ...plan }, undefined, undefined, undefined, initial)).ok)
+  assert.ok(!(await w.send('settings', null, undefined, undefined, undefined, initial)).ok)
+  const revision = w.state.revision
+  const req = w.request()
+  await w.send('clear')
+  assert.ok((await w.send('start', req, undefined, undefined, undefined, revision)).ok)
+  await w.send('pause')
+  const paused = w.state.revision
+  await w.send('clear')
+  assert.ok((await w.send('resume', undefined, undefined, w.state.job?.id, undefined, paused)).ok)
+  await w.send('stop')
+})
+
+test('同地址换文档时旧读页不能绑定或启动，重新读取后才能继续', async () => {
+  const w = worker()
+  w.env.free = 2
+  w.env.documentKey = 'replacement'
+  assert.equal((await w.start()).ok, false)
+  assert.ok(!w.actions.includes('select'))
+  await w.send('autoScan')
+  assert.equal(w.state.bind?.page.documentKey, 'replacement')
+  w.env.rotating = true
+  await w.send('autoScan')
+  assert.equal(w.state.bind, undefined)
+  assert.equal(w.updates.size, 0)
+  assert.equal(w.paid(), 0)
+})
+
+test('暂停期间关闭实例列表会禁用继续并保留停止入口', async () => {
+  const w = worker()
+  await w.start()
+  await w.send('pause')
+  w.closeTab(1)
+  await flush()
+  assert.equal(w.state.job?.listTab, -1)
+  assert.equal((await w.send('resume')).ok, false)
+  assert.ok((await w.send('stop')).ok)
+  assert.equal(w.paid(), 0)
+})
+
+test('自动读页遇到表头和空表体先返回型号，补读到真实行后停止，不重载或重复写空表', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100000 })
+  const w = worker()
+  w.env.emptyTable = true
+  assert.equal((await w.send('autoScan')).retry, true)
+  const writes = w.env.writes
+  assert.equal(w.state.bind?.page.kind === 'clone' && w.state.bind.page.choices.length, plan.models.length)
+  t.mock.timers.tick(5000)
+  assert.equal((await w.send('autoScan')).retry, true)
+  assert.equal(w.env.writes, writes)
+  w.env.emptyTable = false
+  assert.equal((await w.send('autoScan')).retry, false)
+  assert.equal(w.state.bind?.page.kind === 'clone' && w.state.bind.page.hosts.length, 1)
+  assert.deepEqual(w.actions, ['scanReady', 'scanReady', 'scanReady'])
+})
+
+test('启动读表期间切换活动页不创建任务，不改动网页选择', async () => {
+  const w = worker()
+  w.env.free = 2
+  w.env.switchDuringStart = true
+  assert.equal((await w.start()).ok, false)
+  assert.equal(w.state.job, undefined)
+  assert.ok(!w.actions.includes('configure'))
+  assert.equal(w.paid(), 0)
+})
+
+test('上一轮的迟到停止请求不取消新一轮的首次读页', async () => {
+  const w = worker()
+  w.env.free = 2
+  const r = { ...w.request(), mode: 'simulate', authorization: undefined }
+  await w.send('start', r)
+  const old = w.state.job!.id
+  await w.send('autoScan')
+  w.env.waitForScan = true
+  const next = w.send('start', r)
+  await w.selecting
+  const stale = w.send('stop', null, undefined, old)
+  w.unblock()
+  assert.equal((await next).ok, true)
+  assert.equal((await stale).ok, false)
+  assert.notEqual(w.state.job!.id, old)
+  assert.equal(w.state.job!.phase, 'READY')
+  assert.ok(!w.actions.includes('cancel'))
+  assert.equal(w.paid(), 0)
+})
+test('订单核对清单同址换文档时需重读，结果未明不解除锁', async () => {
+  const w = worker()
+  w.env.free = 2
+  await w.start()
+  w.env.tab = 1
+  w.env.list.sources.push(target)
+  await w.send('autoScan')
+  w.env.documentKey = 'new-list'
+  assert.equal((await w.send('review', target.id)).ok, false)
+  assert.equal(w.state.job?.phase, 'VERIFYING')
+  assert.equal((await w.start()).ok, false)
+  await w.send('autoScan')
+  assert.equal((await w.send('review', target.id)).ok, true)
+  assert.equal(w.paid(), 1)
+})
+
+test('任务页上报型号不重复写入，无关标签的真实型号仍可缓存', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  const w = worker()
+  await w.send('autoScan')
+  await w.start()
+  const before = w.env.writes
+  const item = { account: list.account, region: '其他区', choices: ['TEST Series'], at: Date.now() }
+  await w.send('catalog', item, 2)
+  assert.equal(w.env.writes, before)
+  await w.send('catalog', item, 5)
+  assert.equal(w.env.writes, before + 1)
+  assert.equal(w.state.catalogs?.[0].region, '其他区')
+  assert.equal(w.state.job?.phase, 'MONITORING')
+  await w.send('stop')
 })

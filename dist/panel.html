@@ -14,7 +14,7 @@
         <span>选机助手</span>
       </strong>
       <small id="version"></small>
-      <button class="light" id="scan" title="读取活动的 AutoDL 网页">
+      <button class="light" id="scan" title="重新读取当前 AutoDL 页面">
         <svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6" /></svg>
         <span id="scanLabel">读取当前页</span>
       </button>
@@ -36,33 +36,39 @@
     <main>
       <section id="task">
         <p id="pendingOrder" hidden></p>
-        <div class="hero">
-          <div class="row">
-            <h1 id="phase" role="status">等待开始</h1>
-            <span id="modeBadge">模拟模式</span>
+        <details id="report" hidden>
+          <summary>
+            <span class="row">
+              <strong id="phase" role="status"></strong>
+              <span id="modeBadge"></span>
+            </span>
+            <span id="brief"></span>
+          </summary>
+          <div id="reportBody">
+            <div id="pastSource" hidden></div>
+            <div id="reason"></div>
+            <div class="stats" id="stats" hidden>
+              <span>
+                用时
+                <b id="duration">00:00</b>
+              </span>
+              <span>
+                检查
+                <b id="checks">0</b>
+              </span>
+              <span>
+                候选
+                <b id="hits">0</b>
+              </span>
+            </div>
+            <div class="meta" id="timing"></div>
           </div>
-          <div id="reason">打开容器实例列表或克隆页，助手会自动读取</div>
-          <div class="stats" id="stats" hidden>
-            <div>
-              已用时
-              <b id="duration">00:00</b>
-            </div>
-            <div>
-              已检查
-              <b id="checks">0</b>
-            </div>
-            <div>
-              候选主机
-              <b id="hits">0</b>
-            </div>
-          </div>
-        </div>
-        <div class="meta" id="timing">尚未读取库存</div>
+        </details>
         <div class="card" id="chosen" hidden>
           <h2 id="pickHeading">已核对的主机</h2>
           <div id="pick"></div>
           <div class="desc" id="outcome" hidden></div>
-          <p>按量计费，实际以开机时平台价为准，运行至关机持续扣费。</p>
+          <p>按开机时平台价计费至关机。网页报价不锁价。</p>
           <div id="tracking" hidden>
             <button class="link" id="listFocus">打开实例列表 ↗</button>
             <p id="reviewHint"></p>
@@ -79,52 +85,53 @@
           <h2 id="draft" hidden>下次任务配置</h2>
           <div class="card">
             <h2>
-              <span class="index">01</span>
               源实例
+              <output id="region"></output>
               <span id="sourceState" class="tag">未连接</span>
             </h2>
             <label id="sourcePicker">
               <select id="source" aria-label="已识别的源实例">
-                <option value="">请打开 AutoDL 实例列表或克隆页</option>
+                <option value="">请选择源实例</option>
               </select>
             </label>
-            <div id="identity" class="desc">只接受已关机的源实例，不会自动关机。</div>
-            <label class="switch">
+            <div id="identity"></div>
+            <label class="switch" id="copySwitch">
               同时复制数据盘
               <input type="checkbox" id="copy" />
             </label>
+            <p id="diskHint" hidden></p>
           </div>
           <div class="card">
-            <h2>
-              <span class="index">02</span>
-              目标主机
-            </h2>
             <div class="row">
+              <h2>目标主机</h2>
               <select id="presets" aria-label="切换方案">
                 <option value="">自定义方案</option>
               </select>
               <button id="manage">保存与管理</button>
             </div>
-            <label>
-              GPU 型号
-              <em>多种型号用逗号分隔</em>
-              <textarea id="models" rows="1" placeholder="按网页完整型号填写"></textarea>
-            </label>
-            <p id="modelOrigin" hidden></p>
-            <div id="available" aria-label="网页识别的 GPU 型号"></div>
-            <div class="cols">
+            <div class="gpuFields">
               <label>
-                GPU 数量
-                <input id="count" type="number" min="1" max="64" />
+                GPU 型号
+                <em>可多选</em>
+                <textarea
+                  id="models"
+                  rows="1"
+                  placeholder="多个型号用逗号分隔"
+                  aria-describedby="modelOrigin"
+                ></textarea>
               </label>
               <label>
-                同地区
-                <input id="region" readonly placeholder="跟随源实例" />
+                卡数
+                <input aria-label="GPU 数量" id="count" type="number" min="1" max="64" inputmode="numeric" />
               </label>
             </div>
-            <p>按网页顺序选首台匹配主机。</p>
-            <details>
-              <summary>CUDA、驱动和磁盘</summary>
+            <p id="modelOrigin" hidden></p>
+            <div id="available" aria-label="网页识别的 GPU 型号"></div>
+            <details id="filters">
+              <summary>
+                更多筛选
+                <span id="filterSummary"></span>
+              </summary>
               <div class="cols">
                 <label>
                   最低 CUDA 版本
@@ -146,7 +153,7 @@
               <p>只查已加载行，不自动扩容。网页 CUDA 表示驱动支持的版本，镜像兼容性需自行确认。</p>
             </details>
           </div>
-          <details class="card">
+          <details class="card" id="runSettings">
             <summary>
               运行设置
               <span id="runSummary"></span>
@@ -179,6 +186,26 @@
             </p>
           </details>
         </fieldset>
+        <section id="authorization" hidden aria-label="本次授权">
+          <div id="waitChoice" role="radiogroup" aria-label="抢卡时无库存的处理方式">
+            <label class="check">
+              <input type="radio" name="wait" id="untilStock" autocomplete="off" checked />
+              持续等卡
+            </label>
+            <label class="check">
+              <input type="radio" name="wait" id="oneRound" autocomplete="off" />
+              只查一轮
+            </label>
+          </div>
+          <div id="scope" aria-live="polite"></div>
+          <label class="check">
+            <input id="payConsent" type="checkbox" autocomplete="off" />
+            <span>
+              <span id="grantText"></span>
+              允许自动通过本单已识别的兼容提示或一致的费用明细。按开机时平台价付费至关机，不设价格上限。
+            </span>
+          </label>
+        </section>
         <details class="card">
           <summary>使用限制与隐私</summary>
           <p>
@@ -186,7 +213,7 @@
             关闭、标签休眠或电脑睡眠时无法检查。停止任务不会撤销订单或停止官网计费。
           </p>
           <p>
-            单次抢卡最多尝试创建并开机 1
+            按网页顺序选首台符合条件的主机。单次抢卡最多尝试创建并开机 1
             台。请先确认镜像兼容。未识别的弹窗请在官网处理，助手不会重试提交。模拟和监控提醒不会付款。
           </p>
           <div class="row">
@@ -232,30 +259,11 @@
           <input type="checkbox" id="permission" autocomplete="off" />
           <span id="permissionText">已确认平台允许网页监测及当前频率</span>
         </label>
-        <div id="waitChoice" role="radiogroup" aria-label="抢卡时无库存的处理方式" hidden>
-          <label class="check">
-            <input type="radio" name="wait" id="untilStock" autocomplete="off" checked />
-            持续等卡
-          </label>
-          <label class="check">
-            <input type="radio" name="wait" id="oneRound" autocomplete="off" />
-            只查一轮
-          </label>
-        </div>
-        <div id="authorization" hidden>
-          <div id="scope" aria-live="polite"></div>
-          <label class="check">
-            <input id="payConsent" type="checkbox" autocomplete="off" />
-            <span>
-              <span id="grantText"></span>
-              允许自动通过本单已识别的兼容提示或一致的费用明细。按开机时平台价付费至关机，不设价格上限。
-            </span>
-          </label>
-        </div>
+        <button id="authLink" class="link" hidden>查看并勾选本次授权 ↑</button>
         <div id="blocked" role="status" hidden></div>
       </div>
       <div class="row">
-        <button class="primary" id="start" disabled>开始模拟</button>
+        <button class="primary" id="start" disabled aria-describedby="blocked">开始模拟</button>
         <button id="pause" disabled>暂停</button>
         <button id="stop" disabled>停止</button>
       </div>

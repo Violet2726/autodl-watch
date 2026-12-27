@@ -342,9 +342,9 @@
       return { label, input };
     });
   }
-  var selected = (name, filters) => txt(
+  var selected = (name, items) => txt(
     unique(
-      options(name, false, filters).filter((x) => x.input.checked),
+      items.filter((x) => x.input.checked),
       name + "选中项"
     ).label
   );
@@ -365,15 +365,14 @@
     check(new Set(items.map((x) => x.input.value)).size === items.length, "型号重复");
     return items;
   }
-  function labeledCard(name) {
-    return unique(
-      all(document, ".create-wrap .card").filter((e) => all(e, ":scope > .label").some((l) => txt(l) === name)),
-      name
-    );
-  }
   function context(account3, g) {
     check(location.pathname === CLONE, "需要进入克隆选机页面");
     const params = new URL(location.href).searchParams;
+    const labels = all(document, ".create-wrap .card > .label");
+    const labeledCard = (name) => unique(
+      labels.filter((l) => txt(l) === name && visible(l.parentElement)),
+      name
+    ).parentElement;
     const source = txt(one(labeledCard("源实例:"), ":scope > .value", "源实例"));
     const [sourceId, ...names] = source.split(" / ");
     check(
@@ -387,8 +386,15 @@
     const copy = disk[0] === "1";
     const billing = txt(one(labeledCard("计费方式:"), "label[role=radio][aria-checked=true]", "计费方式"));
     const filters = filterGroups();
-    const region = selected("选择地区:", filters), count = Number(selected("GPU数量:", filters));
+    const region = selected("选择地区", options("选择地区:", false, filters));
+    const amounts = options("GPU数量:", false, filters);
+    const count = Number(selected("GPU 数量", amounts));
     check(Number.isSafeInteger(count) && count > 0, "GPU 数量未知");
+    const counts = amounts.filter((x) => !x.input.disabled && enabled(x.label)).map((x) => Number(txt(x.label)));
+    check(
+      counts.every((v) => Number.isSafeInteger(v) && v > 0),
+      "可选 GPU 卡数无法识别，请核对官网"
+    );
     const opts = gpuOptions(filters), models = opts.filter((x) => x.input.checked).map((x) => x.input.value);
     if (g) {
       check(
@@ -412,6 +418,7 @@
       billing,
       region,
       count,
+      counts,
       account: account3,
       models,
       choices: opts.map((x) => x.input.value)
@@ -522,10 +529,11 @@
   function permitted(text2, cmd) {
     const normalized = text2.replaceAll("（", "(").replaceAll("）", ")").replaceAll("，", ",").replace(/。$/, "");
     const gpu = cmd.expected.gpu.replace(/\s/g, "");
+    const supports = (min) => (cmd.expected.cuda !== "99" || !!cmd.expected.driver) && versionOK(cmd.expected.cuda, min);
     if (normalized === "您当前选择的为Ada架构的GPU(40系列、H800等),该架构的GPU需使用CUDA11.3及以上版本的CUDA")
-      return !/^RTX50/i.test(gpu);
+      return !/^(?:RTX(?:20|30|50)|GTX)/i.test(gpu) && supports("11.3");
     if (normalized === "您当前选择的为Blackwell架构的GPU(如50系列等),该架构的GPU需使用CUDA12.8及以上版本的CUDA")
-      return !/^(RTX40|H800)/i.test(gpu);
+      return !/^(?:RTX(?:20|30|40)|GTX|H800)/i.test(gpu) && supports("12.8");
     const fee = /^创建并开机[:：]?([^,]+),([^,]+),配置费用[:：][￥¥](\d+(?:\.\d{1,2})?)\/时,日常费用[:：][￥¥](\d+(?:\.\d{1,2})?)\/日$/.exec(
       normalized
     );
@@ -549,9 +557,14 @@
   }
   function onTakeover(intervene) {
     const events = ["pointerdown", "keydown", "pagehide", "visibilitychange", "popstate", "hashchange"];
+    const manualClick = (event) => {
+      if (event.isTrusted) intervene();
+    };
+    window.addEventListener("click", manualClick, true);
     for (const event of events) window.addEventListener(event, intervene, true);
     window.addEventListener("blur", intervene);
     return () => {
+      window.removeEventListener("click", manualClick, true);
       for (const event of events) window.removeEventListener(event, intervene, true);
       window.removeEventListener("blur", intervene);
     };
@@ -926,7 +939,10 @@
       safeClick(target.label, signal);
       await settled(signal, 120);
       await until(
-        () => hostRows(c).some((x) => x.host.id === h.id && x.host.selected),
+        () => all(document, ".machine-table tbody label[role=radio][aria-checked=true]").some((label) => {
+          const machine2 = label.closest("tr")?.querySelector(".machineId");
+          return machine2 && txt(machine2) === h.id && label.querySelector("input[type=radio]:checked");
+        }),
         signal,
         3e3,
         70,
@@ -1002,6 +1018,8 @@
       check(await account2() === key, "操作期间账号变化，请重新读取", "身份");
       active(signal);
       inspectSafety();
+      if (document.readyState !== "complete")
+        return { ...assertCriteria(cmd), hosts: [], at: Date.now(), loading: true };
     }
     const page = readClone(key, cmd);
     if (cmd.op !== "reloadCheck") {
@@ -1066,30 +1084,41 @@
     let stopped = false;
     let timer;
     const observer = new MutationObserver((mutations) => {
-      if (mutations.some((change) => {
+      let relevant = false;
+      for (const change of mutations) {
         const el = change.target.nodeType === 1 ? change.target : change.target.parentElement;
-        if (change.type === "characterData" && change.oldValue === change.target.nodeValue) return false;
-        if (change.type === "childList" && change.addedNodes.length === 1 && change.removedNodes.length === 1 && change.addedNodes[0].nodeType === 3 && change.removedNodes[0].nodeType === 3 && change.addedNodes[0].nodeValue === change.removedNodes[0].nodeValue)
-          return false;
+        let old = change.oldValue, value = change.target.nodeValue;
+        if (change.type === "childList" && change.addedNodes.length === 1 && change.removedNodes.length === 1 && change.addedNodes[0].nodeType === 3 && change.removedNodes[0].nodeType === 3) {
+          old = change.removedNodes[0].nodeValue;
+          value = change.addedNodes[0].nodeValue;
+        }
+        if (value != null && value === old) continue;
+        if (el?.closest(".user-info,.instanceID") || value && /^\s*\d+\s*\/\s*\d+\s*$/.test(value) && el?.closest(".machine-table tbody td"))
+          return signal();
         if (el?.closest(
-          ".machine-table,.filter-item,.user-info,.instanceID,[role=alert],[role=dialog],[aria-modal=true],.el-message,.el-overlay"
+          ".machine-table,.filter-item,[role=alert],[role=dialog],[aria-modal=true],.el-message,.el-overlay"
         ))
-          return true;
-        if (change.type !== "childList") return false;
-        const relevant = ".machine-table,[role=dialog],[role=alert],[role=alertdialog],[aria-modal=true],.el-overlay,.el-message,.el-notification,input[type=password],iframe";
-        return [...change.addedNodes, ...change.removedNodes].some((node) => {
+          relevant = true;
+        if (relevant || change.type !== "childList") continue;
+        const selector = ".machine-table,[role=dialog],[role=alert],[role=alertdialog],[aria-modal=true],.el-overlay,.el-message,.el-notification,input[type=password],iframe";
+        relevant = [...change.addedNodes, ...change.removedNodes].some((node) => {
           if (node.nodeType !== 1) return false;
           const elem = node;
-          return elem.matches(relevant) || !!elem.querySelector(relevant);
+          return elem.matches(selector) || !!elem.querySelector(selector);
         });
-      }))
-        compare();
+      }
+      if (relevant) compare();
     });
+    function signal() {
+      if (stopped) return;
+      stop();
+      wake();
+    }
     function stop() {
       stopped = true;
       clearTimeout(timer);
       observer.disconnect();
-      window.removeEventListener("popstate", compare);
+      window.removeEventListener("popstate", signal);
       window.removeEventListener("pageshow", compare);
     }
     function compare() {
@@ -1101,8 +1130,7 @@
         }
       } catch {
       }
-      stop();
-      wake();
+      signal();
     }
     observer.observe(document.body, {
       subtree: true,
@@ -1112,7 +1140,7 @@
       attributes: true,
       attributeFilter: ["aria-disabled", "disabled", "aria-checked", "aria-busy", "hidden"]
     });
-    window.addEventListener("popstate", compare);
+    window.addEventListener("popstate", signal);
     window.addEventListener("pageshow", compare);
     compare();
     function arm() {
@@ -1131,6 +1159,7 @@
 
   // src/content/index.ts
   var running;
+  var documentKey = crypto.randomUUID();
   var prepared;
   function expireSelection() {
     prepared?.clear();
@@ -1199,6 +1228,7 @@
         const page = await execute(request, controller.signal);
         if (controller.signal.aborted) throw new Fault("任务", "网页操作已取消");
         if (request.op === "select" && request.taskId) remember(request);
+        if (request.op === "scan" || request.op === "scanReady") page.documentKey = documentKey;
         send({ ok: true, page });
       } catch (error) {
         const e = error instanceof Fault ? error : new Fault("网页", "网页结构异常，请检查后重试");

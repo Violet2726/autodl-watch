@@ -75,7 +75,8 @@ export function catalog(v: unknown): v is Catalog {
   )
 }
 export function page(v: unknown): v is Page {
-  if (!object(v) || !account(v.account)) return false
+  if (!object(v) || !account(v.account) || (v.documentKey !== undefined && !nonempty(v.documentKey, 64)))
+    return false
   if (v.kind === 'list') return typeof v.complete === 'boolean' && rows(v.sources, source)
   return (
     v.kind === 'clone' &&
@@ -86,6 +87,7 @@ export function page(v: unknown): v is Page {
     typeof v.copy === 'boolean' &&
     nonempty(v.billing) &&
     int(v.count, 1) &&
+    (v.counts === undefined || (Array.isArray(v.counts) && v.counts.every((n) => int(n, 1)))) &&
     names(v.models) &&
     v.models.every((x) => v.choices.includes(x)) &&
     rows(v.hosts, host) &&
@@ -115,18 +117,28 @@ function storedJob(v: unknown): v is Job {
     !Array.isArray(v.baseline) ||
     !v.baseline.includes(v.sourceId) ||
     !v.baseline.every(id) ||
+    new Set(v.baseline).size !== v.baseline.length ||
     typeof v.baselineComplete !== 'boolean' ||
     !rows(v.hosts, host) ||
     (v.picked !== undefined && !host(v.picked))
   )
     return false
-  validate(v.plan)
-  if (v.attempted !== undefined || v.phase === 'CONFIRMING' || v.phase === 'VERIFYING' || v.phase === 'REJECTED')
+  const plan = validate(v.plan)
+  if (
+    v.attempted !== undefined ||
+    v.phase === 'CONFIRMING' ||
+    v.phase === 'VERIFYING' ||
+    v.phase === 'REJECTED' ||
+    (v.phase === 'RECORDED' && v.mode === 'once')
+  )
     return (
       v.mode === 'once' &&
       int(v.attempted, 1) &&
+      v.baselineComplete &&
       host(v.picked) &&
       v.picked.selected &&
+      v.picked.region === plan.region &&
+      plan.models.includes(v.picked.gpu) &&
       (v.phase !== 'RECORDED' ||
         (object(v.result) && nonempty(v.result.status) && (v.result.id === undefined || id(v.result.id))))
     )
@@ -171,11 +183,11 @@ export function command(v: unknown): asserts v is Command {
     error
   )
 }
-export function startRequest(v: unknown): asserts v is Start & { tab: number; at: number } {
+export function startRequest(v: unknown): asserts v is Start & { tab: number; documentKey: string } {
   check(
     object(v) &&
       int(v.tab) &&
-      int(v.at) &&
+      nonempty(v.documentKey, 64) &&
       id(v.sourceId) &&
       typeof v.permission === 'boolean' &&
       (v.mode === 'once' || v.mode === 'watch' || v.mode === 'simulate'),

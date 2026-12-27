@@ -77,7 +77,7 @@ export function presets(input: unknown): Preset[] {
     return { name: x.name, plan: validate(x.plan) }
   })
 }
-function versionOK(v: string, min: string) {
+export function versionOK(v: string, min: string) {
   if (!min) return true
   if (!/^\d+(\.\d+){0,3}$/.test(v)) return false
   const a = v.split('.').map(Number),

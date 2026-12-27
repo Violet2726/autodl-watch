@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readdir, readFile } from 'node:fs/promises'
 import { Script } from 'node:vm'
+import { JSDOM } from 'jsdom'
 const names = await readdir('dist')
 const required = [
   'manifest.json',
@@ -44,6 +45,24 @@ assert.deepEqual(manifest.host_permissions, ['https://www.autodl.com/*'])
 assert.deepEqual(manifest.content_scripts[0].matches, manifest.host_permissions)
 assert.equal(manifest.content_scripts[0].run_at, 'document_end')
 assert.deepEqual(manifest.permissions.sort(), ['alarms', 'notifications', 'offscreen', 'sidePanel', 'storage'])
+for (const name of ['panel.html', 'audio.html']) {
+  const { window } = new JSDOM(await readFile('dist/' + name, 'utf8'))
+  try {
+    const nodes = (query) => [...window.document.querySelectorAll(query)]
+    const ids = nodes('[id]').map((e) => e.id)
+    assert.equal(new Set(ids).size, ids.length, name + ' 包含重复 ID')
+    for (const el of nodes('[src],[href]')) {
+      const asset = el.getAttribute('src') ?? el.getAttribute('href')
+      assert.ok(required.includes(asset), name + ' 引用了包外或缺失资源 ' + asset)
+    }
+    for (const el of nodes('[aria-describedby]')) {
+      for (const id of el.getAttribute('aria-describedby').split(/\s+/))
+        assert.ok(ids.includes(id), '缺少提示 ' + id)
+    }
+  } finally {
+    window.close()
+  }
+}
 for (const name of names.filter((n) => n.endsWith('.js'))) {
   const code = await readFile('dist/' + name, 'utf8')
   new Script(code)

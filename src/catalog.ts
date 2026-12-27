@@ -36,8 +36,7 @@ export function modelSuggestions(page: Page, region: string, catalogs: Catalog[]
   const entry = catalogs.find(
     (x) => x.account === page.account && x.region === region && now >= x.at && now - x.at < lifetime
   )
-  if (page.kind === 'clone')
-    return { choices: entry && entry.at >= page.at ? entry.choices : page.choices, caption: '选机页型号' }
+  if (page.kind === 'clone') return { choices: page.choices, caption: '本页可选型号' }
   if (entry) return { choices: entry.choices, caption: region + ' · 最近读取的型号' }
   const choices = [...new Set(page.sources.filter((x) => !region || x.region === region).map((x) => x.gpu))]
   return { choices, caption: choices.length ? '实例列表中的型号 · 进入选机页自动补全' : '' }

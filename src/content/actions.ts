@@ -298,7 +298,11 @@ async function selectHost(g: Guard, h: Host, signal: AbortSignal) {
     safeClick(target.label, signal)
     await settled(signal, 120)
     await until(
-      () => hostRows(c).some((x) => x.host.id === h.id && x.host.selected),
+      () =>
+        all(document, '.machine-table tbody label[role=radio][aria-checked=true]').some((label) => {
+          const machine = label.closest('tr')?.querySelector('.machineId')
+          return machine && txt(machine) === h.id && label.querySelector('input[type=radio]:checked')
+        }),
       signal,
       3000,
       70,
@@ -380,6 +384,9 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
     check((await account()) === key, '操作期间账号变化，请重新读取', '身份')
     active(signal)
     inspectSafety()
+    // 整页尚未完成时只报告筛选已应用，不解析会在 load 时被替换的表行。
+    if (document.readyState !== 'complete')
+      return { ...assertCriteria(cmd), hosts: [], at: Date.now(), loading: true }
   }
   const page = readClone(key, cmd)
   if (cmd.op !== 'reloadCheck') {
