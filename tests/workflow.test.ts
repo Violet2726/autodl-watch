@@ -2,7 +2,7 @@ import { scope } from '../src/authorization'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Fault, type Job, type Command, type Page, type Mode, locked } from '../src/domain'
-import { Workflow, type Ports, matchNew } from '../src/workflow'
+import { Workflow, type Ports, reviewEvidence } from '../src/workflow'
 import { list, clone, source, plan, host } from './fixture'
 
 function mock() {
@@ -22,6 +22,7 @@ function mock() {
     save: async (job) => {
       env.job = structuredClone(job)
     },
+    listSleeping: async () => false,
     activeClone: async () => env.fault !== 'background',
     readJob: async () => (env.fault === 'noRecord' ? undefined : structuredClone(env.job!)),
     ask: async (tab: number, c: Command): Promise<Page> => {
@@ -48,10 +49,12 @@ function mock() {
         if (c.op === 'select') h.selected = h.id === c.expected.id
         if (c.op === 'select' && env.fault === 'price') h.cents = 501
       }
+      p.at = env.fault === 'stale' ? env.now - 26000 : env.now
       return p
     },
     notify: async (t) => {
       env.notes.push(t)
+      if (env.fault === 'notification') throw new Error('channel disconnected')
     },
     waitTab: async () => {},
     openList: async () => 2,
@@ -77,7 +80,7 @@ function mock() {
             : undefined
       },
       manual ? { tab: 2, page: clone } : { tab: 1, page: list },
-      1
+      [1]
     )
   const resume = (why: 'alarm' | 'resume' | 'change' = 'alarm') =>
     new Workflow(io).cycle(structuredClone(env.job!), why)
@@ -107,8 +110,8 @@ test('手动接管选机页，不重复导航，成功核对后只提醒一次',
   await resume()
   assert.ok(!env.calls.includes('enter'))
   assert.equal(env.notes.length, 1)
-  assert.deepEqual(matchNew(env.job!, page), [target])
-  assert.deepEqual(matchNew(env.job!, { ...page, complete: false }), [])
+  assert.deepEqual(reviewEvidence(env.job!, page).target, target)
+  assert.equal(reviewEvidence(env.job!, { ...page, complete: false }).target, undefined)
 })
 test('忽略型号顺序、页面默认选中和报价高低，抢第一台满足硬条件的主机', async () => {
   const { env, start } = mock()
@@ -451,5 +454,71 @@ test('模拟和提醒只要求来源不变，其他实例变动不拦截选机�
     }
     assert.equal(env.job!.phase, mode === 'once' ? 'PAUSED' : 'READY')
     assert.ok(!env.calls.includes('confirmOnce'))
+  }
+})
+
+test('长间隔任务暂停超过快照期限，继续不能把旧页中的行重新标为刚到货', async () => {
+  const { env, start, resume } = mock()
+  env.clone.hosts[0].free = 0
+  await start('watch')
+  const j = env.job!
+  j.plan.interval = 60
+  j.nextRefresh = j.last + 60000
+  j.phase = 'PAUSED'
+  j.next = 0
+  env.clone.hosts[0].free = 2
+  env.now += 31000
+  await resume('resume')
+  assert.equal(env.job!.phase, 'MONITORING')
+  assert.equal(env.job!.next, j.nextRefresh)
+  assert.equal(env.job!.last, j.last)
+  assert.ok(!env.calls.includes('reload') && !env.calls.includes('select'))
+  env.now = j.nextRefresh
+  await resume()
+  assert.ok(env.calls.indexOf('reload') >= 0 && env.calls.indexOf('reload') < env.calls.indexOf('select'))
+})
+
+test('没有主机行也必须校验整张快照时间，过期不算本轮成功读取', async () => {
+  const { env, start } = mock()
+  env.clone.hosts = []
+  env.fault = 'stale'
+  await start('watch', true, true)
+  assert.equal(env.job!.phase, 'BACKOFF')
+  assert.equal(env.job!.checks, 0)
+  assert.equal(env.job!.last, 0)
+})
+
+test('网页核对完成后通知通道拒绝也不改写命中结果、回执或再次下单', async () => {
+  for (const mode of ['watch', 'once'] as const) {
+    const { env, start } = mock()
+    env.fault = 'notification'
+    await start(mode, true, true)
+    assert.equal(env.job!.phase, mode === 'once' ? 'VERIFYING' : 'READY')
+    assert.equal(env.job!.lastError, '')
+    assert.equal(env.notes.length, 1)
+    assert.equal(env.calls.filter((x) => x === 'confirmOnce').length, mode === 'once' ? 1 : 0)
+  }
+})
+
+test('提交前允许明确无关的增删，以最后一次完整列表为基线，同目标新增仍阻止创建', async () => {
+  for (const reason of ['unrelated', 'same', 'incomplete']) {
+    const { env, start, resume } = mock()
+    const old = { ...source, id: 'otherthing-00000011', gpu: 'OTHER' }
+    env.list.sources.push(old)
+    env.clone.hosts[0].free = 0
+    await start('once', true, true)
+    const extra = { ...target, gpu: reason === 'same' ? plan.models[1] : 'OTHER', machine: 'T8机' }
+    env.list.sources = [source, extra]
+    env.list.complete = reason !== 'incomplete'
+    env.clone.hosts[0].free = 2
+    await resume('change')
+    if (reason === 'unrelated') {
+      assert.equal(env.job!.phase, 'VERIFYING')
+      assert.deepEqual(env.job!.baseline, [source.id, extra.id])
+      assert.equal(env.calls.filter((x) => x === 'confirmOnce').length, 1)
+    } else {
+      assert.equal(env.job!.phase, 'PAUSED')
+      assert.ok(!env.calls.includes('confirmOnce'))
+    }
   }
 })

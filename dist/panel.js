@@ -76,7 +76,6 @@
   );
   var formatMoney = (c) => c === null ? "未知" : "¥" + (c / 100).toFixed(2);
   var formatTime = (v) => v ? new Date(v).toLocaleTimeString("zh-CN", { hour12: false }) : "—";
-  var sameList = (a, b) => a.length === b.length && new Set(a).size === a.length && a.every((x) => b.includes(x));
 
   // src/filters.ts
   function runSettings(input2) {
@@ -197,13 +196,18 @@
   }
 
   // src/workflow.ts
-  function matchNew(job, page2) {
-    if (!job.baselineComplete || !job.picked || page2.sources.length !== job.baseline.length + 1 || page2.account !== job.account || !page2.complete || !job.baseline.every((id2) => page2.sources.some((s2) => s2.id === id2)))
-      return [];
+  function reviewEvidence(job, page2) {
     const h = job.picked;
-    return page2.sources.filter(
-      (s2) => s2.id !== job.sourceId && !job.baseline.includes(s2.id) && s2.region === h.region && s2.machine === h.id && s2.gpu === h.gpu && s2.count === job.plan.count
+    if (!h || !job.baselineComplete || !page2?.complete || page2.account !== job.account)
+      return { target: void 0, canReject: false };
+    const added = page2.sources.filter(
+      (s2) => !job.baseline.includes(s2.id) && s2.region === h.region && s2.machine === h.id
     );
+    const matches = added.filter((s2) => s2.gpu === h.gpu && s2.count === job.plan.count);
+    return {
+      target: matches.length === 1 ? matches[0] : void 0,
+      canReject: job.phase === "VERIFYING" && !added.length && page2.sources.some((s2) => s2.id === job.sourceId)
+    };
   }
 
   // src/catalog.ts
@@ -407,17 +411,18 @@
     const pick = page2?.kind === "list" ? page2.sources.find((x) => x.id === val("source")) : void 0;
     const clone = page2?.kind === "clone" ? page2 : void 0;
     const off = pick?.status === "已关机";
+    const hasSources = page2?.kind === "list" && page2.sources.length > 0;
     const region = pick?.region || clone?.region;
     write("region", region || "");
     $("region").title = "跟随源实例，仅支持同地区克隆";
-    write("sourceState", pick?.status || (clone ? "克隆页" : page2 ? "待选择" : "未连接"));
+    write("sourceState", pick?.status || (clone ? "克隆页" : !page2 ? "未连接" : hasSources ? "待选择" : "列表为空"));
     $("sourceState").classList.toggle("ok", off || !!clone);
     write(
       "identity",
-      pick ? pick.id + " · " + pick.gpu + " × " + pick.count : clone ? (clone.name ? clone.name + " · " : "") + clone.sourceId : page2?.kind === "list" ? page2.sources.length ? "" : "列表为空，请检查官网筛选和分页。" : "登录 AutoDL 并打开容器实例列表或克隆页，助手会自动读取。"
+      pick ? pick.id + " · " + pick.gpu + " × " + pick.count : clone ? (clone.name ? clone.name + " · " : "") + clone.sourceId : page2 ? "" : "登录 AutoDL 并打开容器实例列表或克隆页，助手会自动读取。"
     );
     input("copy").checked = clone?.copy ?? copyDraft;
-    visible("copySwitch", !!page2 && !clone);
+    visible("copySwitch", hasSources);
     visible("diskHint", !!clone);
     write("diskHint", clone ? (clone.copy ? "含数据盘" : "仅系统盘") + " · 从实例列表重新进入可更改" : "");
     if (reset && !val("presets") && (pick || clone)) {
@@ -425,7 +430,7 @@
       if (!countEdits) input("count").value = String(clone?.count ?? pick?.count ?? 1);
     }
     disable("copy", !!clone);
-    visible("sourcePicker", !!page2 && !clone);
+    visible("sourcePicker", hasSources);
   }
   function drawModels() {
     const page2 = s.bind?.page, region = val("region");
@@ -505,6 +510,7 @@
     if (p.kind === "clone" && p.loading) return "型号已识别，正在等待主机表。若未更新，请点读取当前页";
     if (p.kind === "clone" && p.billing !== "按量计费") return "仅支持按量计费，请先在官网调整并重新读取";
     if (p.kind === "list") {
+      if (!p.sources.length) return "当前列表没有实例，请核对账号和筛选后重新读取";
       const item = p.sources.find((x) => x.id === val("source"));
       if (!item) return lastSource ? "当前列表未显示上次来源，请检查筛选或重新选择" : "请选择一个已关机的源实例";
       if (item.status !== "已关机") return "该来源未关机，请切换到已关机的实例";
@@ -644,7 +650,8 @@
       "snapshot",
       rows2.length ? description + " · " + source2 + "\n" + formatTime(at) + (historical ? " 历史快照" : " 读取") + " · " + rows2.length + " 行 · " + (useJob ? "按任务条件" : plan ? "按当前草稿" : "请补全条件") : ""
     );
-    const key = JSON.stringify([inventoryKey(rows2), plan, input("only").checked, historical]);
+    const empty = rows2.length ? "本次没有候选主机" : !useJob && p?.kind === "clone" ? p.loading ? "正在等待主机表与网页筛选同步。" : "当前网页暂未显示主机行，请在加载完成后重读。" : useJob && j.last ? "本轮未读到主机行。" : "读取克隆选机页后，这里会显示已加载的主机。";
+    const key = JSON.stringify([inventoryKey(rows2), plan, input("only").checked, historical, empty]);
     if (displayedRows === key) return;
     displayedRows = key;
     box.replaceChildren();
@@ -673,10 +680,7 @@
       if (r.length) div.append(element("div", r.join(" · "), "bad"));
       box.append(div);
     }
-    if (!box.children.length)
-      box.append(
-        element("div", rows2.length ? "本次没有候选主机" : "读取克隆选机页后，这里会显示已加载的主机。", "empty")
-      );
+    if (!box.children.length) box.append(element("div", empty, "empty"));
   }
   function logEntries() {
     const level = val("level");
@@ -732,21 +736,17 @@
     visible("tracking", reviewTarget(s)?.id === j.id && editable(s.job));
     const b = s.bind;
     const page2 = b && b.reviewFor === j.id && b.page.account === j.account && b.page.kind === "list" ? b.page : void 0;
-    const list = page2 ? matchNew(j, page2) : [];
-    visible("record", list.length === 1);
-    visible("acknowledge", j.phase === "VERIFYING" && !list.length);
-    const unchanged = page2?.complete && sameList(
-      j.baseline,
-      page2.sources.map((x) => x.id)
-    );
-    visible("confirmedFailure", j.phase === "VERIFYING" && !!unchanged && j.baselineComplete);
+    const { target, canReject } = reviewEvidence(j, page2);
+    visible("record", !!target);
+    visible("acknowledge", order && !target);
+    visible("confirmedFailure", canReject);
     write(
       "reviewHint",
-      list.length ? "找到匹配的实例，请确认归属。" : j.phase === "VERIFYING" ? !page2 ? "请刷新同账号实例列表，核对官网订单。结果不明时不要重复下单。" : !page2.complete ? "清空搜索和筛选，在同一页显示全部实例后重读。" : unchanged ? "列表暂无新增，仍需核对官网订单。只有明确拒绝才可确认失败。" : "清单变化，无法唯一匹配。若已核实成功或实例已释放，可只记录结果。" : j.baselineComplete ? "手动创建后刷新实例列表，可记录新 ID。" : "启动时列表不完整，请在官网自行核对结果。"
+      target ? "有一个新增 ID 与主机和规格一致，请先在官网确认归属。" : !j.baselineComplete ? "启动时列表不完整，请在官网自行核对结果。" : !page2 ? "请刷新同账号实例列表，核对官网订单和新 ID。" : !page2.complete ? "清空搜索和筛选，在同一页显示全部实例后重读。" : canReject ? "目标主机暂未发现新实例。只有官网明确拒绝且无待处理订单时才可确认失败。" : order ? "无法唯一核实订单，请查看官网。已核实成功时可只记录结果。" : "未找到唯一匹配的新 ID。手动创建后请刷新列表再核对。"
     );
-    if (list.length === 1) write("record", "确认抢到 · " + list[0].id);
+    if (target) write("record", "确认抢到 · " + target.id);
     $("record").onclick = (event) => {
-      if (event.isTrusted && list.length === 1) void send("review", list[0].id, j.id);
+      if (event.isTrusted && target) void send("review", target.id, j.id);
     };
   }
   function render(state) {
@@ -835,7 +835,7 @@
     $("connection").classList.toggle("good", connected);
     visible("focus", !editable2 && !!j && j.tab >= 0);
     const refreshing = j && continuous(j) && j.checks && (j.phase === "PRECHECK" || j.phase === "MONITORING" && !j.next);
-    const title = j?.phase === "READY" ? !j.picked ? "本轮未匹配" : j.mode === "watch" ? "已发现主机" : "模拟命中" : j ? phases[j.phase] : "";
+    const title = j?.phase === "READY" ? !j.picked ? j.hosts.length ? "本轮未匹配" : "本轮未读到主机行" : j.mode === "watch" ? "已发现主机" : "模拟命中" : j ? phases[j.phase] : "";
     write("phase", refreshing ? "刷新库存中" : title);
     visible("pastSource", history);
     if (history) write("pastSource", "来源 " + j.sourceId + " · " + (j.plan.copy ? "含数据盘" : "仅系统盘"));
@@ -1080,7 +1080,11 @@
     disable("scan", true);
     write("scanLabel", "读取中…");
     try {
-      if (await send("scan")) notice();
+      if (await send("scan")) {
+        notice();
+        const p = s.bind?.page;
+        if (p && (p.kind === "list" ? !p.sources.length : !p.hosts.length)) pageSync?.schedule();
+      }
     } finally {
       scanning = false;
       write("scanLabel", "读取当前页");
@@ -1091,7 +1095,9 @@
     $("authorization").scrollIntoView?.({ block: "center" });
     input("payConsent").focus();
   });
-  on("listFocus", () => send("focus", "list", reviewTarget(s)?.id));
+  on("listFocus", async () => {
+    if (await send("focus", "list", reviewTarget(s)?.id)) pageSync?.schedule();
+  });
   $("acknowledge").onclick = (event) => {
     const order = reviewTarget(s);
     if (event.isTrusted && order?.phase === "VERIFYING") void send("review", "已核实抢到", order.id);

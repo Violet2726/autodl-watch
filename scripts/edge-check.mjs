@@ -11,12 +11,13 @@ import { scope } from '../src/authorization.ts'
 import { adaMarkup, listMarkup, markup, plan, source } from '../tests/fixture.ts'
 
 const dist = resolve(process.argv[2] || 'dist')
-const order = process.argv[4] === '--order'
+const recovery = process.argv[3] === '--recovery'
+const order = !recovery && process.argv[4] === '--order'
 const target = 'testtarget-87654321'
 const orderPlan = { ...plan, models: [plan.models[1]] }
 const scopeKey = scope(createHash('sha256').update('fixture').digest('hex'), source.id, orderPlan, false)
-const rounds = Number(process.argv[3] || 7)
-assert.ok(Number.isInteger(rounds) && rounds >= 3 && rounds <= 1000)
+const rounds = recovery ? 0 : Number(process.argv[3] || 7)
+assert.ok(recovery || (Number.isInteger(rounds) && rounds >= 3 && rounds <= 1000))
 const edge = ['ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA']
   .map((k) => join(process.env[k] ?? '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'))
   .find(existsSync)
@@ -114,7 +115,7 @@ function sourceMenu(sourceId) {
       location.assign('/cloneInstance?id=' + sourceId + '&copy_data_disk=1&expand_size=0')
   }
 }
-async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target) {
+async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target, recovery) {
   const out = document.getElementById('bench')
   let writes = 0,
     bytes = 0,
@@ -146,25 +147,143 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
   })
   try {
     const list = await chrome.tabs.create({ url: site + '/console/instance/list', active: false })
+    let freezes = 0,
+      listReplacements = 0
+    chrome.tabs.onReplaced.addListener((added, removed) => {
+      if (removed === list.id) {
+        list.id = added
+        listReplacements++
+      }
+    })
+    chrome.tabs.onUpdated.addListener((id, change) => {
+      if (id === list.id && change.frozen) freezes++
+    })
     const tab = await chrome.tabs.create({
       url: site + '/cloneInstance?id=' + sourceId + '&copy_data_disk=&expand_size=0',
       active: true
     })
     const end = Date.now() + timeout
-    let s
-    do {
-      await pause(100)
-      s = (await chrome.storage.local.get('state')).state
-      if (Date.now() > end) throw Error('自动绑定异常')
-    } while (s?.bind?.tab !== tab.id || !s.bind.page.hosts?.length)
-    const models = document.getElementById('models')
-    models.value = model
-    models.dispatchEvent(new Event('input', { bubbles: true }))
-    document.querySelector('[data-mode=watch]').click()
-    document.getElementById('permission').click()
     const start = document.getElementById('start')
-    while (start.disabled && Date.now() < end) await pause(80)
-    if (start.disabled) throw Error('启动按钮不可用')
+    const click = (id) => document.getElementById(id).click()
+    const state = async () => (await chrome.storage.local.get('state')).state
+    const until = async (check, message) => {
+      while (Date.now() < end) {
+        await pause(100)
+        const current = await state()
+        if (await check(current)) return current
+      }
+      throw Error(
+        message + ' · ' + (await state())?.job?.reason + ' · ' + document.getElementById('notice').textContent
+      )
+    }
+    const set = (id, value) => {
+      const field = document.getElementById(id)
+      field.value = value
+      for (const type of ['input', 'change']) field.dispatchEvent(new Event(type, { bubbles: true }))
+    }
+    await until((s) => s?.bind?.tab === tab.id && s.bind.page.hosts?.length, '自动绑定异常')
+    document.querySelector('[data-mode=watch]').click()
+
+    if (recovery) {
+      const boot = async () => (await chrome.storage.session.get('boot')).boot
+      const network = (state) =>
+        new Promise((resolve) => {
+          const image = new Image()
+          image.onload = image.onerror = resolve
+          image.src = site + '/network/' + state
+        })
+      const watch = async (seconds) => {
+        set('interval', String(seconds))
+        click('permission')
+        await until(() => !start.disabled, '不能开始监控')
+        start.click()
+        return (await until((s) => s.job?.phase === 'MONITORING' && s.job.checks === 1, '未进入监控')).job
+      }
+      const stop = async () => {
+        click('stop')
+        await until((s) => s.job.phase === 'STOPPED' && s.bind?.tab === tab.id, '停止后未重新绑定')
+      }
+      // 从页面等待，期间不向服务工作进程发消息。
+      const first = await watch(47)
+      const original = await boot()
+      await pause(39000)
+      const idle = (await chrome.runtime.getContexts({ contextTypes: ['BACKGROUND'] })).length === 0
+      const woke = (await until((s) => s.job.checks >= 2, '到期未重新唤醒')).job
+      const restarted = original && original !== (await boot())
+      if (!idle || !restarted || woke.errors || woke.id !== first.id || woke.checks !== 2)
+        throw Error('未观察到工作进程回收及同任务恢复')
+      const unloaded = await chrome.tabs.discard(list.id)
+      if (!unloaded?.discarded) throw Error('未卸载后台列表')
+      await until((s) => s.job.listTab === unloaded.id && s.job.phase === 'MONITORING', '列表卸载后任务异常')
+      click('pause')
+      await until((s) => s.job.phase === 'PAUSED' && !start.disabled, '列表卸载后无法暂停')
+      start.click()
+      const awake = (await until((s) => s.job.phase === 'MONITORING' && s.job.checks === 3, '无法重新核对原列表'))
+        .job
+      if (
+        awake.id !== first.id ||
+        awake.errors ||
+        (await chrome.tabs.get(list.id)).discarded ||
+        !(await chrome.tabs.get(tab.id)).active
+      )
+        throw Error('恢复列表时任务、校验或前台异常')
+      await stop()
+
+      const before = await watch(2)
+      await network('down')
+      const broken = (await until((s) => s.job.phase === 'BACKOFF', '未进入断线退避')).job
+      await network('up')
+      await chrome.tabs.reload(tab.id)
+      const after = (await until((s) => s.job.phase === 'MONITORING' && s.job.checks >= 2, '重载后未恢复')).job
+      if (broken.errors !== 1 || after.errors || after.id !== before.id) throw Error('退避后任务或错误计数异常')
+      await stop()
+
+      const last = await watch(4)
+      await chrome.tabs.update(list.id, { active: true })
+      const discarded = await chrome.tabs.discard(tab.id)
+      if (!discarded?.discarded) throw Error('测试标签未被回收')
+      const replaced = discarded.id !== tab.id
+      tab.id = discarded.id
+      await until((s) => s.job.phase === 'PAUSED' && s.job.tab === tab.id, '标签回收时未暂停')
+      click('focus')
+      await until(async () => {
+        const t = await chrome.tabs.get(tab.id)
+        return t.active && !t.discarded && t.status === 'complete' && !start.disabled
+      }, '无法定位并唤醒受控标签')
+      start.click()
+      const resumed = (await until((s) => s.job.phase === 'MONITORING' && s.job.checks >= 2, '标签激活后无法继续'))
+        .job
+      if (resumed.id !== last.id || resumed.errors || resumed.attempted) throw Error('恢复后任务异常')
+      await stop()
+      const test = await send('test')
+      const notifications = Object.keys(await chrome.notifications.getAll()).length
+      if (
+        !test.ok ||
+        !notifications ||
+        !(await chrome.offscreen.hasDocument()) ||
+        (await state()).logs.some((x) => x.message.includes('未能送达'))
+      )
+        throw Error('通知或音频回执异常')
+      await pause(38000)
+      if ((await chrome.offscreen.hasDocument()) || (await chrome.alarms.getAll()).length)
+        throw Error('停止后仍有音频文档或任务闹钟')
+      out.textContent = JSON.stringify({
+        idle,
+        restarted,
+        wakeMs: woke.last - first.last,
+        listReplacements,
+        network: broken.phase,
+        replaced,
+        resumed: resumed.checks,
+        notifications,
+        cleanup: true
+      })
+      return
+    }
+
+    set('models', model)
+    click('permission')
+    await until(() => !start.disabled, '启动按钮不可用')
     start.click()
     while (Date.now() < end) {
       await pause(120)
@@ -182,11 +301,12 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
         counts: [...counts],
         writes,
         bytes,
-        hiddenRows
+        hiddenRows,
+        freezes,
+        listReplacements
       }
       if (orderPlan && j.phase === 'READY') {
         // 只在回环测试副本中发送本地夹具的授权消息，不模拟真实用户勾选。
-        const state = async () => (await chrome.storage.local.get('state')).state
         let bound
         do {
           await pause(100)
@@ -225,23 +345,7 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
           result.order = [lock.phase, final.phase, final.result?.id, final.result?.status]
           break
         }
-        const until = async (check, message) => {
-          while (Date.now() < end) {
-            await pause(100)
-            const current = await state()
-            if (check(current)) return current
-          }
-          throw Error(
-            message + ' · ' + (await state())?.job?.reason + ' · ' + document.getElementById('notice').textContent
-          )
-        }
-        const set = (id, value) => {
-          const field = document.getElementById(id)
-          field.value = value
-          for (const type of ['input', 'change']) field.dispatchEvent(new Event(type, { bubbles: true }))
-        }
         await until((s) => s.bind?.tab === list.id && s.job.phase === 'RECORDED', '核对后未返回列表')
-        const click = (id) => document.getElementById(id).click()
         document.querySelector('[data-mode=simulate]').click()
         set('source', sourceId)
         set('models', 'TEST GPU')
@@ -302,10 +406,17 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
 
 let round = 0,
   hold
+let disconnected = false,
+  listLoads = 0
 const events = []
 const server = createServer((req, res) => {
   const u = new URL(req.url, 'http://127.0.0.1')
   res.setHeader('Cache-Control', 'no-store')
+  if (recovery && u.pathname.startsWith('/network/')) {
+    disconnected = u.pathname === '/network/down'
+    return res.end()
+  }
+  if (disconnected && u.pathname === '/cloneInstance') return req.socket.destroy()
   if (u.pathname === '/hold') {
     hold = res
     return
@@ -321,6 +432,7 @@ const server = createServer((req, res) => {
   if (u.pathname === '/slow') return void setTimeout(() => res.end(), 1850)
   res.setHeader('Content-Type', 'text/html; charset=utf-8')
   if (u.pathname === '/console/instance/list') {
+    if (!events.some((e) => e.key === 'selected')) listLoads++
     let rows = listMarkup
     if (order && events.some((e) => e.key === 'continue')) {
       const row = listMarkup.match(/<tbody>([\s\S]+)<\/tbody>/)[1]
@@ -357,6 +469,7 @@ const server = createServer((req, res) => {
           '<script>document.querySelector(".operation button").onclick=()=>new Image().src="/log?key=unexpected"</script>'
       )
     round++
+    if (rounds >= 100 && round % 100 === 0) console.log('本机加载选机页', round, '次，实例列表', listLoads, '次')
     return res.end(
       shell +
         rows +
@@ -378,7 +491,7 @@ const server = createServer((req, res) => {
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 const site = 'http://127.0.0.1:' + server.address().port
-const timeout = rounds * 4200 + (order ? 45000 : 14000)
+const timeout = recovery ? 165000 : rounds * 4200 + (order ? 45000 : 14000)
 try {
   cpSync(dist, dir, { recursive: true })
   const read = (f) => readFileSync(join(dir, f), 'utf8')
@@ -406,6 +519,8 @@ try {
       assert.ok(
         code.includes('bench-armed') && code.includes('tablesRead++') && code.includes('profile:tablesRead')
       )
+    } else if (recovery) {
+      code = 'chrome.storage.session.set({boot:crypto.randomUUID()});\n' + code
     } else {
       code = code.replace(/async function notify\([^)]*\) \{/, '$& return [];')
       assert.match(code, /function notify\([^)]*\) \{ return \[\]/)
@@ -424,7 +539,7 @@ try {
     '(' +
       panel +
       ')(' +
-      [site, source.id, plan.models[1], timeout, order ? orderPlan : null, scopeKey, target]
+      [site, source.id, plan.models[1], timeout, order ? orderPlan : null, scopeKey, target, recovery]
         .map((v) => JSON.stringify(v))
         .join(',') +
       ')'
@@ -452,40 +567,46 @@ try {
   const raw = output.match(/<pre id="bench">([^<]+)<\/pre>/)?.[1]
   assert.ok(raw?.startsWith('{'), raw || '未取得测试结果')
   const r = JSON.parse(raw)
-  const intervals = r.times.slice(1, -1).map((t, i) => t - r.times[i])
-  const delta = (a, b) =>
-    Number(events.find((e) => e.key === b)?.time) - Number(events.find((e) => e.key === a)?.time)
-  console.log(
-    JSON.stringify({
-      version: man.version,
-      round,
-      intervals,
-      selectMs: delta('available', 'selected'),
-      filterMs: events
-        .filter((e) => e.key === 'remove')
-        .map((e) => e.time - events.find((a) => a.key === 'add' && a.round === e.round).time),
-      ...r
-    })
-  )
-  assert.equal(r.phase, 'READY')
-  assert.equal(r.errors, 0)
-  assert.equal(r.checks, rounds + 1)
-  assert.equal(round, rounds)
-  assert.equal(r.match, 'Z2机')
-  assert.equal(r.attempted, false)
-  assert.equal(r.counts.length, rounds)
-  assert.equal(r.times.length, rounds + 1)
-  assert.equal(events.filter((e) => e.key === 'selected').length, 1)
-  assert.ok(delta('available', 'selected') >= 0)
-  assert.ok(!events.some((e) => e.key === 'unexpected'))
-  if (order) assert.equal(r.hiddenRows, 0, '隐藏的主机页发生渲染')
-  if (order) assert.equal(r.writes, rounds, '常规等卡期间不应有重复写入')
-  assert.deepEqual(
-    events.filter((e) => e.key === 'create' || e.key === 'continue').map((e) => e.key),
-    order ? ['create', 'continue'] : []
-  )
-  if (order) assert.deepEqual(r.order, ['VERIFYING', 'RECORDED', target, '创建中'])
-  if (order) assert.deepEqual(r.navigation, ['READY', 'MONITORING', 'STOPPED'])
+  if (recovery) {
+    assert.ok(r.cleanup && !events.some((e) => ['create', 'continue', 'unexpected'].includes(e.key)))
+    console.log(JSON.stringify({ version: man.version, ...r }))
+  } else {
+    const intervals = r.times.slice(1, -1).map((t, i) => t - r.times[i])
+    const delta = (a, b) =>
+      Number(events.find((e) => e.key === b)?.time) - Number(events.find((e) => e.key === a)?.time)
+    console.log(
+      JSON.stringify({
+        version: man.version,
+        round,
+        listLoads,
+        intervals,
+        selectMs: delta('available', 'selected'),
+        filterMs: events
+          .filter((e) => e.key === 'remove')
+          .map((e) => e.time - events.find((a) => a.key === 'add' && a.round === e.round).time),
+        ...r
+      })
+    )
+    assert.equal(r.phase, 'READY')
+    assert.equal(r.errors, 0)
+    assert.equal(r.checks, rounds + 1)
+    assert.equal(round, rounds)
+    assert.equal(r.match, 'Z2机')
+    assert.equal(r.attempted, false)
+    assert.equal(r.counts.length, rounds)
+    assert.equal(r.times.length, rounds + 1)
+    assert.equal(events.filter((e) => e.key === 'selected').length, 1)
+    assert.ok(delta('available', 'selected') >= 0)
+    assert.ok(!events.some((e) => e.key === 'unexpected'))
+    if (order) assert.equal(r.hiddenRows, 0, '隐藏的主机页发生渲染')
+    if (order) assert.equal(r.writes, rounds + r.listReplacements, '常规等卡与列表换号各只应保存一次')
+    assert.deepEqual(
+      events.filter((e) => e.key === 'create' || e.key === 'continue').map((e) => e.key),
+      order ? ['create', 'continue'] : []
+    )
+    if (order) assert.deepEqual(r.order, ['VERIFYING', 'RECORDED', target, '创建中'])
+    if (order) assert.deepEqual(r.navigation, ['READY', 'MONITORING', 'STOPPED'])
+  }
 } finally {
   server.close()
   server.closeAllConnections()

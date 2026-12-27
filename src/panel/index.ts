@@ -6,7 +6,6 @@ import {
   resumable,
   reviewTarget,
   unresolved,
-  sameList,
   defaults,
   formatMoney,
   formatTime,
@@ -20,7 +19,7 @@ import {
 } from '../domain'
 import { reasons, presets, validate, FRESH, runSettings } from '../filters'
 import { scope } from '../authorization'
-import { matchNew } from '../workflow'
+import { reviewEvidence } from '../workflow'
 import { modelSuggestions } from '../catalog'
 import { savedState } from '../protocol'
 import { followActivePage } from './sync'
@@ -140,10 +139,11 @@ function updateSource(reset = false) {
   const pick = page?.kind === 'list' ? page.sources.find((x) => x.id === val('source')) : undefined
   const clone = page?.kind === 'clone' ? page : undefined
   const off = pick?.status === '已关机'
+  const hasSources = page?.kind === 'list' && page.sources.length > 0
   const region = pick?.region || clone?.region
   write('region', region || '')
   $('region').title = '跟随源实例，仅支持同地区克隆'
-  write('sourceState', pick?.status || (clone ? '克隆页' : page ? '待选择' : '未连接'))
+  write('sourceState', pick?.status || (clone ? '克隆页' : !page ? '未连接' : hasSources ? '待选择' : '列表为空'))
   $('sourceState').classList.toggle('ok', off || !!clone)
   write(
     'identity',
@@ -151,14 +151,12 @@ function updateSource(reset = false) {
       ? pick.id + ' · ' + pick.gpu + ' × ' + pick.count
       : clone
         ? (clone.name ? clone.name + ' · ' : '') + clone.sourceId
-        : page?.kind === 'list'
-          ? page.sources.length
-            ? ''
-            : '列表为空，请检查官网筛选和分页。'
+        : page
+          ? ''
           : '登录 AutoDL 并打开容器实例列表或克隆页，助手会自动读取。'
   )
   input('copy').checked = clone?.copy ?? copyDraft
-  visible('copySwitch', !!page && !clone)
+  visible('copySwitch', hasSources)
   visible('diskHint', !!clone)
   write('diskHint', clone ? (clone.copy ? '含数据盘' : '仅系统盘') + ' · 从实例列表重新进入可更改' : '')
   if (reset && !val('presets') && (pick || clone)) {
@@ -166,7 +164,7 @@ function updateSource(reset = false) {
     if (!countEdits) input('count').value = String(clone?.count ?? pick?.count ?? 1)
   }
   disable('copy', !!clone)
-  visible('sourcePicker', !!page && !clone)
+  visible('sourcePicker', hasSources)
 }
 function drawModels() {
   const page = s.bind?.page,
@@ -255,6 +253,7 @@ function draftProblem() {
   if (p.kind === 'clone' && p.loading) return '型号已识别，正在等待主机表。若未更新，请点读取当前页'
   if (p.kind === 'clone' && p.billing !== '按量计费') return '仅支持按量计费，请先在官网调整并重新读取'
   if (p.kind === 'list') {
+    if (!p.sources.length) return '当前列表没有实例，请核对账号和筛选后重新读取'
     const item = p.sources.find((x) => x.id === val('source'))
     if (!item) return lastSource ? '当前列表未显示上次来源，请检查筛选或重新选择' : '请选择一个已关机的源实例'
     if (item.status !== '已关机') return '该来源未关机，请切换到已关机的实例'
@@ -448,7 +447,16 @@ function renderRows() {
           (useJob ? '按任务条件' : plan ? '按当前草稿' : '请补全条件')
       : ''
   )
-  const key = JSON.stringify([inventoryKey(rows), plan, input('only').checked, historical])
+  const empty = rows.length
+    ? '本次没有候选主机'
+    : !useJob && p?.kind === 'clone'
+      ? p.loading
+        ? '正在等待主机表与网页筛选同步。'
+        : '当前网页暂未显示主机行，请在加载完成后重读。'
+      : useJob && j.last
+        ? '本轮未读到主机行。'
+        : '读取克隆选机页后，这里会显示已加载的主机。'
+  const key = JSON.stringify([inventoryKey(rows), plan, input('only').checked, historical, empty])
   if (displayedRows === key) return
   displayedRows = key
   box.replaceChildren()
@@ -478,10 +486,7 @@ function renderRows() {
     if (r.length) div.append(element('div', r.join(' · '), 'bad'))
     box.append(div)
   }
-  if (!box.children.length)
-    box.append(
-      element('div', rows.length ? '本次没有候选主机' : '读取克隆选机页后，这里会显示已加载的主机。', 'empty')
-    )
+  if (!box.children.length) box.append(element('div', empty, 'empty'))
 }
 function logEntries() {
   const level = val('level')
@@ -550,35 +555,29 @@ function picked(j?: Job) {
   const b = s.bind
   const page =
     b && b.reviewFor === j.id && b.page.account === j.account && b.page.kind === 'list' ? b.page : undefined
-  const list = page ? matchNew(j, page) : []
-  visible('record', list.length === 1)
-  visible('acknowledge', j.phase === 'VERIFYING' && !list.length)
-  const unchanged =
-    page?.complete &&
-    sameList(
-      j.baseline,
-      page.sources.map((x) => x.id)
-    )
-  visible('confirmedFailure', j.phase === 'VERIFYING' && !!unchanged && j.baselineComplete)
+  const { target, canReject } = reviewEvidence(j, page)
+  visible('record', !!target)
+  visible('acknowledge', order && !target)
+  visible('confirmedFailure', canReject)
   write(
     'reviewHint',
-    list.length
-      ? '找到匹配的实例，请确认归属。'
-      : j.phase === 'VERIFYING'
-        ? !page
-          ? '请刷新同账号实例列表，核对官网订单。结果不明时不要重复下单。'
+    target
+      ? '有一个新增 ID 与主机和规格一致，请先在官网确认归属。'
+      : !j.baselineComplete
+        ? '启动时列表不完整，请在官网自行核对结果。'
+        : !page
+          ? '请刷新同账号实例列表，核对官网订单和新 ID。'
           : !page.complete
             ? '清空搜索和筛选，在同一页显示全部实例后重读。'
-            : unchanged
-              ? '列表暂无新增，仍需核对官网订单。只有明确拒绝才可确认失败。'
-              : '清单变化，无法唯一匹配。若已核实成功或实例已释放，可只记录结果。'
-        : j.baselineComplete
-          ? '手动创建后刷新实例列表，可记录新 ID。'
-          : '启动时列表不完整，请在官网自行核对结果。'
+            : canReject
+              ? '目标主机暂未发现新实例。只有官网明确拒绝且无待处理订单时才可确认失败。'
+              : order
+                ? '无法唯一核实订单，请查看官网。已核实成功时可只记录结果。'
+                : '未找到唯一匹配的新 ID。手动创建后请刷新列表再核对。'
   )
-  if (list.length === 1) write('record', '确认抢到 · ' + list[0].id)
+  if (target) write('record', '确认抢到 · ' + target.id)
   $('record').onclick = (event) => {
-    if (event.isTrusted && list.length === 1) void send('review', list[0].id, j.id)
+    if (event.isTrusted && target) void send('review', target.id, j.id)
   }
 }
 function render(state: State) {
@@ -692,7 +691,9 @@ function render(state: State) {
   const title =
     j?.phase === 'READY'
       ? !j.picked
-        ? '本轮未匹配'
+        ? j.hosts.length
+          ? '本轮未匹配'
+          : '本轮未读到主机行'
         : j.mode === 'watch'
           ? '已发现主机'
           : '模拟命中'
@@ -992,7 +993,11 @@ on('scan', async () => {
   disable('scan', true)
   write('scanLabel', '读取中…')
   try {
-    if (await send('scan')) notice()
+    if (await send('scan')) {
+      notice()
+      const p = s.bind?.page
+      if (p && (p.kind === 'list' ? !p.sources.length : !p.hosts.length)) pageSync?.schedule()
+    }
   } finally {
     scanning = false
     write('scanLabel', '读取当前页')
@@ -1003,7 +1008,9 @@ on('authLink', () => {
   $('authorization').scrollIntoView?.({ block: 'center' })
   input('payConsent').focus()
 })
-on('listFocus', () => send('focus', 'list', reviewTarget(s)?.id))
+on('listFocus', async () => {
+  if (await send('focus', 'list', reviewTarget(s)?.id)) pageSync?.schedule()
+})
 $('acknowledge').onclick = (event) => {
   const order = reviewTarget(s)
   if (event.isTrusted && order?.phase === 'VERIFYING') void send('review', '已核实抢到', order.id)

@@ -228,6 +228,7 @@
   }
   function failure(job, err, now) {
     const fault = err instanceof Fault ? err : new Fault("网页", "出现未识别异常，已暂停");
+    delete job.ended;
     job.lastError = fault.message;
     const temporary = ["网络", "加载", "库存"].includes(fault.kind);
     job.errors = temporary ? job.errors + 1 : 0;
@@ -240,13 +241,18 @@
       job.reason += fault.kind === "配置" ? "。请停止任务并调整条件" : "。请核对官网后继续或停止";
     return fault;
   }
-  function matchNew(job, page2) {
-    if (!job.baselineComplete || !job.picked || page2.sources.length !== job.baseline.length + 1 || page2.account !== job.account || !page2.complete || !job.baseline.every((id2) => page2.sources.some((s) => s.id === id2)))
-      return [];
+  function reviewEvidence(job, page2) {
     const h = job.picked;
-    return page2.sources.filter(
-      (s) => s.id !== job.sourceId && !job.baseline.includes(s.id) && s.region === h.region && s.machine === h.id && s.gpu === h.gpu && s.count === job.plan.count
+    if (!h || !job.baselineComplete || !page2?.complete || page2.account !== job.account)
+      return { target: void 0, canReject: false };
+    const added = page2.sources.filter(
+      (s) => !job.baseline.includes(s.id) && s.region === h.region && s.machine === h.id
     );
+    const matches = added.filter((s) => s.gpu === h.gpu && s.count === job.plan.count);
+    return {
+      target: matches.length === 1 ? matches[0] : void 0,
+      canReject: job.phase === "VERIFYING" && !added.length && page2.sources.some((s) => s.id === job.sourceId)
+    };
   }
   function verifyPage(page2, j) {
     check(
@@ -269,6 +275,11 @@
         check(now < j.until, "已达到监控时长", "任务");
       }
     }
+    // 通知通道独立于业务回执。即使音频、通知或附属日志失败，任务也不应重新执行。
+    notify(title, message) {
+      return this.io.notify(title, message).catch(() => {
+      });
+    }
     async phase(j, p, s) {
       this.alive();
       j.phase = p;
@@ -285,6 +296,12 @@
       const received = this.io.now();
       check(received >= sent, "系统时间发生回拨，请校准后继续", "任务");
       check(received - sent <= FRESH, "读取主机耗时超过 25 秒，未使用本轮数据", "加载");
+      check(
+        Number.isSafeInteger(page2.at) && page2.at <= received + 1e3,
+        "网页与后台时间不一致，请刷新选机页后继续",
+        "任务"
+      );
+      check(received - page2.at <= FRESH, "主机快照已超过 25 秒，未使用本轮数据", "加载");
       for (const h of page2.hosts) {
         const age = received - h.at;
         check(Number.isSafeInteger(h.at) && age >= -1e3, "网页与后台时间不一致，请刷新选机页后继续", "任务");
@@ -303,15 +320,17 @@
         "源实例规格发生变化",
         "身份"
       );
-      if (j.mode === "once")
+      if (j.mode === "once") {
+        check(list.complete, "原实例列表不完整，请清空筛选并在一页显示全部实例", "身份");
         check(
-          list.complete && sameList(
-            j.baseline,
-            list.sources.map((s) => s.id)
+          !list.sources.some(
+            (s) => !j.baseline.includes(s.id) && s.region === j.plan.region && j.plan.models.includes(s.gpu) && s.count === j.plan.count
           ),
-          "实例清单已变化，请人工核对",
+          "已有新增实例符合本次目标，请先到官网核实，避免重复创建",
           "身份"
         );
+        j.baseline = list.sources.map((s) => s.id);
+      }
       j.sourceCheckedAt = this.io.now();
     }
     async submitOnce(j) {
@@ -324,8 +343,10 @@
       assertAuthorized(j, now);
       check(!reasons(h, j.plan, now).length, "报价已过期或主机不符，请重查", "费用");
       j.attempted = now;
+      j.phase = "CONFIRMING";
+      j.reason = "已锁定本次提交，正在核对官网确认流程";
       try {
-        await this.phase(j, "CONFIRMING", "已锁定本次提交，正在核对官网确认流程");
+        await io.save(j);
       } catch (e) {
         const prior = await io.readJob().catch(() => void 0);
         if (prior?.id === j.id && prior.phase === "VALIDATING" && prior.attempted === void 0) {
@@ -335,14 +356,20 @@
         throw e;
       }
       const saved = await io.readJob();
-      this.alive(j);
       check(
         saved?.id === j.id && saved.phase === "CONFIRMING" && saved.attempted === now && saved.tab === j.tab && saved.listTab === j.listTab && saved.authorization?.scope === j.authorization?.scope && sameList(saved.baseline, j.baseline) && saved.picked?.selected && saved.picked.at === h.at && sameOffer(saved.picked, h),
         "无法核实本次提交记录",
         "任务"
       );
+      if (io.cancelled() || io.now() >= j.until || reasons(h, j.plan, io.now()).length) {
+        delete j.attempted;
+        j.phase = io.now() >= j.until ? "STOPPED" : "PAUSED";
+        j.reason = io.cancelled() ? "已在发送创建前取消，未下单" : "时限或报价已失效，未发送创建，请重新核对";
+        await io.save(j, "警告");
+        return;
+      }
+      this.alive(j);
       assertAuthorized(saved, io.now());
-      check(!reasons(h, j.plan, io.now()).length, "报价已过期", "费用");
       const submitted = verifyPage(
         await io.ask(j.tab, {
           op: "confirmOnce",
@@ -364,9 +391,9 @@
       j.phase = "VERIFYING";
       j.reason = "已点击创建和继续，尚未确认平台受理。请核对官网订单和新实例";
       await io.save(j);
-      await io.notify("请核对新实例", h.id + " · " + h.gpu + " × " + j.plan.count + "，请查看官网受理结果和新 ID");
+      await this.notify("请核对新实例", h.id + " · " + h.gpu + " × " + j.plan.count + "，请查看官网受理结果和新 ID");
     }
-    async start(input, bound, listTab) {
+    async start(input, bound, listTabs = []) {
       check(input.mode === "simulate" || input.mode === "watch" || input.mode === "once", "运行模式无效", "权限");
       check(input.mode !== "watch" || input.permission === true, "请先确认平台允许持续监测及所选频率", "权限");
       const plan = structuredClone(validate(input.plan));
@@ -387,8 +414,17 @@
         );
       }
       this.alive();
-      const srcTab = live.kind === "list" ? bound.tab : listTab ?? await this.io.openList();
-      const list = live.kind === "list" ? live : await this.io.ask(srcTab, { op: "scan" });
+      let srcTab = bound.tab, list = live;
+      if (live.kind === "clone") {
+        if (!listTabs.length) listTabs = [await this.io.openList()];
+        for (const id2 of listTabs) {
+          this.alive();
+          srcTab = id2;
+          list = await this.io.ask(id2, { op: "scan" });
+          check(list.kind === "list" && list.account === live.account, "请核对实例列表和选机页的登录账号", "身份");
+          if (list.complete || input.mode !== "once" && list.sources.some((x) => x.id === input.sourceId)) break;
+        }
+      }
       check(list.kind === "list" && list.account === live.account, "未找到同账号的实例列表", "身份");
       const source2 = getSource(list, input.sourceId, plan);
       if (input.mode === "once")
@@ -452,8 +488,11 @@
         }
         const g = { account: j.account, sourceId: j.sourceId, plan: j.plan, until: j.until };
         const sourceAge = io.now() - (j.sourceCheckedAt ?? 0);
-        if (why !== "start" && (reloaded || !local && !routine || !j.sourceCheckedAt || sourceAge < 0 || sourceAge >= 3e4))
-          await this.verifyList(j);
+        const required = reloaded || !local && !routine || !j.sourceCheckedAt || sourceAge < 0;
+        if (why !== "start" && (required || sourceAge >= 3e4)) {
+          if (!required && j.baselineComplete && await io.listSleeping(j.listTab)) j.sourceCheckedAt = io.now();
+          else await this.verifyList(j);
+        }
         let ready;
         if (j.tab < 0) {
           await this.phase(j, "NAVIGATING", "在独立标签页进入克隆设置");
@@ -470,6 +509,9 @@
           } else if (continuous(j) && io.now() >= refreshAt) {
             this.alive(j);
             await io.reload(j.tab);
+          } else if (continuous(j) && j.last && io.now() - j.last > FRESH) {
+            j.next = refreshAt;
+            return await this.phase(j, "MONITORING", "上次库存已过期，等待原定时间刷新");
           }
         }
         this.alive(j);
@@ -482,15 +524,15 @@
         if (!first) {
           j.errors = 0;
           if (!continuous(j)) {
-            const result = j.hosts.length ? "未找到匹配主机" : "主机表为空";
+            const result = j.hosts.length ? "未找到匹配主机" : "主机表为空，暂未读到主机行";
             const hint = j.mode === "simulate" ? "模拟只查一轮。要持续等卡，请选「监控提醒」或「单次抢卡」。" : "本次只查一轮。需要继续等待，请选「持续等卡」。";
-            return this.phase(j, "READY", result + "，未提交。" + hint);
+            return await this.phase(j, "READY", result + "，未提交。" + hint);
           }
           if (change || why === "resume" && refreshAt > j.last) j.nextRefresh = refreshAt;
           else j.nextRefresh = j.last + j.plan.interval * 1e3;
           j.next = j.nextRefresh;
           const reason = !j.hosts.length ? "主机表为空" : j.hosts.some((h2) => h2.free >= j.plan.count) ? "有空闲卡，当前配置未匹配，可在「主机」查看原因" : "已读 " + j.hosts.length + " 台，暂无足够的空闲卡";
-          return this.phase(j, "MONITORING", reason + "。继续等卡");
+          return await this.phase(j, "MONITORING", reason + "。继续等卡");
         }
         await this.phase(j, "VALIDATING", "匹配到 " + first.id + "，正在核对来源、主机和费用");
         await this.verifyList(j);
@@ -517,7 +559,7 @@
           j.mode === "watch" ? "已备好表单并停止刷新，请人工核价" : "模拟通过，表单已核对，未提交"
         );
         if (continuous(j))
-          await io.notify(
+          await this.notify(
             "发现符合条件的主机",
             h.id + " · " + h.gpu + " × " + j.plan.count + " · ¥" + (h.cents * j.plan.count / 100).toFixed(2) + "/时，最终由你核价创建"
           );
@@ -528,7 +570,7 @@
           j.lastError = error instanceof Fault ? error.message : "未取得明确回执";
           j.reason = j.lastError + "。已锁定，请核对官网，勿重复下单";
           await io.save(j, "警告", error instanceof Fault ? error.kind : "任务");
-          await io.notify("请核实创建结果", j.reason);
+          await this.notify("请核实创建结果", j.reason);
           return;
         }
         if (io.cancelled()) return;
@@ -544,7 +586,7 @@
           j.reason = "更多菜单未打开。请在新标签页手动进入同一源实例的克隆选机页，再点继续任务";
         }
         await io.save(j, "错误", e.kind);
-        if (j.phase !== "BACKOFF") await io.notify("选机任务暂停", j.reason);
+        if (j.phase !== "BACKOFF") await this.notify("选机任务暂停", j.reason);
       }
     }
   };
@@ -633,17 +675,24 @@
       void chrome.tabs.sendMessage(id2, { channel: "watch-page", op: "cancel" }, { frameId: 0 }).catch(() => {
       });
   }
-  async function tabInfo(id2) {
+  async function tabInfo(id2, allowSleeping = false) {
     const tab = await chrome.tabs.get(id2).catch(() => void 0);
     check(tab, "受控标签页已关闭，请停止任务后重新读取", "网页");
     check(tab.url?.startsWith(SITE + "/"), "请切换到 www.autodl.com 的实例列表或克隆页面");
     const path = new URL(tab.url).pathname;
     check(path !== "/login", "请在官网重新登录", "登录");
-    check(!tab.discarded && !tab.frozen, "受控标签页已休眠，请激活后继续", "网页");
+    check(allowSleeping || !tab.discarded && !tab.frozen, "受控标签页已休眠，请激活后继续", "网页");
     return { path, tab };
   }
-  async function ask(tab, command, documentId, cancelled) {
-    const { path, tab: info } = await tabInfo(tab);
+  function sleepingList(tab) {
+    return !tab.active && !tab.pendingUrl && (tab.discarded ? tab.status === "unloaded" : !!tab.frozen && tab.status === "complete");
+  }
+  async function ask(tab, command, documentId, cancelled, sourceList = false) {
+    const { path, tab: info } = await tabInfo(tab, sourceList);
+    if (sourceList && (info.frozen || info.discarded)) {
+      check(command.op === "scan" && path === LIST, "原实例列表已切换，请核对页面后继续");
+      await reload(tab, void 0, cancelled, LIST);
+    }
     if (command.op === "reloadCheck" && info.status === "loading") await waitTab(tab, "clone", cancelled);
     if (command.op === "confirmOnce") {
       const [front] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -655,6 +704,12 @@
     }
     check(!cancelled?.(), "操作已取消", "任务");
     check(path === LIST || path === CLONE, "请打开容器实例列表或克隆选机页");
+    const scanning = command.op === "scan" || command.op === "scanReady";
+    let replaced = false;
+    function changed(id2, update) {
+      if (id2 === tab && (update.status === "loading" || update.url)) replaced = true;
+    }
+    if (scanning) chrome.tabs.onUpdated.addListener(changed);
     let result;
     try {
       result = await limit(
@@ -670,11 +725,13 @@
       cancel(tab);
       if (e instanceof Fault) throw e;
       throw new Fault("加载", "网页脚本未连接，请刷新 AutoDL 标签页后重试");
+    } finally {
+      if (scanning) chrome.tabs.onUpdated.removeListener(changed);
     }
+    check(!replaced, "页面发生切换或刷新，请等待读取新页面", "加载");
     check(reply(result), "网页回复格式异常，请刷新 AutoDL 页面");
     if (!result.ok) throw new Fault(result.kind, result.message);
-    if (command.op === "scan" || command.op === "scanReady")
-      check(result.page.documentKey, "网页脚本尚未更新，请刷新 AutoDL 页面后重试", "网页");
+    if (scanning) check(result.page.documentKey, "网页脚本尚未更新，请刷新 AutoDL 页面后重试", "网页");
     return result.page;
   }
   async function waitTab(tab, kind, cancelled) {
@@ -719,9 +776,10 @@
   function acceptDocument(sender) {
     return waiting?.(sender) === true;
   }
-  async function reload(id2, previousDocument, cancelled) {
-    const { path, tab } = await tabInfo(id2);
-    check(path === CLONE, "标签页不再是克隆页面");
+  async function reload(id2, previousDocument, cancelled, expected = CLONE) {
+    const { path, tab } = await tabInfo(id2, expected === LIST);
+    check(path === expected, "待刷新标签已切换，请先核对网页");
+    if (expected === LIST) check(sleepingList(tab), "原实例列表状态已变化，请激活列表后继续");
     check(!cancelled?.(), "已取消", "任务");
     let finish;
     const loaded = new Promise((resolve) => {
@@ -743,9 +801,9 @@
     interruptReload = () => finish();
     try {
       await chrome.tabs.reload(id2);
-      const documentId = await limit(loaded, 15e3, "等待选机页刷新超时");
+      const documentId = await limit(loaded, 15e3, "等待网页刷新超时");
       check(!cancelled?.(), "操作已取消", "任务");
-      check((await tabInfo(id2)).path === CLONE, "刷新后选机页发生变化");
+      check((await tabInfo(id2)).path === expected, "刷新后页面发生变化，请重新核对");
       return documentId;
     } finally {
       interruptReload = void 0;
@@ -756,21 +814,26 @@
 
   // src/background/notify.ts
   async function notify(title, message) {
-    const results = await Promise.allSettled([
-      chrome.notifications.create({ type: "basic", iconUrl: "icon128.png", title, message, priority: 2 }),
-      (async () => {
-        if (!await chrome.offscreen.hasDocument()) {
-          await chrome.offscreen.createDocument({
-            url: "audio.html",
-            reasons: [chrome.offscreen.Reason.AUDIO_PLAYBACK],
-            justification: "仅在任务提醒或用户测试时播放本地提示音"
-          });
-        }
-        const played = await chrome.runtime.sendMessage({ channel: "watch-sound" });
-        if (!played) throw new Error();
-      })()
-    ]);
-    return results.map((v, i) => v.status === "rejected" ? ["桌面通知", "提示音"][i] : "").filter(Boolean);
+    const results = await limit(
+      Promise.allSettled([
+        chrome.notifications.create({ type: "basic", iconUrl: "icon128.png", title, message, priority: 2 }),
+        (async () => {
+          if (!await chrome.offscreen.hasDocument()) {
+            await chrome.offscreen.createDocument({
+              url: "audio.html",
+              reasons: [chrome.offscreen.Reason.AUDIO_PLAYBACK],
+              justification: "仅在任务提醒或用户测试时播放本地提示音"
+            });
+          }
+          const played = await chrome.runtime.sendMessage({ channel: "watch-sound" });
+          if (!played) throw new Error();
+        })()
+      ]),
+      4500,
+      "通知超时，请检查 Edge 和系统通知"
+    );
+    const failed = results.map((v, i) => v.status === "rejected" ? ["桌面通知", "提示音"][i] : "").filter(Boolean);
+    check(!failed.length, failed.join("、") + "未能送达，请检查 Edge 和系统通知", "任务");
   }
 
   // src/catalog.ts
@@ -862,7 +925,7 @@
       return;
     }
     if (!busy(j)) {
-      await Promise.all([chrome.alarms.clear(WAKE), chrome.alarms.clear(WATCHDOG)]);
+      await Promise.allSettled([chrome.alarms.clear(WAKE), chrome.alarms.clear(WATCHDOG)]);
       return;
     }
     const next = Math.min(j.until, j.next || Date.now() + 9e4);
@@ -892,15 +955,15 @@
     } catch {
       throw new Fault("任务", "本地状态未保存，请检查扩展存储并核对官网订单");
     }
-    if (change !== "job" || !j) return;
-    const text2 = busy(j) ? "ON" : locked(j) || s.pendingOrder ? "!" : j.phase === "READY" && j.picked ? "✓" : "";
+    if (change !== "job") return;
+    const text2 = busy(j) ? "ON" : locked(j) || s.pendingOrder ? "!" : j?.phase === "READY" && j.picked ? "✓" : "";
     async function badge() {
       if (badgeText === text2) return;
       await chrome.action.setBadgeText({ text: text2 });
       if (text2) await chrome.action.setBadgeBackgroundColor({ color: text2 === "!" ? "#bf5418" : "#5145ca" });
       badgeText = text2;
     }
-    await Promise.all([schedule(j), Promise.allSettled([badge(), observe(j)])]);
+    await Promise.all([j && schedule(j), Promise.allSettled([badge(), j && observe(j)])]);
   }
   function ports(s, token, previousDocument, documentId) {
     working = s.job && !editable(s.job) ? s.job.id : "";
@@ -914,6 +977,10 @@
         previousDocument = void 0;
       },
       cancelled,
+      async listSleeping(id2) {
+        const { path, tab } = await tabInfo(id2, true);
+        return path === LIST && sleepingList(tab);
+      },
       async activeClone(id2) {
         const { path, tab } = await tabInfo(id2);
         return tab.active && path === CLONE && tab.status === "complete" && (await activeTab())?.id === id2;
@@ -926,7 +993,9 @@
         current = tab;
         try {
           const doc = tab === s.job?.tab ? documentId ?? previousDocument : void 0;
-          const page2 = await ask(tab, c, doc, cancelled);
+          const j = s.job;
+          const sourceList = !!j && busy(j) && continuous(j) && j.baselineComplete && tab === j.listTab && c.op === "scan";
+          const page2 = await ask(tab, c, doc, cancelled, sourceList);
           if (c.op === "configure" && page2.kind === "clone" && page2.loading) {
             await waitTab(tab, "clone", cancelled);
             check(!cancelled(), "已取消", "任务");
@@ -953,10 +1022,12 @@
         await store(s, "job");
       },
       async notify(title, message) {
-        const failed = await limit(notify(title, message), 4500, "通知超时").catch(() => ["通知"]);
-        if (failed.length) {
-          log(s, failed.join("、") + "未能送达，请检查 Edge 和系统通知", "任务", "警告");
-          await store(s);
+        try {
+          await notify(title, message);
+        } catch (error) {
+          log(s, error instanceof Fault ? error.message : "提醒失败，请检查 Edge 和系统通知", "任务", "警告");
+          await store(s).catch(() => {
+          });
         }
       }
     };
@@ -1006,17 +1077,12 @@
       }
       throw new Fault("网页", "请切换至已加载的实例列表或克隆选机页");
     }
-    let replaced = false;
-    function changed(id2, update) {
-      if (id2 === tab.id && (update.status === "loading" || update.url)) replaced = true;
-    }
-    chrome.tabs.onUpdated.addListener(changed);
     let page2;
     try {
       page2 = await ask(tab.id, { op: automatic ? "scanReady" : "scan" });
       const latest = await activeTab();
       check(
-        !replaced && tab.id === latest?.id && latest.url === tab.url && latest.status !== "loading",
+        tab.id === latest?.id && latest.url === tab.url && latest.status !== "loading",
         "页面发生切换或刷新，请等待读取新页面"
       );
       if (order?.phase === "VERIFYING")
@@ -1027,17 +1093,15 @@
         await store(s);
       }
       throw error;
-    } finally {
-      chrome.tabs.onUpdated.removeListener(changed);
     }
     const reviewFor = page2.kind === "list" && page2.account === order?.account ? order.id : void 0;
     const at = Date.now();
     if (page2.kind === "clone") s.catalogs = addCatalog(s.catalogs ?? [], page2, at);
-    const retry = automatic && page2.kind === "clone" && !page2.hosts.length;
+    const retry = automatic && !(page2.kind === "clone" ? page2.hosts.length : page2.sources.length);
     if (automatic && s.bind?.tab === tab.id && s.bind.page.documentKey === page2.documentKey && s.bind.reviewFor === reviewFor) {
       const old = s.bind.page;
       if (page2.kind === "list" && old.kind === "list" && old.account === page2.account && old.complete === page2.complete && JSON.stringify(old.sources) === JSON.stringify(page2.sources))
-        return false;
+        return retry;
       if (page2.kind === "clone" && old.kind === "clone" && page2.loading === old.loading && page2.name === old.name && at >= s.bind.at && (retry || at - s.bind.at < 3e3) && page2.sourceId === old.sourceId && page2.account === old.account && page2.copy === old.copy && page2.region === old.region && page2.count === old.count && JSON.stringify(page2.counts) === JSON.stringify(old.counts) && page2.billing === old.billing && sameList(page2.models, old.models) && sameList(page2.choices, old.choices) && inventoryKey(page2.hosts) === inventoryKey(old.hosts))
         return retry;
     }
@@ -1045,7 +1109,7 @@
     if (!automatic)
       log(
         s,
-        page2.kind === "list" ? "已读取 " + page2.sources.length + " 个实例" : "已读取 " + page2.hosts.length + " 行主机",
+        page2.kind === "list" ? "已读取 " + page2.sources.length + " 个实例" : page2.loading ? "已读到型号，主机表尚未同步" : "已读取 " + page2.hosts.length + " 行主机",
         "网页"
       );
     await store(s);
@@ -1073,34 +1137,43 @@
       "请先刷新并读取同账号的实例列表",
       "身份"
     );
+    check((await activeTab())?.id === b.tab, "当前标签已切换，请回到已核对的实例列表再操作", "身份");
+    const page2 = await ask(b.tab, { op: "scan" });
+    check(
+      page2.kind === "list" && page2.documentKey === b.page.documentKey && (await activeTab())?.id === b.tab,
+      "实例列表已刷新或切换，请重新读取后核对",
+      "身份"
+    );
     if (outcome === "确认失败") {
       check(
-        j.mode === "once" && j.phase === "VERIFYING" && j.baselineComplete && b.page.complete && sameList(
-          j.baseline,
-          b.page.sources.map((x) => x.id)
+        j.mode === "once" && reviewEvidence(j, b.page).canReject && reviewEvidence(j, page2).canReject && sameList(
+          b.page.sources.map((x) => x.id),
+          page2.sources.map((x) => x.id)
         ),
-        "列表不完整或有变动，不能确认失败",
+        "列表不完整、已变化或目标主机有新增，请重新读取后核对",
         "身份"
       );
       const fresh = await ask(await openList(true), { op: "scan" });
       check(
-        fresh.kind === "list" && fresh.account === j.account && fresh.complete && sameList(
-          j.baseline,
+        fresh.kind === "list" && reviewEvidence(j, fresh).canReject && sameList(
+          b.page.sources.map((x) => x.id),
           fresh.sources.map((x) => x.id)
         ),
-        "新列表与提交前不同，仍保持锁定",
+        "复查清单有变化或无法排除创建，请重新核对官网",
         "身份"
       );
       j.phase = "REJECTED";
-      j.reason = "已人工确认官网拒绝，完整列表无变化";
+      j.reason = "本人已确认官网拒绝，已复查完整列表，目标主机无新增";
       log(s, j.reason, "任务", "警告");
     } else {
-      check(typeof outcome === "string" && matchNew(j, b.page)[0]?.id === outcome, "请重新核对目标 ID", "身份");
-      const page2 = await ask(b.tab, { op: "scan" });
-      check(page2.kind === "list" && page2.documentKey === b.page.documentKey, "实例列表已刷新，请重新读取后核对");
-      const [target] = matchNew(j, page2);
+      check(
+        typeof outcome === "string" && reviewEvidence(j, b.page).target?.id === outcome,
+        "请重新核对目标 ID",
+        "身份"
+      );
+      const { target } = reviewEvidence(j, page2);
       check(target && target.id === outcome, "新 ID 或主机规格发生变化，请核对官网", "身份");
-      j.result = target;
+      j.result = { id: target.id, status: target.status };
       j.phase = "RECORDED";
       j.reason = "已确认抢到，本次任务已结束";
       log(s, "已核对新实例 " + target.id);
@@ -1133,8 +1206,10 @@
           );
           check((await activeTab())?.id === s.bind.tab, "标签页已切换，本次未启动。请核对当前页后重新开始", "身份");
           const tabs = s.bind.page.kind === "clone" ? await chrome.tabs.query({ url: SITE + LIST + "*" }) : [];
-          const list = tabs.find((t) => t.id !== void 0 && !t.discarded && !t.frozen && pagePath(t.url) === LIST);
-          await new Workflow(io).start(input, s.bind, list?.id);
+          const lists = tabs.flatMap(
+            (t) => t.id !== void 0 && !t.discarded && !t.frozen && pagePath(t.url) === LIST ? [t.id] : []
+          );
+          await new Workflow(io).start(input, s.bind, lists);
           return;
         }
         case "pause":
@@ -1171,22 +1246,22 @@
           }
           break;
         case "test":
-          await io.notify("AutoDL 选机助手", "这是本机提醒测试");
+          await notify("AutoDL 选机助手", "这是本机提醒测试");
           return;
         case "focus": {
-          const job = input === "list" ? reviewTarget(s) : currentJob();
+          const list = input === "list";
+          const job = list ? reviewTarget(s) : currentJob();
           check(job && job.id === msg.job, "请核对当前任务后定位页面", "任务");
-          if (input === "list") {
-            const info = await tabInfo(job.listTab).catch(() => void 0);
-            if (info?.path !== LIST) {
-              await openList(true);
-              return;
-            }
+          if (list && pagePath((await activeTab())?.url) === LIST) return;
+          const id2 = list ? job.listTab : job.tab;
+          const info = list ? await tabInfo(id2, true).catch(() => void 0) : await tabInfo(id2, true);
+          if (list && info?.path !== LIST) {
+            await openList(true);
+            return;
           }
-          const id2 = input === "list" ? job.listTab : job.tab;
-          const { tab } = await tabInfo(id2);
+          check(info && (info.path === LIST || info.path === CLONE), "标签页已经切换，请核对官网");
           await chrome.tabs.update(id2, { active: true });
-          await chrome.windows.update(tab.windowId, { focused: true });
+          await chrome.windows.update(info.tab.windowId, { focused: true });
           return;
         }
         case "review": {
@@ -1203,7 +1278,7 @@
           delete s.job;
           delete s.catalogs;
           s.logs = [];
-          break;
+          return await store(s, "job");
         default:
           throw new Fault("任务", "不支持的操作");
       }
@@ -1278,7 +1353,7 @@
     );
     return true;
   });
-  chrome.tabs.onRemoved.addListener((id2) => {
+  function detached(id2, replacement = -1) {
     void queue(async () => {
       const s = await load(), j = s.job;
       if (id2 === s.bind?.tab) {
@@ -1286,21 +1361,35 @@
         await store(s);
       }
       if (!j || !locked(j) || unresolved(j) || id2 !== j.tab && id2 !== j.listTab) return;
-      if (id2 === j.tab) j.tab = -1;
-      if (id2 === j.listTab) j.listTab = -1;
+      const isList = id2 === j.listTab;
+      if (replacement >= 0) {
+        const next = await chrome.tabs.get(replacement).catch(() => void 0);
+        const valid = next?.url && pagePath(next.url) === (isList ? LIST : CLONE) && (isList || new URL(next.url).searchParams.get("id") === j.sourceId);
+        if (!valid) replacement = -1;
+        else if (isList && next?.discarded && sleepingList(next) && j.baselineComplete && listening(j)) {
+          j.listTab = replacement;
+          await store(s, "job");
+          return;
+        }
+      }
+      if (isList) j.listTab = replacement;
+      else j.tab = replacement;
       j.phase = "PAUSED";
       j.next = 0;
-      j.reason = "任务依赖的标签页已关闭。请停止后重新打开实例列表或克隆页";
+      j.reason = replacement < 0 ? "任务依赖的标签页已关闭或已切换。请停止后重新打开实例列表或克隆页" : (isList ? "原实例列表" : "选机页") + "已被浏览器替换，请激活并等待加载后再继续";
       await ports(s, epoch).save(j, "警告", "网页");
       await ports(s, epoch).notify("选机任务暂停", j.reason);
     });
-  });
+  }
+  chrome.tabs.onRemoved.addListener((id2) => detached(id2));
+  chrome.tabs.onReplaced.addListener((added, removed) => detached(removed, added));
   chrome.alarms.onAlarm.addListener((a) => {
     if (a.name === WAKE || a.name === WATCHDOG) void queue(tick);
   });
   async function initialize() {
     await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
-    await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+    await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {
+    });
     const s = await load(), j = s.job;
     const { active } = await chrome.storage.session.get("active");
     if (!await recoverOrder(s) && j && busy(j)) {

@@ -12,7 +12,6 @@ import {
 } from '../domain'
 import { FRESH, reasons, verifyQuote, sameOffer } from '../filters'
 import { continueButton, waitForPrompt } from './confirmation'
-import { readyToScan } from './catalog'
 import {
   account,
   accountLabel,
@@ -29,6 +28,8 @@ import {
   options,
   readClone,
   readList,
+  listReady,
+  tableMatches,
   sourceRows,
   summary,
   txt,
@@ -213,27 +214,32 @@ async function settled(signal: AbortSignal, quiet: number | (() => number) = 650
   inspectSafety()
 }
 function assertCriteria(g: Guard, c = context(g.account, g)) {
-  check(c.count === g.plan.count && sameList(c.models, g.plan.models), '页面筛选条件已变化', '配置')
+  check(
+    c.count === g.plan.count && sameList(c.models, g.plan.models),
+    '网页筛选条件已变化，请恢复后继续或停止并重新配置',
+    '配置'
+  )
   return c
 }
 async function configure(g: Guard, signal: AbortSignal) {
   const { plan } = g
-  const c = context(g.account, g)
+  let c = context(g.account, g)
   check(
     plan.models.every((x) => c.choices.includes(x)),
     '该地区页面未提供所填型号，请按网页原文填写',
     '配置'
   )
+  check(c.counts?.includes(plan.count), '该卡数在官网不可选，请停止并调整卡数', '配置')
   if (!plan.extraPage && c.count === plan.count && sameList(c.models, plan.models)) return
   const amount = unique(
     options('GPU数量:').filter((x) => txt(x.label) === String(plan.count)),
     'GPU 卡数'
   )
-  check(!amount.input.disabled, '卡数不可选', '配置')
   if (!amount.input.checked) {
     safeClick(amount.label, signal)
     await settled(signal)
-    check(context(g.account, g).count === plan.count, '网页未应用卡数', '配置')
+    c = context(g.account, g)
+    check(c.count === plan.count, '网页未应用卡数', '配置')
   }
   // 先加后减，防止短暂清空全部型号。
   const changes = [
@@ -282,10 +288,8 @@ async function configure(g: Guard, signal: AbortSignal) {
 }
 async function selectHost(g: Guard, h: Host, signal: AbortSignal) {
   const c = assertCriteria(g)
-  const target = unique(
-    hostRows(c).filter((x) => x.host.id === h.id),
-    '候选主机'
-  )
+  const target = hostRows(c).find((x) => x.host.id === h.id)
+  check(target, '候选主机已离开列表，请重新核对库存', '库存')
   const recheck = (fresh: Host) => {
     check(
       sameOffer(h, fresh) && !reasons(h, g.plan, Date.now()).length && !reasons(fresh, g.plan, Date.now()).length,
@@ -323,17 +327,29 @@ async function selectHost(g: Guard, h: Host, signal: AbortSignal) {
   check(enabled(action), '网页当前不允许创建，请人工检查', '库存')
   return final
 }
+function preview(key: string): Page {
+  if (location.pathname === LIST) return readList(key)
+  if (!all(document, '.machine-table table.el-table__body').length)
+    return { ...context(key), hosts: [], loading: true, at: Date.now() }
+  const page = readClone(key)
+  return page.models.length && page.hosts.some((h) => !page.models.includes(h.gpu))
+    ? { ...page, loading: true, hosts: [] }
+    : page
+}
+
 export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> {
   if (cmd.op === 'confirmOnce') return confirmOnce(cmd, signal)
   if (cmd.op === 'scanReady') {
-    check(readyToScan(), '页面尚未就绪', '加载')
+    inspectSafety()
+    check(
+      location.pathname === LIST ? listReady() : all(document, '.select-server .filter-item label').length,
+      '页面尚未就绪',
+      '加载'
+    )
     const key = await account()
     active(signal)
     inspectSafety()
-    if (location.pathname === LIST) return readList(key)
-    if (all(document, '.machine-table table.el-table__body').length === 0)
-      return { ...context(key), hosts: [], loading: true, at: Date.now() }
-    return readClone(key)
+    return preview(key)
   }
   await until(
     () => {
@@ -347,17 +363,25 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
     document.body,
     '登录状态'
   )
+  let emptySince: number | undefined
   await until(
     () => {
       const ready =
         !loading() &&
         (location.pathname === LIST
-          ? all(document, '.el-table.instance-table tbody tr').length > 0
+          ? listReady()
           : location.pathname === CLONE &&
             all(document, '.machine-table table.el-table__body').some((t) => !!t.querySelector('tbody')) &&
             gpuLabelsReady())
-      if (!ready) inspectSafety(false, true)
-      return ready
+      if (!ready) {
+        emptySince = undefined
+        inspectSafety(false, true)
+        return false
+      }
+      if (location.pathname !== LIST || document.querySelector('.el-table.instance-table tbody tr')) return true
+      inspectSafety()
+      emptySince ??= performance.now()
+      return performance.now() - emptySince >= 1500
     },
     signal,
     12500,
@@ -368,7 +392,7 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
   const key = await account()
   active(signal)
   inspectSafety()
-  if (cmd.op === 'scan') return location.pathname === LIST ? readList(key) : readClone(key)
+  if (cmd.op === 'scan') return preview(key)
   check(key === cmd.account && Date.now() < cmd.until, '账号发生变化或已超时', '身份')
   if (cmd.op === 'enter') {
     check(location.pathname === LIST, '实例列表已切换')
@@ -379,7 +403,6 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
     return selectHost(cmd, cmd.expected, signal)
   }
   if (cmd.op === 'configure') {
-    if (!all(document, '.machine-table tbody tr').length) await settled(signal)
     await configure(cmd, signal)
     check((await account()) === key, '操作期间账号变化，请重新读取', '身份')
     active(signal)
@@ -389,15 +412,42 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
       return { ...assertCriteria(cmd), hosts: [], at: Date.now(), loading: true }
   }
   const page = readClone(key, cmd)
-  if (cmd.op !== 'reloadCheck') {
-    assertCriteria(cmd, page)
-    check(
-      page.hosts.every((h) => cmd.plan.models.includes(h.gpu)),
-      '主机表未同步筛选条件，请等待加载完成',
-      '加载'
-    )
-  }
-  return page
+  if (cmd.op === 'reloadCheck') return page
+  assertCriteria(cmd, page)
+  if (page.hosts.length && page.hosts.every((h) => cmd.plan.models.includes(h.gpu))) return page
+  // 异步挂载或筛选后可能短暂显示空表、旧行。只等待 DOM，不再点击或刷新。
+  emptySince = undefined
+  await until(
+    () => {
+      inspectSafety(false, true)
+      if (loading() || !document.querySelector('.machine-table table.el-table__body tbody')) {
+        emptySince = undefined
+        return false
+      }
+      if (document.querySelector('.machine-table tbody tr')) {
+        emptySince = undefined
+        return tableMatches(cmd.plan.models)
+      }
+      emptySince ??= performance.now()
+      return performance.now() - emptySince >= 2500
+    },
+    signal,
+    4500,
+    250,
+    document.body,
+    '主机表未同步筛选条件，'
+  )
+  check((await account()) === key, '操作期间账号变化，请重新读取', '身份')
+  active(signal)
+  inspectSafety()
+  const settledPage = readClone(key, cmd)
+  assertCriteria(cmd, settledPage)
+  check(
+    settledPage.hosts.every((h) => cmd.plan.models.includes(h.gpu)),
+    '主机表未同步筛选条件，请等待加载完成',
+    '加载'
+  )
+  return settledPage
 }
 
 // 后台校验本次启动授权并写入防重记录后才会发送此指令。

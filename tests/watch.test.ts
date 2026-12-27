@@ -164,3 +164,18 @@ test('账号或路由改变即使库存未变也通知后台复查且不重复�
     stop()
   }
 })
+
+test('手动切换筛选时即使表格还是旧行也要重新核对，停止后不再监听', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  let calls = 0
+  const stop = observeInventory(current(), () => calls++)
+  const option = document.querySelector<HTMLInputElement>('.filter-item input[type=checkbox]')!
+  option.click()
+  await flush()
+  assert.equal(calls, 1)
+  stop()
+  option.click()
+  await flush()
+  assert.equal(calls, 1)
+})

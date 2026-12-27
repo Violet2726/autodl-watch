@@ -30,6 +30,7 @@ export interface Ports {
   reload(tab: number): Promise<void>
   waitTab(tab: number, kind: 'list' | 'clone'): Promise<void>
   notify(title: string, message: string): Promise<void>
+  listSleeping(tab: number): Promise<boolean>
   activeClone(tab: number): Promise<boolean>
   readJob(): Promise<Job | undefined>
   cancelled(): boolean
@@ -51,6 +52,7 @@ function getSource(page: InstancePage, id: string, p: Plan): Source {
 }
 export function failure(job: Job, err: unknown, now: number) {
   const fault = err instanceof Fault ? err : new Fault('网页', '出现未识别异常，已暂停')
+  delete job.ended
   job.lastError = fault.message
   const temporary = ['网络', '加载', '库存'].includes(fault.kind)
   job.errors = temporary ? job.errors + 1 : 0
@@ -68,26 +70,19 @@ export function failure(job: Job, err: unknown, now: number) {
     job.reason += fault.kind === '配置' ? '。请停止任务并调整条件' : '。请核对官网后继续或停止'
   return fault
 }
-export function matchNew(job: Job, page: InstancePage): Source[] {
-  if (
-    !job.baselineComplete ||
-    !job.picked ||
-    page.sources.length !== job.baseline.length + 1 ||
-    page.account !== job.account ||
-    !page.complete ||
-    !job.baseline.every((id) => page.sources.some((s) => s.id === id))
-  )
-    return []
+// 只比较本次订单能归属的新增记录。来源消失或目标机有歧义时，不能依据清单确认失败。
+export function reviewEvidence(job: Job, page?: InstancePage) {
   const h = job.picked
-  return page.sources.filter(
-    (s) =>
-      s.id !== job.sourceId &&
-      !job.baseline.includes(s.id) &&
-      s.region === h.region &&
-      s.machine === h.id &&
-      s.gpu === h.gpu &&
-      s.count === job.plan.count
+  if (!h || !job.baselineComplete || !page?.complete || page.account !== job.account)
+    return { target: undefined, canReject: false }
+  const added = page.sources.filter(
+    (s) => !job.baseline.includes(s.id) && s.region === h.region && s.machine === h.id
   )
+  const matches = added.filter((s) => s.gpu === h.gpu && s.count === job.plan.count)
+  return {
+    target: matches.length === 1 ? matches[0] : undefined,
+    canReject: job.phase === 'VERIFYING' && !added.length && page.sources.some((s) => s.id === job.sourceId)
+  }
 }
 
 function verifyPage(page: Page, j: Job) {
@@ -114,6 +109,10 @@ export class Workflow {
       check(now < j.until, '已达到监控时长', '任务')
     }
   }
+  // 通知通道独立于业务回执。即使音频、通知或附属日志失败，任务也不应重新执行。
+  private notify(title: string, message: string) {
+    return this.io.notify(title, message).catch(() => {})
+  }
   private async phase(j: Job, p: Phase, s: string) {
     this.alive()
     j.phase = p
@@ -133,6 +132,12 @@ export class Workflow {
     const received = this.io.now()
     check(received >= sent, '系统时间发生回拨，请校准后继续', '任务')
     check(received - sent <= FRESH, '读取主机耗时超过 25 秒，未使用本轮数据', '加载')
+    check(
+      Number.isSafeInteger(page.at) && page.at <= received + 1000,
+      '网页与后台时间不一致，请刷新选机页后继续',
+      '任务'
+    )
+    check(received - page.at <= FRESH, '主机快照已超过 25 秒，未使用本轮数据', '加载')
     // 页面和后台分属不同进程。只对轻微超前的时间取更早的请求起点，绝不延长报价期限。
     for (const h of page.hosts) {
       const age = received - h.at
@@ -152,16 +157,22 @@ export class Workflow {
       '源实例规格发生变化',
       '身份'
     )
-    if (j.mode === 'once')
+    if (j.mode === 'once') {
+      check(list.complete, '原实例列表不完整，请清空筛选并在一页显示全部实例', '身份')
+      // 仅接纳明确无关的变化。等待中若有人创建了同区同型号同卡数的实例，不能再自动下单。
       check(
-        list.complete &&
-          sameList(
-            j.baseline,
-            list.sources.map((s) => s.id)
-          ),
-        '实例清单已变化，请人工核对',
+        !list.sources.some(
+          (s) =>
+            !j.baseline.includes(s.id) &&
+            s.region === j.plan.region &&
+            j.plan.models.includes(s.gpu) &&
+            s.count === j.plan.count
+        ),
+        '已有新增实例符合本次目标，请先到官网核实，避免重复创建',
         '身份'
       )
+      j.baseline = list.sources.map((s) => s.id)
+    }
     j.sourceCheckedAt = this.io.now()
   }
 
@@ -177,8 +188,10 @@ export class Workflow {
     check(!reasons(h, j.plan, now).length, '报价已过期或主机不符，请重查', '费用')
     // 这一笔写入是唯一提交边界。回读不一致、发送中断及未知回执一律只核对。
     j.attempted = now
+    j.phase = 'CONFIRMING'
+    j.reason = '已锁定本次提交，正在核对官网确认流程'
     try {
-      await this.phase(j, 'CONFIRMING', '已锁定本次提交，正在核对官网确认流程')
+      await io.save(j)
     } catch (e) {
       // 仅在未发送指令且能读回原有未提交记录时，才允许回到暂停状态。
       const prior = await io.readJob().catch(() => undefined)
@@ -189,7 +202,6 @@ export class Workflow {
       throw e
     }
     const saved = await io.readJob()
-    this.alive(j)
     check(
       saved?.id === j.id &&
         saved.phase === 'CONFIRMING' &&
@@ -204,8 +216,16 @@ export class Workflow {
       '无法核实本次提交记录',
       '任务'
     )
+    // 仅本次尚未调用 confirmOnce 的执行栈能证明未发送。重启后不得走此分支。
+    if (io.cancelled() || io.now() >= j.until || reasons(h, j.plan, io.now()).length) {
+      delete j.attempted
+      j.phase = io.now() >= j.until ? 'STOPPED' : 'PAUSED'
+      j.reason = io.cancelled() ? '已在发送创建前取消，未下单' : '时限或报价已失效，未发送创建，请重新核对'
+      await io.save(j, '警告')
+      return
+    }
+    this.alive(j)
     assertAuthorized(saved, io.now())
-    check(!reasons(h, j.plan, io.now()).length, '报价已过期', '费用')
     const submitted = verifyPage(
       await io.ask(j.tab, {
         op: 'confirmOnce',
@@ -229,9 +249,9 @@ export class Workflow {
     j.phase = 'VERIFYING'
     j.reason = '已点击创建和继续，尚未确认平台受理。请核对官网订单和新实例'
     await io.save(j)
-    await io.notify('请核对新实例', h.id + ' · ' + h.gpu + ' × ' + j.plan.count + '，请查看官网受理结果和新 ID')
+    await this.notify('请核对新实例', h.id + ' · ' + h.gpu + ' × ' + j.plan.count + '，请查看官网受理结果和新 ID')
   }
-  async start(input: Start, bound: { tab: number; page: Page }, listTab?: number) {
+  async start(input: Start, bound: { tab: number; page: Page }, listTabs: number[] = []) {
     check(input.mode === 'simulate' || input.mode === 'watch' || input.mode === 'once', '运行模式无效', '权限')
     check(input.mode !== 'watch' || input.permission === true, '请先确认平台允许持续监测及所选频率', '权限')
     const plan = structuredClone(validate(input.plan))
@@ -255,8 +275,18 @@ export class Workflow {
       )
     }
     this.alive()
-    const srcTab = live.kind === 'list' ? bound.tab : (listTab ?? (await this.io.openList()))
-    const list = live.kind === 'list' ? live : await this.io.ask(srcTab, { op: 'scan' })
+    let srcTab = bound.tab,
+      list = live
+    if (live.kind === 'clone') {
+      if (!listTabs.length) listTabs = [await this.io.openList()]
+      for (const id of listTabs) {
+        this.alive()
+        srcTab = id
+        list = await this.io.ask(id, { op: 'scan' })
+        check(list.kind === 'list' && list.account === live.account, '请核对实例列表和选机页的登录账号', '身份')
+        if (list.complete || (input.mode !== 'once' && list.sources.some((x) => x.id === input.sourceId))) break
+      }
+    }
     check(list.kind === 'list' && list.account === live.account, '未找到同账号的实例列表', '身份')
     const source = getSource(list, input.sourceId, plan)
     if (input.mode === 'once')
@@ -323,11 +353,12 @@ export class Workflow {
       const g: Guard = { account: j.account, sourceId: j.sourceId, plan: j.plan, until: j.until }
       // 等卡时只周期性重读原列表。恢复、选机和提交仍各自重新核对来源。
       const sourceAge = io.now() - (j.sourceCheckedAt ?? 0)
-      if (
-        why !== 'start' &&
-        (reloaded || (!local && !routine) || !j.sourceCheckedAt || sourceAge < 0 || sourceAge >= 30000)
-      )
-        await this.verifyList(j)
+      const required = reloaded || (!local && !routine) || !j.sourceCheckedAt || sourceAge < 0
+      if (why !== 'start' && (required || sourceAge >= 30000)) {
+        // 定期检查不唤醒冻结列表。命中后必须先复读来源，不能据此跳过任何交易核对。
+        if (!required && j.baselineComplete && (await io.listSleeping(j.listTab))) j.sourceCheckedAt = io.now()
+        else await this.verifyList(j)
+      }
       let ready: { hosts: Job['hosts']; received: number } | undefined
       if (j.tab < 0) {
         await this.phase(j, 'NAVIGATING', '在独立标签页进入克隆设置')
@@ -351,6 +382,10 @@ export class Workflow {
         } else if (continuous(j) && io.now() >= refreshAt) {
           this.alive(j)
           await io.reload(j.tab)
+        } else if (continuous(j) && j.last && io.now() - j.last > FRESH) {
+          // 长间隔内恢复时不得提前刷新，也不能仅靠重读旧 DOM 重置报价时间。
+          j.next = refreshAt
+          return await this.phase(j, 'MONITORING', '上次库存已过期，等待原定时间刷新')
         }
       }
       this.alive(j)
@@ -363,12 +398,12 @@ export class Workflow {
       if (!first) {
         j.errors = 0
         if (!continuous(j)) {
-          const result = j.hosts.length ? '未找到匹配主机' : '主机表为空'
+          const result = j.hosts.length ? '未找到匹配主机' : '主机表为空，暂未读到主机行'
           const hint =
             j.mode === 'simulate'
               ? '模拟只查一轮。要持续等卡，请选「监控提醒」或「单次抢卡」。'
               : '本次只查一轮。需要继续等待，请选「持续等卡」。'
-          return this.phase(j, 'READY', result + '，未提交。' + hint)
+          return await this.phase(j, 'READY', result + '，未提交。' + hint)
         }
         // 计时从读表完成算起，慢加载不会造成连续补刷。仅 DOM 变更沿用原截止时间。
         if (change || (why === 'resume' && refreshAt > j.last)) j.nextRefresh = refreshAt
@@ -379,7 +414,7 @@ export class Workflow {
           : j.hosts.some((h) => h.free >= j.plan.count)
             ? '有空闲卡，当前配置未匹配，可在「主机」查看原因'
             : '已读 ' + j.hosts.length + ' 台，暂无足够的空闲卡'
-        return this.phase(j, 'MONITORING', reason + '。继续等卡')
+        return await this.phase(j, 'MONITORING', reason + '。继续等卡')
       }
       await this.phase(j, 'VALIDATING', '匹配到 ' + first.id + '，正在核对来源、主机和费用')
       await this.verifyList(j)
@@ -406,7 +441,7 @@ export class Workflow {
         j.mode === 'watch' ? '已备好表单并停止刷新，请人工核价' : '模拟通过，表单已核对，未提交'
       )
       if (continuous(j))
-        await io.notify(
+        await this.notify(
           '发现符合条件的主机',
           h.id +
             ' · ' +
@@ -424,7 +459,7 @@ export class Workflow {
         j.lastError = error instanceof Fault ? error.message : '未取得明确回执'
         j.reason = j.lastError + '。已锁定，请核对官网，勿重复下单'
         await io.save(j, '警告', error instanceof Fault ? error.kind : '任务')
-        await io.notify('请核实创建结果', j.reason)
+        await this.notify('请核实创建结果', j.reason)
         return
       }
       if (io.cancelled()) return
@@ -440,7 +475,7 @@ export class Workflow {
         j.reason = '更多菜单未打开。请在新标签页手动进入同一源实例的克隆选机页，再点继续任务'
       }
       await io.save(j, '错误', e.kind)
-      if (j.phase !== 'BACKOFF') await io.notify('选机任务暂停', j.reason)
+      if (j.phase !== 'BACKOFF') await this.notify('选机任务暂停', j.reason)
     }
   }
 }

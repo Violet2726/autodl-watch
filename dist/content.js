@@ -319,14 +319,29 @@
     check(new Set(result.map((x) => x.source.id)).size === rows.length, "实例 ID 重复");
     return result;
   }
+  function instanceTotal() {
+    const total = all(document, ".el-pagination__total");
+    const match = total.length === 1 && /^共(\d+)条$/.exec(compact(total[0]));
+    return match ? Number(match[1]) : void 0;
+  }
+  function rowsConsistent(rows, total) {
+    return rows ? total === void 0 || rows <= total : total === 0;
+  }
+  function listReady() {
+    const body = all(document, ".el-table.instance-table table.el-table__body");
+    return body.some(
+      (t) => t.querySelector("tbody") && rowsConsistent(t.querySelectorAll("tbody > tr").length, instanceTotal())
+    );
+  }
   function readList(account3) {
     const sources = sourceRows().map((x) => x.source);
-    const total = all(document, ".el-pagination__total");
+    const count = instanceTotal();
+    check(rowsConsistent(sources.length, count), "实例列表行和总数尚未同步，请等待加载完成", "加载");
     const unfiltered = ["搜索实例名称/ID", "筛选标签/子账号"].every((name) => {
       const fields = all(document, 'input[placeholder="' + name + '"]');
       return fields.length === 1 && !fields[0].value;
     });
-    const complete = total.length === 1 && compact(total[0]) === "共" + sources.length + "条" && unfiltered;
+    const complete = count === sources.length && unfiltered;
     return { kind: "list", account: account3, sources, complete };
   }
   function filterGroups() {
@@ -434,6 +449,10 @@
     if (lines.length !== 1 + struck.length || struck.some((s, i) => txt(s) !== lines[i + 1])) return null;
     const match = /^[￥¥](\d+(?:\.\d{1,2})?)\/时$/.exec(lines[0]);
     return match ? money(match[1]) : null;
+  }
+  function tableMatches(models) {
+    const rows = table(one(document, ".machine-table", "主机表"), ["算力型号/显存"]);
+    return rows.length > 0 && rows.every(({ cells }) => models.includes(txt(cells[0]).split("\n")[0].trim()));
   }
   function hostRows(c) {
     const root = one(document, ".machine-table", "主机表");
@@ -648,64 +667,6 @@
     });
   }
 
-  // src/content/catalog.ts
-  function observeCatalog(announce) {
-    let last = "", timer, generation = 0;
-    async function read() {
-      timer = void 0;
-      if (location.pathname !== CLONE) {
-        last = "";
-        return;
-      }
-      const version = ++generation;
-      try {
-        const accountKey = await account2();
-        if (version !== generation || location.pathname !== CLONE) return;
-        const { choices, region } = context(accountKey);
-        const signature = JSON.stringify([accountKey, region, choices]);
-        if (signature !== last) {
-          last = signature;
-          announce({ account: accountKey, region, choices, at: Date.now() });
-        }
-      } catch {
-      }
-    }
-    function schedule() {
-      clearTimeout(timer);
-      timer = setTimeout(() => void read(), 100);
-    }
-    const observer = new MutationObserver((events) => {
-      if (location.pathname !== CLONE) {
-        last = "";
-        return;
-      }
-      if (!last && timer === void 0 || events.some((m) => {
-        const el = m.target.nodeType === 1 ? m.target : m.target.parentElement;
-        return el?.closest(".user-info,.filter-item,.instanceID") || [...m.addedNodes].some(
-          (n) => n.nodeType === 1 && (n.matches(".select-server,.filter-item,.user-info") || !!n.querySelector(".st-checkbox,.user-info"))
-        );
-      }))
-        schedule();
-    });
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-      attributes: true,
-      attributeFilter: ["aria-checked"]
-    });
-    schedule();
-    return () => {
-      ++generation;
-      clearTimeout(timer);
-      observer.disconnect();
-    };
-  }
-  function readyToScan() {
-    const root = location.pathname === CLONE ? ".select-server .filter-item label" : location.pathname === LIST ? ".el-table.instance-table tbody tr" : "";
-    return !!root && [...document.querySelectorAll(root)].some(visible);
-  }
-
   // src/content/actions.ts
   function active(signal) {
     check(!signal.aborted, "操作已取消", "任务");
@@ -863,27 +824,32 @@
     inspectSafety();
   }
   function assertCriteria(g, c = context(g.account, g)) {
-    check(c.count === g.plan.count && sameList(c.models, g.plan.models), "页面筛选条件已变化", "配置");
+    check(
+      c.count === g.plan.count && sameList(c.models, g.plan.models),
+      "网页筛选条件已变化，请恢复后继续或停止并重新配置",
+      "配置"
+    );
     return c;
   }
   async function configure(g, signal) {
     const { plan } = g;
-    const c = context(g.account, g);
+    let c = context(g.account, g);
     check(
       plan.models.every((x) => c.choices.includes(x)),
       "该地区页面未提供所填型号，请按网页原文填写",
       "配置"
     );
+    check(c.counts?.includes(plan.count), "该卡数在官网不可选，请停止并调整卡数", "配置");
     if (!plan.extraPage && c.count === plan.count && sameList(c.models, plan.models)) return;
     const amount = unique(
       options("GPU数量:").filter((x) => txt(x.label) === String(plan.count)),
       "GPU 卡数"
     );
-    check(!amount.input.disabled, "卡数不可选", "配置");
     if (!amount.input.checked) {
       safeClick(amount.label, signal);
       await settled(signal);
-      check(context(g.account, g).count === plan.count, "网页未应用卡数", "配置");
+      c = context(g.account, g);
+      check(c.count === plan.count, "网页未应用卡数", "配置");
     }
     const changes = [
       ...plan.models.filter((x) => !c.models.includes(x)),
@@ -923,10 +889,8 @@
   }
   async function selectHost(g, h, signal) {
     const c = assertCriteria(g);
-    const target = unique(
-      hostRows(c).filter((x) => x.host.id === h.id),
-      "候选主机"
-    );
+    const target = hostRows(c).find((x) => x.host.id === h.id);
+    check(target, "候选主机已离开列表，请重新核对库存", "库存");
     const recheck = (fresh2) => {
       check(
         sameOffer(h, fresh2) && !reasons(h, g.plan, Date.now()).length && !reasons(fresh2, g.plan, Date.now()).length,
@@ -963,17 +927,26 @@
     check(enabled(action), "网页当前不允许创建，请人工检查", "库存");
     return final;
   }
+  function preview(key) {
+    if (location.pathname === LIST) return readList(key);
+    if (!all(document, ".machine-table table.el-table__body").length)
+      return { ...context(key), hosts: [], loading: true, at: Date.now() };
+    const page = readClone(key);
+    return page.models.length && page.hosts.some((h) => !page.models.includes(h.gpu)) ? { ...page, loading: true, hosts: [] } : page;
+  }
   async function execute(cmd, signal) {
     if (cmd.op === "confirmOnce") return confirmOnce(cmd, signal);
     if (cmd.op === "scanReady") {
-      check(readyToScan(), "页面尚未就绪", "加载");
+      inspectSafety();
+      check(
+        location.pathname === LIST ? listReady() : all(document, ".select-server .filter-item label").length,
+        "页面尚未就绪",
+        "加载"
+      );
       const key2 = await account2();
       active(signal);
       inspectSafety();
-      if (location.pathname === LIST) return readList(key2);
-      if (all(document, ".machine-table table.el-table__body").length === 0)
-        return { ...context(key2), hosts: [], loading: true, at: Date.now() };
-      return readClone(key2);
+      return preview(key2);
     }
     await until(
       () => {
@@ -987,11 +960,19 @@
       document.body,
       "登录状态"
     );
+    let emptySince;
     await until(
       () => {
-        const ready = !loading() && (location.pathname === LIST ? all(document, ".el-table.instance-table tbody tr").length > 0 : location.pathname === CLONE && all(document, ".machine-table table.el-table__body").some((t) => !!t.querySelector("tbody")) && gpuLabelsReady());
-        if (!ready) inspectSafety(false, true);
-        return ready;
+        const ready = !loading() && (location.pathname === LIST ? listReady() : location.pathname === CLONE && all(document, ".machine-table table.el-table__body").some((t) => !!t.querySelector("tbody")) && gpuLabelsReady());
+        if (!ready) {
+          emptySince = void 0;
+          inspectSafety(false, true);
+          return false;
+        }
+        if (location.pathname !== LIST || document.querySelector(".el-table.instance-table tbody tr")) return true;
+        inspectSafety();
+        emptySince ??= performance.now();
+        return performance.now() - emptySince >= 1500;
       },
       signal,
       12500,
@@ -1002,7 +983,7 @@
     const key = await account2();
     active(signal);
     inspectSafety();
-    if (cmd.op === "scan") return location.pathname === LIST ? readList(key) : readClone(key);
+    if (cmd.op === "scan") return preview(key);
     check(key === cmd.account && Date.now() < cmd.until, "账号发生变化或已超时", "身份");
     if (cmd.op === "enter") {
       check(location.pathname === LIST, "实例列表已切换");
@@ -1013,7 +994,6 @@
       return selectHost(cmd, cmd.expected, signal);
     }
     if (cmd.op === "configure") {
-      if (!all(document, ".machine-table tbody tr").length) await settled(signal);
       await configure(cmd, signal);
       check(await account2() === key, "操作期间账号变化，请重新读取", "身份");
       active(signal);
@@ -1022,15 +1002,41 @@
         return { ...assertCriteria(cmd), hosts: [], at: Date.now(), loading: true };
     }
     const page = readClone(key, cmd);
-    if (cmd.op !== "reloadCheck") {
-      assertCriteria(cmd, page);
-      check(
-        page.hosts.every((h) => cmd.plan.models.includes(h.gpu)),
-        "主机表未同步筛选条件，请等待加载完成",
-        "加载"
-      );
-    }
-    return page;
+    if (cmd.op === "reloadCheck") return page;
+    assertCriteria(cmd, page);
+    if (page.hosts.length && page.hosts.every((h) => cmd.plan.models.includes(h.gpu))) return page;
+    emptySince = void 0;
+    await until(
+      () => {
+        inspectSafety(false, true);
+        if (loading() || !document.querySelector(".machine-table table.el-table__body tbody")) {
+          emptySince = void 0;
+          return false;
+        }
+        if (document.querySelector(".machine-table tbody tr")) {
+          emptySince = void 0;
+          return tableMatches(cmd.plan.models);
+        }
+        emptySince ??= performance.now();
+        return performance.now() - emptySince >= 2500;
+      },
+      signal,
+      4500,
+      250,
+      document.body,
+      "主机表未同步筛选条件，"
+    );
+    check(await account2() === key, "操作期间账号变化，请重新读取", "身份");
+    active(signal);
+    inspectSafety();
+    const settledPage = readClone(key, cmd);
+    assertCriteria(cmd, settledPage);
+    check(
+      settledPage.hosts.every((h) => cmd.plan.models.includes(h.gpu)),
+      "主机表未同步筛选条件，请等待加载完成",
+      "加载"
+    );
+    return settledPage;
   }
   var used = /* @__PURE__ */ new WeakSet();
   function revalidate(cmd, key, signal, modal) {
@@ -1114,10 +1120,14 @@
       stop();
       wake();
     }
+    function filterChanged(event) {
+      if (event.target instanceof window.Element && event.target.closest(".select-server .filter-item")) signal();
+    }
     function stop() {
       stopped = true;
       clearTimeout(timer);
       observer.disconnect();
+      document.removeEventListener("change", filterChanged, true);
       window.removeEventListener("popstate", signal);
       window.removeEventListener("pageshow", compare);
     }
@@ -1140,6 +1150,7 @@
       attributes: true,
       attributeFilter: ["aria-disabled", "disabled", "aria-checked", "aria-busy", "hidden"]
     });
+    document.addEventListener("change", filterChanged, true);
     window.addEventListener("popstate", signal);
     window.addEventListener("pageshow", compare);
     compare();
@@ -1155,6 +1166,60 @@
     }
     arm();
     return stop;
+  }
+
+  // src/content/catalog.ts
+  function observeCatalog(announce) {
+    let last = "", timer, generation = 0;
+    async function read() {
+      timer = void 0;
+      if (location.pathname !== CLONE) {
+        last = "";
+        return;
+      }
+      const version = ++generation;
+      try {
+        const accountKey = await account2();
+        if (version !== generation || location.pathname !== CLONE) return;
+        const { choices, region } = context(accountKey);
+        const signature = JSON.stringify([accountKey, region, choices]);
+        if (signature !== last) {
+          last = signature;
+          announce({ account: accountKey, region, choices, at: Date.now() });
+        }
+      } catch {
+      }
+    }
+    function schedule() {
+      clearTimeout(timer);
+      timer = setTimeout(() => void read(), 100);
+    }
+    const observer = new MutationObserver((events) => {
+      if (location.pathname !== CLONE) {
+        last = "";
+        return;
+      }
+      if (!last && timer === void 0 || events.some((m) => {
+        const el = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+        return el?.closest(".user-info,.filter-item,.instanceID") || [...m.addedNodes].some(
+          (n) => n.nodeType === 1 && (n.matches(".select-server,.filter-item,.user-info") || !!n.querySelector(".st-checkbox,.user-info"))
+        );
+      }))
+        schedule();
+    });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["aria-checked"]
+    });
+    schedule();
+    return () => {
+      ++generation;
+      clearTimeout(timer);
+      observer.disconnect();
+    };
   }
 
   // src/content/index.ts

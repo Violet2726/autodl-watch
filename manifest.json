@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AutoDL 选机助手",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "在 AutoDL 克隆页按网页顺序匹配主机。支持模拟检查、监控提醒和授权后单次创建，结果不明时锁定核对。",
   "permissions": ["storage", "alarms", "sidePanel", "notifications", "offscreen"],
   "host_permissions": ["https://www.autodl.com/*"],

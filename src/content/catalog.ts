@@ -1,5 +1,5 @@
-import { CLONE, LIST, type Catalog } from '../domain'
-import { account, context, visible } from './dom'
+import { CLONE, type Catalog } from '../domain'
+import { account, context } from './dom'
 
 // 只发布已渲染的型号和地区。库存汇总变化不重复发事件，不触碰任何网页控件。
 export function observeCatalog(announce: (item: Catalog) => void) {
@@ -65,15 +65,4 @@ export function observeCatalog(announce: (item: Catalog) => void) {
     clearTimeout(timer)
     observer.disconnect()
   }
-}
-
-// 选机列表可以先于主机表出现。只读同步不阻塞任务队列，也不会等待空表出现库存。
-export function readyToScan() {
-  const root =
-    location.pathname === CLONE
-      ? '.select-server .filter-item label'
-      : location.pathname === LIST
-        ? '.el-table.instance-table tbody tr'
-        : ''
-  return !!root && [...document.querySelectorAll(root)].some(visible)
 }

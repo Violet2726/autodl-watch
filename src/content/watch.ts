@@ -50,10 +50,14 @@ export function observeInventory(baseline: string, wake: () => void, deadline?: 
     stop()
     wake()
   }
+  function filterChanged(event: Event) {
+    if (event.target instanceof window.Element && event.target.closest('.select-server .filter-item')) signal()
+  }
   function stop() {
     stopped = true
     clearTimeout(timer)
     observer.disconnect()
+    document.removeEventListener('change', filterChanged, true)
     window.removeEventListener('popstate', signal)
     window.removeEventListener('pageshow', compare)
   }
@@ -77,6 +81,7 @@ export function observeInventory(baseline: string, wake: () => void, deadline?: 
     attributes: true,
     attributeFilter: ['aria-disabled', 'disabled', 'aria-checked', 'aria-busy', 'hidden']
   })
+  document.addEventListener('change', filterChanged, true)
   window.addEventListener('popstate', signal)
   window.addEventListener('pageshow', compare)
   // 填补后台刚完成快照到注册观察器之间的窗口。

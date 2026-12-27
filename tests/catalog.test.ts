@@ -148,6 +148,7 @@ test('主机编号更新但型号仍为旧行时禁止交给选机流程', async
   update('Z2机')
   row.children[2].textContent = plan.models[0] + '\n16GB'
   await tick(1000)
+  await tick(4500)
   await assert.rejects(result, /主机表未同步/)
 })
 
@@ -262,4 +263,113 @@ test('慢资源仍在加载时只应用筛选，完成后才读取主机，瞬�
   const final = await execute({ ...cmd, op: 'inspect' }, signal)
   assert.ok(final.kind === 'clone' && !final.loading)
   assert.equal(final.hosts[0].free, 0)
+})
+
+test('实例表明确为零条时可读取，搜索中的空结果不算完整列表', async (t) => {
+  const w = install(
+    listMarkup.replace(/<tbody>.*?<\/tbody>/s, '<tbody></tbody>').replace('共 1 条', '共 0 条'),
+    LIST
+  )
+  t.after(() => w.close())
+  const signal = new AbortController().signal
+  const empty = await execute({ op: 'scanReady' }, signal)
+  assert.ok(empty.kind === 'list' && empty.complete && empty.sources.length === 0)
+  document.querySelector('input')!.value = '过滤'
+  const filtered = await execute({ op: 'scanReady' }, signal)
+  assert.ok(filtered.kind === 'list' && !filtered.complete && filtered.sources.length === 0)
+  document.querySelector('.el-pagination__total')!.textContent = '共 1 条'
+  await assert.rejects(execute({ op: 'scanReady' }, signal), /加载|就绪/)
+})
+
+test('实例页先展示零条占位，核对命令等到真实行，空表也不能忽略验证提示', async (t) => {
+  const w = install(listMarkup, LIST)
+  t.after(() => w.close())
+  const body = document.querySelector('tbody')!
+  const row = body.children[0]
+  const total = document.querySelector('.el-pagination__total')!
+  row.remove()
+  total.textContent = '共 0 条'
+  setTimeout(() => {
+    body.append(row)
+    total.textContent = '共 1 条'
+  }, 220)
+  const signal = new AbortController().signal
+  const page = await execute({ op: 'scan' }, signal)
+  assert.ok(page.kind === 'list' && page.complete && page.sources[0]?.id === source.id)
+  row.remove()
+  document.body.insertAdjacentHTML('beforeend', '<div role="alert">访问频繁</div>')
+  await assert.rejects(execute({ op: 'scanReady' }, signal), /限制/)
+})
+
+test('自动同步阶段的空表和旧型号行只显示型号，任务等待延迟返回的首批主机', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  if (document.readyState !== 'complete') await new Promise((r) => w.addEventListener('load', r, { once: true }))
+  const row = document.querySelector('tbody tr')!
+  document.querySelector<HTMLInputElement>('.filter-item input[type=checkbox]')!.checked = false
+  const signal = new AbortController().signal
+  const stale = await execute({ op: 'scanReady' }, signal)
+  assert.ok(stale.kind === 'clone' && stale.loading && !stale.hosts.length)
+  const manual = await execute({ op: 'scan' }, signal)
+  assert.ok(manual.kind === 'clone' && manual.loading && !manual.hosts.length)
+  row.remove()
+  const pending = await execute({ op: 'scanReady' }, signal)
+  assert.ok(pending.kind === 'clone' && !pending.hosts.length && pending.choices.length === 2)
+  const cmd = {
+    account: await account(),
+    plan: { ...plan, models: [plan.models[1]] },
+    sourceId: source.id,
+    until: Date.now() + 15000
+  }
+  setTimeout(() => {
+    row.children[2].textContent = plan.models[1] + '\n16GB'
+    document.querySelector('tbody')!.append(row)
+  }, 1100)
+  const final = await execute({ op: 'configure', ...cmd }, signal)
+  assert.ok(final.kind === 'clone' && !final.loading && final.hosts[0]?.gpu === plan.models[1])
+})
+
+test('先同步主机 ID 再同步 GPU 时等待同一批行更新完成，不重做筛选', async (t) => {
+  const { controls, update, tick, row, result } = await switchGpu(t)
+  update('Z1机')
+  await tick(100)
+  update('Z2机')
+  row.children[2].textContent = plan.models[0] + '\n16GB'
+  await tick(150)
+  await tick(250)
+  row.children[2].textContent = plan.models[1] + '\n16GB'
+  await tick(100)
+  const page = await result
+  assert.ok(page.kind === 'clone' && page.hosts[0]?.gpu === plan.models[1])
+  assert.deepEqual(controls, [plan.models[1], plan.models[0]])
+})
+
+test('实例总数已归零但旧行未卸载时，不继续把旧行作为可用来源', async (t) => {
+  const w = install(listMarkup.replace('共 1 条', '共 0 条'), LIST)
+  t.after(() => w.close())
+  const signal = new AbortController().signal
+  await assert.rejects(execute({ op: 'scanReady' }, signal), /同步|就绪/)
+  setTimeout(() => {
+    document.querySelector('.el-pagination__total')!.textContent = '共 1 条'
+  }, 140)
+  const current = await execute({ op: 'scan' }, signal)
+  assert.ok(current.kind === 'list' && current.complete && current.sources.length === 1)
+})
+
+test('加载遮罩消失前的等待时长不能充当空表已稳定的依据', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  if (document.readyState !== 'complete') await new Promise((r) => w.addEventListener('load', r, { once: true }))
+  const row = document.querySelector('tbody tr')!
+  row.remove()
+  const table = document.querySelector('.machine-table')!
+  const mask = document.createElement('div')
+  mask.className = 'el-loading-mask'
+  mask.getBoundingClientRect = () => new w.DOMRect(0, 0, 700, 200)
+  const guard = { account: await account(), sourceId: source.id, plan, until: Date.now() + 25000 }
+  setTimeout(() => table.append(mask), 150)
+  setTimeout(() => mask.remove(), 2750)
+  setTimeout(() => table.querySelector('tbody')!.append(row), 3020)
+  const result = await execute({ ...guard, op: 'configure' }, new AbortController().signal)
+  assert.ok(result.kind === 'clone' && result.hosts[0]?.id === 'T1机')
 })

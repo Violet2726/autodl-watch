@@ -36,6 +36,7 @@ function worker() {
   type Update = (id: number, info: { status: string }) => void
   const updates = new Set<Update>()
   let removed!: (id: number) => void
+  let replaceTab!: (added: number, removed: number) => void
   const actions: string[] = []
   const targets: [string, number, string | undefined][] = []
   const env = {
@@ -49,20 +50,40 @@ function worker() {
     failWrite: false,
     failVerify: false,
     failSession: false,
+    failNote: false,
+    failLog: false,
+    failBadge: false,
+    failClear: false,
+    badge: '',
+    failFinalOnce: false,
     lost: false,
+    listGone: false,
+    newListChange: false,
     writes: 0,
     foreground: true,
     documentKey: 'page-one',
     rotating: false,
+    rotateOnRead: false,
+    filtered: false,
     switchDuringStart: false,
     waitForScan: false,
     offline: false,
     hold: false,
+    holdLock: false,
+    holdSubmit: false,
     loading: false,
     deferLoad: false,
+    replacement: -1,
+    replaceUrl: SITE + CLONE + '?id=' + source.id,
+    discarded: false,
+    frozenList: false,
+    frozenClone: false,
+    remainFrozen: false,
+    switchAfterListReload: false,
     emptyTable: false,
     documentId: undefined as string | undefined
   }
+  const sourceTab = (id: number) => id === 1 || (id === env.replacement && env.replaceUrl === SITE + LIST)
   const testURL = 'chrome-extension://test/panel.html'
   let state: State = {
     presets: [],
@@ -81,10 +102,19 @@ function worker() {
   })
   const chrome = {
     sidePanel: { setPanelBehavior: ignore },
-    action: { setBadgeText: ignore, setBadgeBackgroundColor: ignore },
+    action: {
+      setBadgeText: async ({ text }: { text: string }) => {
+        if (env.failBadge) throw Error('badge unavailable')
+        env.badge = text
+      },
+      setBadgeBackgroundColor: ignore
+    },
     alarms: {
       onAlarm: stub,
-      clear: async (id: string) => alarms.delete(id),
+      clear: async (id: string) => {
+        if (env.failClear) throw Error('alarm unavailable')
+        return alarms.delete(id)
+      },
       get: async (id: string) => alarms.get(id),
       create: async (id: string, o: { when?: number }) => {
         alarms.set(id, { scheduledTime: o.when ?? Date.now() + 120000 })
@@ -104,10 +134,19 @@ function worker() {
         setAccessLevel: ignore,
         get: async () => ({ state: structuredClone(state) }),
         set: async (o: { state: State }) => {
+          if (env.failLog && o.state.logs[0]?.message.includes('未能送达')) throw Error('log storage unavailable')
+          if (env.failFinalOnce && o.state.job?.phase === 'READY') {
+            env.failFinalOnce = false
+            throw Error('storage full')
+          }
           if (env.failWrite && o.state.job?.phase === 'CONFIRMING') throw new Error('storage full')
           if (env.failVerify && o.state.job?.phase === 'VERIFYING') throw new Error('storage full')
           env.writes++
           state = structuredClone(o.state)
+          if (env.holdLock && o.state.job?.phase === 'CONFIRMING') {
+            reached()
+            await block
+          }
         }
       }
     },
@@ -124,8 +163,17 @@ function worker() {
       sendMessage: async () => true
     },
     offscreen: { hasDocument: async () => true },
-    notifications: { create: ignore },
+    notifications: {
+      create: async () => {
+        if (env.failNote) throw Error('notifications unavailable')
+      }
+    },
     tabs: {
+      onReplaced: {
+        addListener: (fn: typeof replaceTab) => {
+          replaceTab = fn
+        }
+      },
       onRemoved: {
         addListener: (fn: typeof removed) => {
           removed = fn
@@ -141,14 +189,17 @@ function worker() {
                   url: SITE + (env.tab === 2 ? CLONE : LIST)
                 }
               ]
-          : [{ id: 1, url: SITE + LIST }],
+          : [...(env.filtered ? [{ id: 4, url: SITE + LIST }] : []), { id: 1, url: SITE + LIST }],
       get: async (id: number) => {
-        if (env.lost && id === 2) throw Error('tab closed')
+        if ((env.lost && id === 2) || (env.listGone && id === 1)) throw Error('tab closed')
         return {
           id,
-          url: SITE + (id === 2 ? CLONE : LIST),
+          url: id === env.replacement ? env.replaceUrl : SITE + (id === 2 ? CLONE : LIST),
+          discarded: id === env.replacement && env.discarded,
+          frozen: (id === 1 && env.frozenList) || (id === 2 && env.frozenClone),
           active: id === env.tab,
-          status: id === 2 && env.loading ? 'loading' : 'complete'
+          status:
+            id === env.replacement && env.discarded ? 'unloaded' : id === 2 && env.loading ? 'loading' : 'complete'
         }
       },
       create: async () => {
@@ -160,7 +211,12 @@ function worker() {
         removeListener: (update: Update) => updates.delete(update)
       },
       reload: async (id: number) => {
-        actions.push('reload')
+        actions.push(sourceTab(id) ? 'reloadList' : 'reload')
+        if (sourceTab(id)) {
+          env.discarded = false
+          env.frozenList = env.remainFrozen
+          if (env.switchAfterListReload) env.list.account = 'b'.repeat(64)
+        }
         env.loading = env.deferLoad
         for (const update of updates) {
           update(id, { status: 'loading' })
@@ -186,6 +242,11 @@ function worker() {
         if (m.op === 'confirmOnce') {
           assert.equal(state.job?.phase, 'CONFIRMING')
           assert.ok(state.job?.attempted)
+          if (env.holdSubmit) {
+            reached()
+            await block
+            throw Error('connection closed')
+          }
           if (env.offline) throw new Error('connection closed')
         }
         if (m.op === 'listen') {
@@ -202,11 +263,21 @@ function worker() {
         }
         if (env.emptyTable) p.hosts = []
         const documentKey = env.documentKey
-        if (env.rotating && m.op === 'scanReady') {
+        if (id === 8 && env.newListChange)
+          return { ok: true, page: { ...list, sources: [source, target], documentKey } }
+        if (id === 4 && env.filtered)
+          return { ok: true, page: { ...list, complete: false, sources: [], documentKey } }
+        if ((env.rotating && m.op === 'scanReady') || (env.rotateOnRead && m.op === 'scan')) {
           for (const update of updates) update(id, { status: 'loading' })
           env.documentKey = 'another'
         }
-        return { ok: true, page: { ...(id === 2 ? p : structuredClone(env.list)), documentKey } }
+        return {
+          ok: true,
+          page: {
+            ...(id === 2 || (id === env.replacement && !sourceTab(id)) ? p : structuredClone(env.list)),
+            documentKey
+          }
+        }
       }
     }
   }
@@ -292,6 +363,10 @@ function worker() {
     targets,
     updates,
     closeTab: (id: number) => removed(id),
+    replace: (from: number, to: number) => {
+      env.replacement = to
+      replaceTab(to, from)
+    },
     loaded(fields: Partial<Sender> = {}) {
       let accepted = false
       receive(
@@ -665,7 +740,7 @@ test('确认期间进程中断、网页断线或锁写入失败均不重放', as
     assert.equal(w.paid(), 1)
   }
 })
-test('恢复后允许同账号新标签核对唯一 ID，不把多条新增记录或不同账号误记为成功', async () => {
+test('恢复后仅允许同账号新标签核对唯一 ID，多个同规格新增记录不能确认成功或失败', async () => {
   const w = worker()
   w.env.free = 2
   await w.start()
@@ -674,9 +749,10 @@ test('恢复后允许同账号新标签核对唯一 ID，不把多条新增记�
   w.env.list.account = 'b'.repeat(64)
   assert.equal((await w.send('scan')).ok, false)
   w.env.list.account = list.account
-  w.env.list.sources.push(target, { ...source, id: 'anotherttt-87654321' })
+  w.env.list.sources.push(target, { ...target, id: 'anotherttt-87654321' })
   await w.send('autoScan')
   assert.equal((await w.send('review', target.id)).ok, false)
+  assert.equal((await w.send('review', '确认失败')).ok, false)
   w.env.list.sources.pop()
   await w.send('autoScan')
   assert.equal((await w.send('review', target.id, undefined, 'other')).ok, false)
@@ -704,7 +780,7 @@ test('确认失败要求本任务读取及新列表复查，同毫秒操作不�
   w.env.list.sources.pop()
   assert.equal((await w.send('review', '确认失败')).ok, true)
   assert.equal(w.state.job?.phase, 'REJECTED')
-  assert.equal(w.actions.filter((x) => x === 'openList').length, 2)
+  assert.equal(w.actions.filter((x) => x === 'openList').length, 1)
   assert.equal((await w.send('start', r, undefined, undefined, undefined, revision)).ok, false)
   assert.equal(w.paid(), 1)
 })
@@ -1038,4 +1114,303 @@ test('任务页上报型号不重复写入，无关标签的真实型号仍可�
   assert.equal(w.state.catalogs?.[0].region, '其他区')
   assert.equal(w.state.job?.phase, 'MONITORING')
   await w.send('stop')
+})
+
+test('原清单有无关增删，仍可复读同账号完整列表确认唯一同机同规格新 ID', async () => {
+  const w = worker()
+  const other = { ...source, id: 'otherthing-00000001', machine: 'T7机' }
+  w.env.list.sources.push(other)
+  w.env.free = 2
+  await w.start()
+  w.env.tab = 1
+  w.env.list.sources = [source, target, { ...other, id: 'otherthing-00000002' }]
+  await w.send('scan')
+  assert.equal((await w.send('review', other.id)).ok, false)
+  assert.equal((await w.send('review', '确认失败')).ok, false)
+  assert.equal((await w.send('review', target.id)).ok, true)
+  assert.equal(w.state.job?.result?.id, target.id)
+  assert.equal(w.paid(), 1)
+})
+
+test('明确拒绝只允许稳定的无关增删，清单仍变化、来源消失或目标机有新增时保持锁定', async () => {
+  const w = worker()
+  const other = { ...source, id: 'otherthing-00000001', machine: 'T7机' }
+  w.env.list.sources.push(other)
+  w.env.free = 2
+  await w.start()
+  w.env.tab = 1
+  for (const sources of [[], [source, { ...target, count: 1 }], [source, target]]) {
+    w.env.list.sources = sources
+    await w.send('scan')
+    assert.equal((await w.send('review', '确认失败')).ok, false)
+    assert.equal(w.state.job?.phase, 'VERIFYING')
+  }
+  w.env.list.sources = [source]
+  await w.send('scan')
+  w.env.list.sources.push({ ...other, id: 'otherthing-00000002' })
+  assert.equal((await w.send('review', '确认失败')).ok, false)
+  assert.equal(w.state.job?.phase, 'VERIFYING')
+  await w.send('scan')
+  assert.equal((await w.send('review', '确认失败')).ok, true)
+  assert.equal(w.state.job?.phase, 'REJECTED')
+  assert.equal(w.paid(), 1)
+})
+
+test('提醒或徽标、清理闹钟和警告日志失败不改写已落盘结果', async () => {
+  for (const mode of ['watch', 'once']) {
+    for (const problem of ['failClear', 'failLog', 'failBadge'] as const) {
+      const w = worker()
+      w.env[problem] = true
+      w.env.failNote = true
+      w.env.free = 2
+      const status = await w.send('start', { ...w.request(), mode })
+      assert.ok(status.ok, mode + '/' + problem + ' ' + status.message)
+      assert.equal(w.state.job?.phase, mode === 'watch' ? 'READY' : 'VERIFYING')
+      assert.match(w.state.job!.reason, mode === 'watch' ? /已备好/ : /已点击/)
+      assert.equal(w.state.job?.lastError, '')
+      assert.equal(w.paid(), mode === 'watch' ? 0 : 1)
+      if (problem !== 'failLog') assert.ok(w.state.logs.some((x) => x.message.includes('桌面通知')))
+    }
+  }
+})
+
+test('单轮无匹配的核心落盘失败时不滞留在监控中，禁止虚报完成', async () => {
+  const w = worker()
+  w.env.failFinalOnce = true
+  await w.send('start', { ...w.request(), mode: 'simulate' })
+  assert.equal(w.state.job?.phase, 'PAUSED')
+  assert.match(w.state.job!.reason, /存储/)
+  assert.equal(w.paid(), 0)
+})
+
+test('清除已结束的任务后同步清除命中徽标', async () => {
+  const w = worker()
+  w.env.free = 2
+  await w.send('start', { ...w.request(), mode: 'watch' })
+  assert.equal(w.env.badge, '✓')
+  assert.ok((await w.send('forget')).ok)
+  assert.equal(w.env.badge, '')
+})
+
+test('首次同步空实例列表时补读至出现数据，不重复写相同空表', async () => {
+  const w = worker()
+  w.env.tab = 1
+  w.env.list.sources = []
+  assert.equal((await w.send('autoScan')).retry, true)
+  const writes = w.env.writes
+  assert.equal((await w.send('autoScan')).retry, true)
+  assert.equal(w.env.writes, writes)
+  w.env.list.sources = [source]
+  assert.equal((await w.send('autoScan')).retry, false)
+  assert.equal(w.state.bind?.page.kind === 'list' && w.state.bind.page.sources[0].id, source.id)
+})
+
+test('浏览器替换受控标签只暂停，唤醒后人工继续核实身份，错误来源不能接管', async () => {
+  for (const same of [false, true]) {
+    const w = worker()
+    await w.start()
+    const id = w.state.job!.id
+    w.env.discarded = true
+    if (!same) w.env.replaceUrl = SITE + CLONE + '?id=' + target.id
+    w.replace(2, 12)
+    await flush()
+    assert.equal(w.state.job?.phase, 'PAUSED')
+    assert.equal(w.state.job?.tab, same ? 12 : -1)
+    assert.equal(w.alarms.size, 0)
+    w.env.free = 2
+    await w.send('changed', null, 2)
+    assert.equal(w.paid(), 0)
+    w.env.discarded = false
+    w.env.tab = 12
+    await w.send('resume')
+    assert.equal(w.state.job?.id, id)
+    assert.equal(w.paid(), same ? 1 : 0)
+  }
+})
+
+test('接管克隆页时跳过未包含源的筛选页，复用已有完整清单', async () => {
+  const w = worker()
+  w.env.filtered = true
+  await w.start()
+  assert.equal(w.state.job?.listTab, 1)
+  assert.ok(!w.actions.includes('openList'))
+  assert.equal(w.state.job?.phase, 'MONITORING')
+  await w.send('stop')
+})
+
+test('核对新 ID 前切至其他标签或核对期间同地址刷新，不能用旧回复解除锁定', async () => {
+  const w = worker()
+  w.env.free = 2
+  await w.start()
+  w.env.tab = 1
+  w.env.list.sources.push(target)
+  await w.send('autoScan')
+  w.env.tab = 2
+  assert.equal((await w.send('review', target.id)).ok, false)
+  w.env.tab = 1
+  w.env.rotateOnRead = true
+  assert.equal((await w.send('review', target.id)).ok, false)
+  assert.equal(w.state.job?.phase, 'VERIFYING')
+  assert.equal(w.updates.size, 0)
+  assert.equal(w.paid(), 1)
+})
+
+test('锁写入中取消且确定未发送时可安全停止，指令发出后的取消始终保留锁', async () => {
+  for (const submitted of [false, true]) {
+    const w = worker()
+    w.env.free = 2
+    w.env.holdLock = !submitted
+    w.env.holdSubmit = submitted
+    const launch = w.start()
+    await w.selecting
+    assert.equal(w.state.job!.phase, 'CONFIRMING')
+    const stop = w.send('stop')
+    w.unblock()
+    await Promise.all([launch, stop])
+    assert.equal(w.paid(), submitted ? 1 : 0)
+    assert.equal(w.state.job?.phase, submitted ? 'VERIFYING' : 'STOPPED')
+    assert.equal(!!w.state.job?.attempted, submitted)
+    w.restart()
+    await w.send('autoScan')
+    assert.equal(w.paid(), submitted ? 1 : 0)
+    assert.equal(w.state.job?.phase, submitted ? 'VERIFYING' : 'STOPPED')
+  }
+})
+
+test('手动测试通知明确报告失败，不覆盖已经完成的任务', async () => {
+  const w = worker()
+  await w.send('start', { ...w.request(), mode: 'simulate' })
+  const before = structuredClone(w.state.job)
+  w.env.failNote = true
+  const result = await w.send('test')
+  assert.equal(result.ok, false)
+  assert.match(result.message!, /桌面通知/)
+  assert.deepEqual(w.state.job, before)
+  assert.equal(w.paid(), 0)
+})
+
+test('冻结的完整后台列表只原地刷新一次并重新核对，账号变化或仍冻结绝不提交', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  for (const issue of ['none', 'remainFrozen', 'switchAfterListReload', 'frozenClone'] as const) {
+    const w = worker()
+    await w.start()
+    if (issue !== 'none') w.env[issue] = true
+    w.env.frozenList = issue !== 'frozenClone'
+    w.env.free = 2
+    await w.send('changed', null, 2)
+    assert.equal(w.actions.filter((x) => x === 'reloadList').length, issue === 'frozenClone' ? 0 : 1)
+    assert.ok(!w.actions.includes('openList'))
+    assert.equal(w.state.job!.phase, issue === 'none' ? 'VERIFYING' : 'PAUSED')
+    assert.equal(w.paid(), issue === 'none' ? 1 : 0)
+    assert.equal(w.updates.size, 0)
+  }
+})
+test('筛选过的来源列表休眠时保留网页原样，不能自动重载或标为命中', async () => {
+  const w = worker()
+  w.env.list.complete = false
+  await w.send('start', { ...w.request(), mode: 'watch' })
+  w.env.frozenList = true
+  w.env.free = 2
+  await w.send('changed', null, 2)
+  assert.equal(w.state.job?.phase, 'PAUSED')
+  assert.ok(!w.actions.includes('reloadList') && !w.actions.includes('select'))
+  assert.equal(w.paid(), 0)
+})
+
+test('原列表被关闭后，已在同账号核对列表时无需重复打开页面', async () => {
+  const w = worker()
+  w.env.free = 2
+  await w.start()
+  w.env.listGone = true
+  w.env.tab = 7
+  await w.send('autoScan')
+  await w.send('focus', 'list')
+  await w.send('focus', 'list')
+  assert.equal(w.actions.filter((x) => x === 'openList').length, 0)
+  assert.equal(w.paid(), 1)
+})
+test('确认失败前文档被替换或独立新清单出现目标时，不能确认失败', async () => {
+  const w = worker()
+  w.env.free = 2
+  await w.start()
+  w.env.tab = 1
+  await w.send('autoScan')
+  w.env.documentKey = 'different'
+  assert.equal((await w.send('review', '确认失败')).ok, false)
+  assert.equal(w.state.job!.phase, 'VERIFYING')
+  await w.send('autoScan')
+  w.env.newListChange = true
+  assert.equal((await w.send('review', '确认失败')).ok, false)
+  assert.equal(w.actions.filter((x) => x === 'openList').length, 1)
+  assert.equal(w.state.job!.phase, 'VERIFYING')
+  assert.equal(w.paid(), 1)
+})
+
+test('反复冻结的后台列表在空轮不被唤醒，命中后才重载并在选机和提交前分别复核', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  const w = worker()
+  await w.start()
+  w.env.frozenList = true
+  const before = w.actions.length
+  for (let i = 0; i < 95; i++) {
+    t.mock.timers.tick(1000)
+    await w.send('due', w.env.armed, 2)
+  }
+  const empty = w.actions.slice(before)
+  assert.equal(w.state.job!.checks, 96)
+  assert.equal(empty.filter((x) => x === 'reloadList' || x === 'scan').length, 0)
+  assert.equal(w.paid(), 0)
+  const start = w.actions.length
+  w.env.free = 2
+  await w.send('changed', undefined, 2)
+  assert.deepEqual(
+    w.actions.slice(start).filter((x) => ['reloadList', 'scan', 'select', 'confirmOnce'].includes(x)),
+    ['reloadList', 'scan', 'select', 'scan', 'confirmOnce']
+  )
+  assert.equal(w.paid(), 1)
+})
+
+test('后台完整列表被卸载换号，保留原定刷新，命中前唤醒核对，换账号时暂停', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  for (const changed of [false, true]) {
+    const w = worker()
+    await w.start()
+    const original = structuredClone(w.state.job!)
+    w.env.replaceUrl = SITE + LIST
+    w.env.discarded = true
+    w.env.switchAfterListReload = changed
+    w.replace(1, 9)
+    await flush()
+    assert.equal(w.state.job?.phase, 'MONITORING')
+    assert.equal(w.state.job?.next, original.next)
+    assert.equal(w.state.job?.listTab, 9)
+    assert.equal(w.state.job?.checks, original.checks)
+    w.restart()
+    await w.send('autoScan')
+    t.mock.timers.tick(1000)
+    await w.send('due', w.env.armed, 2)
+    assert.ok(!w.actions.includes('reloadList'))
+    w.env.free = 2
+    await w.send('changed', null, 2)
+    assert.equal(w.actions.filter((x) => x === 'reloadList').length, 1)
+    assert.equal(w.state.job!.phase, changed ? 'PAUSED' : 'VERIFYING')
+    assert.equal(w.paid(), changed ? 0 : 1)
+    assert.equal(w.actions.includes('select'), !changed)
+    assert.equal(w.actions.includes('openList'), false)
+  }
+})
+test('普通导航替换、列表先前不完整或替换站点不符时暂停，不自动恢复', async () => {
+  for (const problem of ['active', 'incomplete', 'different', 'navigation']) {
+    const w = worker()
+    w.env.list.complete = problem !== 'incomplete'
+    await w.send('start', { ...w.request(), mode: 'watch' })
+    w.env.replaceUrl = problem === 'different' ? SITE + CLONE : SITE + LIST
+    w.env.discarded = problem !== 'navigation'
+    if (problem === 'active') w.env.tab = 9
+    w.replace(1, 9)
+    await flush()
+    assert.equal(w.state.job?.phase, 'PAUSED')
+    assert.ok(!w.actions.includes('reloadList'))
+    assert.equal(w.paid(), 0)
+  }
 })

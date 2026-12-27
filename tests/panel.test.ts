@@ -331,10 +331,10 @@ test('运行参数和核对结果独立显示，重新绑定和结束任务不�
     }
   })
   const node = (id: string) => w.document.getElementById(id) as HTMLInputElement
-  const update = (job: Job, at: number) =>
+  const update = (job: Job, at: number, page = list) =>
     changed(
       {
-        state: { newValue: { ...state, revision: at, job, bind: { at, tab: 9, page: list, reviewFor: job.id } } }
+        state: { newValue: { ...state, revision: at, job, bind: { at, tab: 9, page, reviewFor: job.id } } }
       },
       'local'
     )
@@ -388,7 +388,18 @@ test('运行参数和核对结果独立显示，重新绑定和结束任务不�
     assert.match(node('pick').textContent!, /¥6.40/)
     assert.ok(!node('confirmedFailure').hidden && node('record').hidden)
     const target = { ...source, id: 'testtarget-87654321', machine: host.id }
-    update({ ...j, phase: 'RECORDED', result: target }, 5)
+    const unrelated = { ...source, id: 'unrelatedx-00000001' }
+    update(j, 5, { ...list, sources: [source, unrelated] })
+    assert.ok(!node('confirmedFailure').hidden && node('record').hidden)
+    update(j, 6, { ...list, sources: [source, unrelated, target] })
+    assert.ok(node('confirmedFailure').hidden && !node('record').hidden)
+    assert.match(node('record').textContent!, /testtarget-87654321/)
+    update(j, 7, { ...list, sources: [source, target, { ...target, id: 'anotherttt-00000002' }] })
+    assert.ok(node('confirmedFailure').hidden && node('record').hidden)
+    assert.ok(!node('acknowledge').hidden)
+    update(j, 8, { ...list, complete: false })
+    assert.ok(node('confirmedFailure').hidden && node('record').hidden)
+    update({ ...j, phase: 'RECORDED', result: target }, 9)
     assert.match(node('outcome').textContent!, /testtarget-87654321/)
     assert.ok(!node('settings').hidden && !node('controls').hidden)
     assert.equal(w.document.querySelector('#modes .active')?.textContent, '模拟检查')
@@ -493,6 +504,13 @@ test('来源暂时不可见时保留同账号选择，拒绝未关机来源、�
   }
   const bind = (b?: State['bind']) =>
     changed({ state: { newValue: { ...state, revision: ++state.revision, bind: b } } }, 'local')
+  bind({ at: 2, tab: 1, page: { ...list, sources: [] } })
+  assert.match(node('blocked').textContent!, /当前列表没有实例/)
+  assert.ok(node('source').disabled && node('start').disabled)
+  assert.ok(node('sourcePicker').hidden && node('copySwitch').hidden)
+  assert.equal(node('sourceState').textContent,'列表为空')
+  bind(state.bind)
+  assert.ok(!node('sourcePicker').hidden && !node('copySwitch').hidden)
   choose(second.id)
   assert.ok(node('start').disabled)
   assert.match(node('blocked').textContent!, /未关机/)
@@ -673,6 +691,15 @@ test('模拟和提醒结果折叠展示，下一次配置可直接编辑，切�
   emit()
   assert.equal(node('total').textContent, '0')
   assert.equal(node('models').value, plan.models[1])
+  assert.match(node('rows').textContent!, /暂未显示主机行/)
+  state.bind = { at: now, tab: 3, page: { ...clone, sourceId: other.id, hosts: [], loading: true } }
+  emit()
+  assert.match(node('rows').textContent!, /等待主机表/)
+  state.bind = undefined
+  state.job = { ...job, mode: 'simulate', hosts: [], picked: undefined }
+  emit()
+  assert.match(node('phase').textContent!, /未读到主机行/)
+  assert.match(node('rows').textContent!, /本轮未读到主机行/)
 })
 
 test('短暂的空表会补读，页面切换使旧回执失效，退出侧栏清理计时与监听', async (t) => {

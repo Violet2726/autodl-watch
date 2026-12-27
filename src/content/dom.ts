@@ -151,14 +151,30 @@ export function sourceRows() {
   check(new Set(result.map((x) => x.source.id)).size === rows.length, '实例 ID 重复')
   return result
 }
+function instanceTotal() {
+  const total = all(document, '.el-pagination__total')
+  const match = total.length === 1 && /^共(\d+)条$/.exec(compact(total[0]))
+  return match ? Number(match[1]) : undefined
+}
+// 可以只展示一页，但空表需要总数为零的证据，不能继续使用与总数矛盾的旧行。
+function rowsConsistent(rows: number, total: number | undefined) {
+  return rows ? total === undefined || rows <= total : total === 0
+}
+export function listReady() {
+  const body = all(document, '.el-table.instance-table table.el-table__body')
+  return body.some(
+    (t) => t.querySelector('tbody') && rowsConsistent(t.querySelectorAll('tbody > tr').length, instanceTotal())
+  )
+}
 export function readList(account: string): InstancePage {
   const sources = sourceRows().map((x) => x.source)
-  const total = all(document, '.el-pagination__total')
+  const count = instanceTotal()
+  check(rowsConsistent(sources.length, count), '实例列表行和总数尚未同步，请等待加载完成', '加载')
   const unfiltered = ['搜索实例名称/ID', '筛选标签/子账号'].every((name) => {
     const fields = all(document, 'input[placeholder="' + name + '"]')
     return fields.length === 1 && !(fields[0] as HTMLInputElement).value
   })
-  const complete = total.length === 1 && compact(total[0]) === '共' + sources.length + '条' && unfiltered
+  const complete = count === sources.length && unfiltered
   return { kind: 'list', account, sources, complete }
 }
 function filterGroups() {
@@ -277,6 +293,10 @@ function price(cell: HTMLElement) {
   if (lines.length !== 1 + struck.length || struck.some((s, i) => txt(s) !== lines[i + 1])) return null
   const match = /^[￥¥](\d+(?:\.\d{1,2})?)\/时$/.exec(lines[0])
   return match ? money(match[1]) : null
+}
+export function tableMatches(models: string[]) {
+  const rows = table(one(document, '.machine-table', '主机表'), ['算力型号/显存'])
+  return rows.length > 0 && rows.every(({ cells }) => models.includes(txt(cells[0]).split('\n')[0].trim()))
 }
 export function hostRows(c: Pick<ClonePage, 'billing' | 'region'>) {
   const root = one(document, '.machine-table', '主机表')
