@@ -23,6 +23,12 @@ const lock = JSON.parse(await readFile('package-lock.json', 'utf8'))
 assert.equal(pkg.version, manifest.version)
 assert.equal(lock.version, pkg.version)
 assert.equal(lock.packages[''].version, pkg.version)
+const readme = await readFile('README.md', 'utf8')
+const releases = 'https://github.com/Violet2726/autodl-watch/releases'
+for (const name of ['AutoDL-Watch-edge.zip', 'AutoDL-Watch-source.zip']) {
+  assert.ok(readme.includes(`](${releases}/download/v${manifest.version}/${name})`), name + ' 下载链接与清单不一致')
+}
+assert.ok(readme.includes(`](${releases}/tag/v${manifest.version})`), '发行说明链接与清单不一致')
 assert.deepEqual(manifest, JSON.parse(await readFile('manifest.json', 'utf8')))
 assert.equal(manifest.background.service_worker, 'worker.js')
 assert.equal(manifest.side_panel.default_path, 'panel.html')
@@ -32,7 +38,6 @@ assert.deepEqual(
 )
 assert.ok(manifest.content_security_policy.extension_pages.includes("connect-src 'none'"))
 for (const file of [
-  'README.md',
   'docs/architecture.md',
   'docs/maintenance.md',
   'docs/research.md',

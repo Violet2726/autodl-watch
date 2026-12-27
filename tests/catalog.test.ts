@@ -50,7 +50,7 @@ async function switchGpu(t: TestContext) {
   return { controls, update, tick, result, controller, row }
 }
 
-test('切换型号时等候新主机行，表格更新后不再空等 950 毫秒', async (t) => {
+test('切换型号后等待新主机行稳定 100 毫秒再继续', async (t) => {
   const { controls, update, tick, result } = await switchGpu(t)
   assert.deepEqual(controls, [plan.models[1]])
   await tick(150)

@@ -25,7 +25,8 @@
 
 ## 发行复核
 
-- 统一 `manifest.json`、`package.json`、锁文件和文档版本。侧栏直接读取运行中的清单。
+- 统一 `manifest.json`、`package.json`、锁文件、文档和 README 下载链接的版本。侧栏直接读取运行中的清单。
 - `release.cmd` 依次执行校验、临时打包、解压比对、原包隔离加载和仅限本机的模拟订单测试。两份 ZIP 位于 `release`。扩展包根目录直接含清单和脚本，源码包不含 node_modules、构建产物、用户数据或临时配置。
 - `scripts/edge-smoke.mjs` 验证原包可加载。`scripts/edge-check.mjs` 使用临时副本和回环测试网页，常规测试关闭提醒。构建后运行 `node --import tsx scripts/edge-check.mjs dist --recovery`，在独立配置中验证工作进程回收、连接中断、标签回收和提醒，约需两分钟。该测试使用浏览器通知，测试浏览器静音。测试副本不会发布。其他命令见[测试报告](test-report.md)。
 - 验证独立重建时，将源码 ZIP 解压到项目外空目录，执行 `install.cmd` 和 `release.cmd`，比对扩展文件及两份 ZIP 的 SHA-256。
+- GitHub 正式版使用 `v<清单版本>` 附注标签，指向包含源码、文档和发行包的同一提交。发布前核对两份 ZIP 的文件名和校验值。发布后从发行页重新下载并复核，确保 README 的下载入口指向同一版本。

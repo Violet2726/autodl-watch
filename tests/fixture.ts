@@ -55,7 +55,7 @@ function tables(heads: string[], cells: string[]) {
   )
 }
 const nav = '<div class="navigator"><div class="user-info"><div><span>fixture</span></div></div></div>'
-// 2026-12-26 只读核对的真实兼容提示结构，不含任何账号标识。
+// 官网 Ada 兼容提示的脱敏结构。
 export const adaText = '您当前选择的为Ada架构的GPU（40系列、H800等）, 该架构的GPU需使用CUDA11.3及以上版本的CUDA'
 export const adaMarkup =
   '<div class="el-overlay is-message-box"><div class="el-message-box" aria-label="dialog" aria-modal="true">' +
