@@ -5,6 +5,36 @@ import { JSDOM } from 'jsdom'
 import { clone, list, source, plan, host } from './fixture'
 import type { State, Job } from '../src/domain'
 const manifest = JSON.parse(readFileSync('dist/manifest.json', 'utf8'))
+test('仓库按钮仅在点击时打开固定地址，保持当前页面和草稿', async () => {
+  const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), { runScripts: 'outside-only' }).window
+  const opened: { url: string; active: boolean }[] = []
+  Object.assign(w, {
+    chrome: {
+      tabs: { create: async (opts: { url: string; active: boolean }) => opened.push(opts) },
+      storage: { local: { get: async () => ({}) }, onChanged: { addListener() {} } },
+      runtime: { getManifest: () => manifest }
+    }
+  })
+  try {
+    w.eval(readFileSync('dist/panel.js', 'utf8'))
+    await new Promise<void>((r) => setTimeout(r, 10))
+    assert.equal(opened.length, 0)
+    const field = w.document.querySelector<HTMLTextAreaElement>('#models')!
+    const link = w.document.querySelector<HTMLButtonElement>('header #repo')!
+    field.value = 'RTX 5090'
+    assert.match(link.getAttribute('aria-label') ?? '', /GitHub/)
+    assert.equal(link.querySelector('img')?.getAttribute('src'), 'github.svg')
+    link.click()
+    await new Promise<void>((r) => setTimeout(r, 0))
+    assert.equal(opened.length, 1)
+    assert.equal(opened[0].url, 'https://github.com/Violet2726/autodl-watch')
+    assert.equal(opened[0].active, false)
+    assert.equal(link.textContent.trim(), '')
+    assert.equal(field.value, 'RTX 5090')
+  } finally {
+    w.close()
+  }
+})
 test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁止自动创建', async () => {
   const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), {
     runScripts: 'outside-only',

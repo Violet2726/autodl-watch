@@ -1,7 +1,9 @@
 {
   "name": "autodl-watch",
-  "version": "1.0.10",
-  "description": "Microsoft Edge 侧边栏扩展，用于 AutoDL 同地区克隆选机、GPU 库存提醒和授权单次创建。",
+  "version": "1.0.11",
+  "license": "MIT",
+  "author": "Violet2726",
+  "description": "AutoDL Watch 是一款 Microsoft Edge 侧边栏扩展，为已关机的 AutoDL 容器匹配同地区 GPU 主机。",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Violet2726/autodl-watch.git"
@@ -26,7 +28,6 @@
     "@types/node": "24.19.5",
     "esbuild": "0.28.2",
     "jsdom": "31.3.0",
-    "pngjs": "7.0.0",
     "tsx": "4.23.16",
     "typescript": "5.9.3"
   }

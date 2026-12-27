@@ -489,7 +489,7 @@ async function run(msg: Message, token: number) {
         }
         break
       case 'test':
-        await notify('AutoDL 选机助手', '这是本机提醒测试')
+        await notify('AutoDL Watch', '这是本机提醒测试')
         return
       case 'focus': {
         const list = input === 'list'

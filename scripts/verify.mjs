@@ -5,9 +5,12 @@ import { JSDOM } from 'jsdom'
 const names = await readdir('dist')
 const required = [
   'manifest.json',
+  'LICENSE',
   'panel.html',
   'panel.css',
+  'github.svg',
   'icon16.png',
+  'icon32.png',
   'icon48.png',
   'icon128.png',
   'audio.html',
@@ -20,10 +23,29 @@ assert.deepEqual(names.sort(), required.sort())
 const manifest = JSON.parse(await readFile('dist/manifest.json', 'utf8'))
 const pkg = JSON.parse(await readFile('package.json', 'utf8'))
 const lock = JSON.parse(await readFile('package-lock.json', 'utf8'))
+assert.equal(manifest.name, 'AutoDL Watch')
+assert.equal(manifest.action.default_title, '打开 ' + manifest.name)
+assert.equal(pkg.name, 'autodl-watch')
+assert.equal(pkg.license, 'MIT')
+assert.equal(lock.packages[''].license, pkg.license)
+const license = await readFile('LICENSE', 'utf8')
+assert.ok(license.startsWith('MIT License\n\nCopyright (c) 2026 Violet2726'))
+assert.equal(await readFile('dist/LICENSE', 'utf8'), license)
 assert.equal(pkg.version, manifest.version)
 assert.equal(lock.version, pkg.version)
 assert.equal(lock.packages[''].version, pkg.version)
+for (const size of [16, 32, 48, 128]) {
+  const icon = manifest.icons[size]
+  assert.equal(icon, 'icon' + size + '.png')
+  const data = await readFile('dist/' + icon)
+  assert.deepEqual(data, await readFile('src/' + icon))
+  assert.equal(data.readUInt32BE(16), size)
+  assert.equal(data.readUInt32BE(20), size)
+}
 const readme = await readFile('README.md', 'utf8')
+assert.ok(readme.includes('src/icon.svg') && readme.includes('docs/preview.png'))
+assert.ok(readme.includes('[MIT](LICENSE)'))
+assert.deepEqual(await readFile('dist/github.svg'), await readFile('src/github.svg'))
 const releases = 'https://github.com/Violet2726/autodl-watch/releases'
 for (const name of ['AutoDL-Watch-edge.zip', 'AutoDL-Watch-source.zip']) {
   assert.ok(readme.includes(`](${releases}/download/v${manifest.version}/${name})`), name + ' 下载链接与清单不一致')
@@ -53,6 +75,10 @@ assert.deepEqual(manifest.permissions.sort(), ['alarms', 'notifications', 'offsc
 for (const name of ['panel.html', 'audio.html']) {
   const { window } = new JSDOM(await readFile('dist/' + name, 'utf8'))
   try {
+    if (name === 'panel.html') {
+      assert.equal(window.document.title, manifest.name)
+      assert.equal(window.document.querySelector('header strong')?.textContent, manifest.name)
+    }
     const nodes = (query) => [...window.document.querySelectorAll(query)]
     const ids = nodes('[id]').map((e) => e.id)
     assert.equal(new Set(ids).size, ids.length, name + ' 包含重复 ID')
@@ -82,4 +108,4 @@ for (const name of names.filter((n) => n.endsWith('.js'))) {
     assert.doesNotMatch(code, /https?:\/\/(?!www\.autodl\.com)/)
   }
 }
-console.log('已核对 MV3 清单、权限、11 个文件、脚本语法及禁用的网络和表单调用。')
+console.log('已核对 MV3 清单、权限、' + names.length + ' 个文件、品牌、许可、脚本语法及禁用的网络和表单调用。')

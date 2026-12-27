@@ -5,7 +5,7 @@
     sans-serif;
   color: #202239;
   background: #f5f6fa;
-  --v: #5843c5;
+  --v: #5635d4;
   --line: #e1e3ed;
   --muted: #646a81;
 }
@@ -106,10 +106,7 @@ header {
 header strong {
   font-size: 16px;
   letter-spacing: -0.3px;
-}
-header strong span {
-  font-size: 14px;
-  font-weight: 600;
+  white-space: nowrap;
 }
 button.light {
   border: 0;
@@ -118,7 +115,6 @@ button.light {
   display: flex;
   align-items: center;
   gap: 4px;
-  margin-left: auto;
   font-size: 12px;
   padding: 7px 9px;
 }
@@ -363,9 +359,6 @@ h2 {
 .gpuFields label {
   margin: 9px 0 6px;
 }
-#modelOrigin {
-  color: var(--muted);
-}
 #filters summary,
 #runSettings summary {
   overflow: auto;
@@ -573,8 +566,7 @@ dialog::backdrop {
 #rows .card {
   font-size: 12px;
 }
-#rows b,
-#pick b {
+#rows b {
   font-size: 14px;
 }
 .check {
@@ -585,6 +577,10 @@ dialog::backdrop {
   text-align: center;
   padding: 36px 12px;
   color: var(--muted);
+}
+#pick {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 #pick,
 #jobInfo {
@@ -662,10 +658,26 @@ footer .row button {
   max-height: 100px;
   resize: none;
 }
-@media (max-width: 335px) {
-  header strong span {
+#repo {
+  display: grid;
+  place-items: center;
+  padding: 6px;
+}
+@media (max-width: 359px) {
+  header {
+    gap: 6px;
+    padding-inline: 10px;
+  }
+  #version {
     display: none;
   }
+}
+@media (max-width: 305px) {
+  #scanLabel {
+    display: none;
+  }
+}
+@media (max-width: 335px) {
   main > section {
     padding: 9px;
   }
@@ -761,7 +773,7 @@ footer .row button {
   footer .row button {
     height: 34px;
   }
-  header img {
+  header > img {
     width: 23px;
     height: 23px;
   }
@@ -810,8 +822,16 @@ footer .row button {
   }
 }
 @media (max-width: 280px) {
-  #version {
-    display: none;
+  header {
+    padding-inline: 9px;
+    gap: 5px;
+  }
+  header strong {
+    font-size: 14px;
+  }
+  header > img {
+    width: 24px;
+    height: 24px;
   }
   #waitChoice {
     gap: 8px;

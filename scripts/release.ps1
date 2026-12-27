@@ -43,12 +43,12 @@ function Write-VerifiedArchive([string]$base, [string[]]$names, [string]$kind) {
     Write-Host "$kind - $($names.Count) files verified"
 }
 
-$files = @('.gitattributes','.gitignore','manifest.json','package.json','package-lock.json','tsconfig.json','README.md',
+$files = @('.gitattributes','.gitignore','manifest.json','package.json','package-lock.json','tsconfig.json','README.md','LICENSE',
            'install.cmd','build.cmd','test.cmd','release.cmd')
 foreach ($dir in @('src','tests','scripts','docs')) {
     foreach ($item in Get-ChildItem -LiteralPath $dir -File -Recurse -Force) {
         $name = $item.FullName.Substring($root.Length + 1)
-        if ($name -notmatch '^(src\\[\w\\-]+\.(ts|css|html)|tests\\(fixture|[\w-]+\.test)\.ts|scripts\\[\w-]+\.(mjs|ps1)|docs\\[\w-]+\.md)$') {
+        if ($name -notmatch '^(src\\(?:[\w\\-]+\.(?:ts|css|html)|(?:icon|github)\.svg|icon(?:16|32|48|128)\.png)|tests\\(fixture|[\w-]+\.test)\.ts|scripts\\[\w-]+\.(mjs|ps1)|docs\\(?:[\w-]+\.md|preview\.png))$') {
             throw "Review unexpected source file $name"
         }
         $files += $name

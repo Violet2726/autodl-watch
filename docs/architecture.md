@@ -1,4 +1,4 @@
-# AutoDL Watch 1.0.10 架构
+# AutoDL Watch 1.0.11 架构
 
 Windows 和 Microsoft Edge 的 Manifest V3 扩展。TypeScript 经 esbuild 编译为侧栏、后台、页面和提示音脚本。仅在 `https://www.autodl.com/*` 读取可见 DOM、操作正常控件和导航。运行时不需要本机服务，不读取 Cookie、密码、网络响应或网页内部状态。
 
@@ -8,7 +8,7 @@ Windows 和 Microsoft Edge 的 Manifest V3 扩展。TypeScript 经 esbuild 编�
 - `domain.ts` 统一状态和可执行操作。`protocol.ts` 校验消息、表格及持久化任务。只接受本扩展侧栏的用户操作和官网顶层页面的信号。存储不完整时拒绝覆盖。
 - `background/browser.ts` 检查网站、标签、文档和时限。读页期间导航或刷新会使回复失效。绑定时同时检查活动标签和地址，启动前再次核实文档随机标识。接管克隆页时按账号和来源检查已有列表。列表缺少来源且非完整时继续查找，完全没有可用列表时才另开。
 - `content/dom.ts` 读取表格、账号显示摘要、来源和报价。`actions.ts` 操作菜单、选项、单选框和创建入口。`confirmation.ts` 核对弹窗和人工接管。`watch.ts` 监听库存。`catalog.ts` 仅缓存同账号同区的可选型号，不提供库存。
-- `panel/index.ts` 维护当前侧栏的编辑草稿。已保存方案、当前任务、待核对订单、历史结果分别展示。隐藏主机和日志页不重建列表。任务计时和快照到期只在相应页面可见时更新。
+- `panel/index.ts` 维护当前侧栏的编辑草稿。仓库按钮由本人点击，使用固定地址打开非活动标签，不授予 GitHub 页面访问权。已保存方案、当前任务、待核对订单、历史结果分别展示。隐藏主机和日志页不重建列表。任务计时和快照到期只在相应页面可见时更新。
 
 ## 读页与匹配
 

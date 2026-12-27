@@ -222,7 +222,7 @@
     const items = page2.sources.filter((x) => x.id === id2);
     check(items.length === 1, "实例列表未唯一匹配源 ID，请清空搜索并核对分页", "身份");
     const s = items[0];
-    check(s.status === "已关机", "源实例未关机，助手不会关机", "身份");
+    check(s.status === "已关机", "源实例未关机，请在官网确认后自行关机", "身份");
     check(s.region === p.region, "仅支持源实例所在地区", "配置");
     return s;
   }
@@ -1246,7 +1246,7 @@
           }
           break;
         case "test":
-          await notify("AutoDL 选机助手", "这是本机提醒测试");
+          await notify("AutoDL Watch", "这是本机提醒测试");
           return;
         case "focus": {
           const list = input === "list";

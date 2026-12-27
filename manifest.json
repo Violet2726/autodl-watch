@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "AutoDL 选机助手",
-  "version": "1.0.10",
-  "description": "在 AutoDL 克隆页按网页顺序匹配主机。支持模拟检查、监控提醒和授权后单次创建，结果不明时锁定核对。",
+  "name": "AutoDL Watch",
+  "version": "1.0.11",
+  "description": "为已关机的 AutoDL 容器匹配同地区 GPU 主机。默认模拟检查，可选择监控提醒或授权单次付费克隆。非官方扩展。",
   "permissions": ["storage", "alarms", "sidePanel", "notifications", "offscreen"],
   "host_permissions": ["https://www.autodl.com/*"],
   "content_scripts": [{
@@ -12,7 +12,7 @@
   }],
   "background": { "service_worker": "worker.js" },
   "side_panel": { "default_path": "panel.html" },
-  "action": { "default_title": "打开 AutoDL 选机助手" },
-  "icons": { "16": "icon16.png", "48": "icon48.png", "128": "icon128.png" },
+  "action": { "default_title": "打开 AutoDL Watch" },
+  "icons": { "16": "icon16.png", "32": "icon32.png", "48": "icon48.png", "128": "icon128.png" },
   "content_security_policy": { "extension_pages": "default-src 'self'; script-src 'self'; object-src 'none'; connect-src 'none'" }
 }

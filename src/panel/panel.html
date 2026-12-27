@@ -3,18 +3,18 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>AutoDL 选机助手</title>
+    <title>AutoDL Watch</title>
     <link rel="stylesheet" href="panel.css" />
   </head>
   <body>
     <header>
-      <img alt="" src="icon48.png" width="30" height="30" />
-      <strong>
-        AutoDL
-        <span>选机助手</span>
-      </strong>
+      <img alt="" src="icon128.png" width="30" height="30" />
+      <strong>AutoDL Watch</strong>
       <small id="version"></small>
-      <button class="light" id="scan" title="重新读取当前 AutoDL 页面">
+      <button id="repo" class="link" title="在后台新标签页打开 GitHub 仓库" aria-label="打开 GitHub 项目仓库">
+        <img src="github.svg" width="20" height="20" alt="" />
+      </button>
+      <button class="light" id="scan" title="重新读取当前 AutoDL 页面" aria-labelledby="scanLabel">
         <svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6" /></svg>
         <span id="scanLabel">读取当前页</span>
       </button>
@@ -181,8 +181,7 @@
               <button class="link" id="resetRun">恢复默认</button>
             </div>
             <p>
-              可填 0.1、0.5
-              等秒数。上一轮读表完成后才计时，不并发。只使用平台允许的频率。到时停止抢卡，不会自动关机。
+              上一轮读表完成后才开始计时。请先确认平台允许该频率。到时停止等卡，不会自动关机。
             </p>
           </details>
         </fieldset>
@@ -209,12 +208,12 @@
         <details class="card">
           <summary>使用限制与隐私</summary>
           <p>
-            仅在本机处理。监控时保留源实例和选机标签页，不要修改表单。Edge
+            非官方扩展，数据仅在本机处理。请先确认平台允许相关操作与频率。监控时保留实例列表和选机标签页。Edge
             关闭、标签休眠或电脑睡眠时无法检查。停止任务不会撤销订单或停止官网计费。
           </p>
           <p>
             按网页顺序选首台符合条件的主机。单次抢卡最多尝试创建并开机 1
-            台。请先确认镜像兼容。未识别的弹窗请在官网处理，助手不会重试提交。模拟和监控提醒不会付款。
+            台。请先确认镜像兼容。未识别的弹窗请在官网处理，扩展不会重试提交。模拟和监控提醒不会付款。
           </p>
           <div class="row">
             <button id="test">测试通知与声音</button>

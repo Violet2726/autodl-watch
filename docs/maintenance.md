@@ -1,4 +1,4 @@
-# AutoDL Watch 1.0.10 故障排查与维护
+# AutoDL Watch 1.0.11 故障排查与维护
 
 | 现象 | 处理 |
 | --- | --- |
@@ -16,6 +16,10 @@
 | 无提示音或通知 | 在「使用限制与隐私」中测试。检查日志、系统通知权限、音量与勿扰设置。通知或提示音失败不会撤销命中或解除订单保护。 |
 | 构建或发行失败 | 用 Node.js 24、npm、Windows PowerShell 和 Edge。将 dist 内个人文件移至别处。确认系统允许创建临时 Edge 测试配置和回环监听，不要关闭安全限制。 |
 
+## 问题反馈
+
+请先在 [Issues](https://github.com/Violet2726/autodl-watch/issues) 检查相同问题。提交扩展及 Edge 版本、页面类型、模式、操作步骤、预期和实际提示即可。不要附完整日志、订单截图、账号、实例 ID、密钥或带参数的网址。涉及费用以官网记录为准，先联系 AutoDL 客服，不要为了复现而再次下单。
+
 ## 网页适配
 
 1. 在本人登录的网页查看可见 DOM，保存最小化、脱敏的表头、标签和控件夹具。不要归档整页、登录数据、SSH 凭据或真实订单信息。
@@ -25,6 +29,7 @@
 
 ## 发行复核
 
+- 产品名固定为 AutoDL Watch。标志源文件为 `src/icon.svg`，更新时一并导出 16、32、48、128 像素 PNG。`src/github.svg` 仅作仓库入口。README 的 `docs/preview.png` 使用隔离环境面板截图，替换前检查脱敏。
 - 统一 `manifest.json`、`package.json`、锁文件、文档和 README 下载链接的版本。侧栏直接读取运行中的清单。
 - `release.cmd` 依次执行校验、临时打包、解压比对、原包隔离加载和仅限本机的模拟订单测试。两份 ZIP 位于 `release`。扩展包根目录直接含清单和脚本，源码包不含 node_modules、构建产物、用户数据或临时配置。
 - `scripts/edge-smoke.mjs` 验证原包可加载。`scripts/edge-check.mjs` 使用临时副本和回环测试网页，常规测试关闭提醒。构建后运行 `node --import tsx scripts/edge-check.mjs dist --recovery`，在独立配置中验证工作进程回收、连接中断、标签回收和提醒，约需两分钟。该测试使用浏览器通知，测试浏览器静音。测试副本不会发布。其他命令见[测试报告](test-report.md)。

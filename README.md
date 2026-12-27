@@ -1,53 +1,65 @@
-# AutoDL Watch
+# <img src="src/icon.svg" width="38" height="38" alt=""> AutoDL Watch
 
-**AutoDL 选机助手** · Microsoft Edge 侧边栏扩展 · Windows 10 / 11
+**在 Edge 侧栏给已关机的 AutoDL 实例找同区空闲 GPU。** 可以先模拟核价，也可以等到有卡时再提醒。仅在本人授权后，才会尝试付费克隆。
 
-为已关机的 AutoDL 普通容器寻找同地区的空闲 GPU 主机。选择源实例和目标 GPU 后，助手按网页顺序匹配首台符合条件的主机，核对库存、磁盘和整机报价。
+**[下载 Edge 扩展](https://github.com/Violet2726/autodl-watch/releases/download/v1.0.11/AutoDL-Watch-edge.zip)**　[下载源码](https://github.com/Violet2726/autodl-watch/releases/download/v1.0.11/AutoDL-Watch-source.zip)　[v1.0.11 发行说明与校验值](https://github.com/Violet2726/autodl-watch/releases/tag/v1.0.11)　[使用指南](docs/user-guide.md)
 
-**[下载 Edge 扩展](https://github.com/Violet2726/autodl-watch/releases/download/v1.0.10/AutoDL-Watch-edge.zip)** · [下载源码](https://github.com/Violet2726/autodl-watch/releases/download/v1.0.10/AutoDL-Watch-source.zip) · [v1.0.10 发行说明与校验值](https://github.com/Violet2726/autodl-watch/releases/tag/v1.0.10)
+Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 
-## 快速开始
+## 适合谁
 
-1. 解压 `AutoDL-Watch-edge.zip` 到固定目录，保留解压后的文件。
-2. 打开 `edge://extensions`，开启「开发人员模式」。点击「加载解压缩的扩展」，选择直接包含 `manifest.json` 和 `worker.js` 的目录。
-3. 登录 AutoDL，打开[容器实例列表](https://www.autodl.com/console/instance/list)。安装前已打开的网页需要刷新。点击工具栏中的「AutoDL 选机助手」。
-4. 选择已关机的源实例，核对完整 ID，设置 GPU 型号、卡数及是否复制数据盘。点击「开始模拟（仅一轮）」检查表单和报价。
+原实例里的环境已经配好，关机后原主机没有空闲卡，希望通过官网的「克隆实例」换台主机接着跑。扩展只支持**普通容器、同地区、按量计费、不扩容**。它不重试原机开机，不从零租用，也不能恢复已释放的实例。
 
-已打开克隆选机页时，侧栏自动读取该页。来源、地区和数据盘复制选项跟随网页。如需修改复制选项，请从实例列表重新进入。
+## 第一次使用
 
-## 运行模式
+1. 解压 **`AutoDL-Watch-edge.zip`** 到固定目录。GitHub 自动生成的 Source code 压缩包需要构建。
+2. 在 Edge 地址栏输入 `edge://extensions`，开启「开发人员模式」，点「加载解压缩的扩展」，选择直接包含 `manifest.json` 和 `worker.js` 的目录。
+3. 登录 AutoDL，打开[容器实例](https://www.autodl.com/console/instance/list)。安装前已打开的页面请刷新。在工具栏的「扩展」里点 **AutoDL Watch**。
+4. 选择已关机的源实例，核对完整 ID。系统盘用作模板。若数据集在数据盘，勾选「同时复制数据盘」。设置型号与卡数，点「开始模拟（仅一轮）」。
+5. 打开「主机」查看逐行匹配结果。若已经在克隆页，侧栏会自动读取，来源、地区和磁盘复制选项随网页确定。
 
-| 模式 | 暂无匹配 | 找到合格主机 |
+<img src="docs/preview.png" width="760" alt="AutoDL Watch 侧栏。左侧多选 RTX 5090 和 4090，右侧显示空闲不足、符合条件和 CUDA 版本不符的主机。">
+
+*隔离 Edge 中的实际扩展界面。实例、库存和报价均为本机测试数据。*
+
+## 选择运行模式
+
+| 模式 | 没有匹配 | 符合条件时 |
 | --- | --- | --- |
-| 模拟检查（默认） | 检查一轮后结束 | 选中主机并核价，不提交 |
-| 监控提醒 | 持续等卡 | 停止刷新并提醒，由本人决定是否创建 |
-| 单次抢卡（付费） | 默认持续等卡，也可只查一轮 | 经本次授权，最多尝试创建并开机 1 台 |
+| 模拟检查（默认） | 一轮结束 | 选机并核价，不提交 |
+| 监控提醒 | 在设定时限内继续等待 | 停止刷新，尝试发送桌面通知和提示音，由本人决定是否创建 |
+| 单次抢卡（付费） | 默认持续等待，可选只查一轮 | 按本次授权最多尝试创建并开机 1 台 |
 
-助手只检查网页已加载的主机行。所需 GPU 必须在同一台主机上。默认最低 CUDA 为 13.0，按版本号比较。网页显示的是驱动支持能力，请另行确认镜像兼容性。
+扩展只读网页已加载的主机行，按网页顺序选第一台合格主机。多种型号满足其一即可，卡数须在同一台主机上满足。默认最低 CUDA 为 13.0，13.2 符合。网页标注的是驱动支持能力，镜像兼容性请自行核对。
 
-持续等卡时请保持 Edge、实例列表和选机页打开。默认在每轮读表结束后等待 1 秒再刷新。实际周期还包含网页加载和筛选时间。请先查阅[平台服务协议](https://www.autodl.com/docs/agreements)，确认平台允许所选频率及自动操作。
+> [!IMPORTANT]
+> 请先核实 [AutoDL 服务协议](https://www.autodl.com/docs/agreements/) 及操作许可，确认平台允许监测、所选频率或自动下单后再启用相应操作。扩展不提供平台授权，也不能保证有卡。持续等卡需保留 Edge、实例列表和克隆页，电脑休眠或浏览器关闭时无法监测。
 
-## 费用与订单
+## 费用和订单
 
 > [!WARNING]
-> **单次抢卡按开机时平台价计费，不设价格上限。** 停止任务或到达等卡时限不会关机。请在 AutoDL 管理已创建的实例，并核对[计费规则](https://www.autodl.com/docs/price/)。
+> **单次抢卡以开机时平台价计费，不设价格上限。** 停止等卡、关闭侧栏或达到时限都不会关机。请在官网管理实例，并核对[计费规则](https://www.autodl.com/docs/price/)。
 
-- 付费前核对账号、来源、主机、规格、整机小时费、零日费和零扩容。仅对本单已识别的兼容提示或完全匹配的费用明细自动继续一次。
-- 结果不明时保留订单记录，禁止重复付费。仍可配置、模拟和使用监控提醒。请按[核对结果](docs/user-guide.md#核对结果)处理。
-- 更新前先核实未完成订单并停止监控。在原安装目录覆盖文件，重新加载扩展并刷新 AutoDL 页面。不要通过清除数据或重装解除订单保护。
+- 提交前核对来源、账号显示、配置、库存、整机报价、零日费及零扩容。只有本次已识别的兼容提示或与本单完全匹配的费用明细，才可自动继续一次。
+- 结果不明时保留记录，阻止本安装再次付费。请先[核对官网订单和新实例](docs/user-guide.md#核对结果)。创建、可用和复制完成需分别确认。重要数据请独立备份。
+- **更新前先核完订单，停止监控。** 在原目录更新文件，在扩展页点「重新加载」，再刷新 AutoDL 页面。不要清除数据、卸载或用其他副本重复尝试。
 
-## 运行与隐私
+## 隐私和反馈
 
-扩展复用 Edge 中的登录状态，仅在 `https://www.autodl.com/*` 操作网页。配置、任务和日志保存在本机。扩展不调用 AutoDL 业务 API，不读取登录 Cookie 或密码，不上传用户数据。安装使用无需额外后台服务。
+扩展只在 `https://www.autodl.com/*` 读页面和操作控件，复用浏览器登录状态，不读取密码或登录 Cookie，不调用 AutoDL 业务 API。任务、设置和日志留在本机，无遥测或额外后台服务。[权限与本地数据](docs/user-guide.md#隐私)
 
-## 开发与验证
+侧栏顶部的 GitHub 图标会在后台新标签页打开本仓库。遇到问题可先看[故障排查](docs/maintenance.md)，或在 [Issues](https://github.com/Violet2726/autodl-watch/issues) 提供版本、模式、所在页面、操作步骤、预期和实际结果。请去除账号、实例 ID、完整网址、凭据和订单信息。涉及扣费时，先在 AutoDL 核对并联系平台客服。
 
-源码包包含 TypeScript 源码、依赖锁、测试和构建脚本。推荐使用 Node.js 24、npm、Windows PowerShell 和 Microsoft Edge。先运行 `install.cmd`，再按需执行以下脚本。
+## 开发和许可
 
-| 脚本 | 用途 |
+使用 Node.js 24、npm、Windows PowerShell 和 Edge。运行 `install.cmd` 安装锁定依赖。普通使用者只需扩展包。
+
+| 命令 | 用途 |
 | --- | --- |
-| `build.cmd` | 类型检查并生成可加载的 `dist` 目录 |
-| `test.cmd` | 构建、自动化测试和静态检查 |
-| `release.cmd` | 完整验证、生成两份 ZIP、解压比对并在隔离 Edge 中检查加载和模拟流程 |
+| `build.cmd` | 类型检查并构建可加载的 `dist` |
+| `test.cmd` | 构建、自动化测试与静态检查 |
+| `release.cmd` | 完整校验、打包、解压比对及隔离 Edge 模拟验收 |
 
-[使用指南](docs/user-guide.md) · [故障排查与维护](docs/maintenance.md) · [架构](docs/architecture.md) · [网页适配](docs/research.md) · [测试报告](docs/test-report.md)
+[架构](docs/architecture.md) · [网页适配](docs/research.md) · [测试报告](docs/test-report.md) · [维护指南](docs/maintenance.md#网页适配)
+
+Copyright © 2026 Violet2726，按 [MIT 许可证](LICENSE) 分发。[GitHub 标志](https://brand.github.com/foundations/logo) 属于 GitHub, Inc.，仅用于链接项目仓库。各平台名称及标志归各自权利人所有。

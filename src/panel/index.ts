@@ -153,7 +153,7 @@ function updateSource(reset = false) {
         ? (clone.name ? clone.name + ' · ' : '') + clone.sourceId
         : page
           ? ''
-          : '登录 AutoDL 并打开容器实例列表或克隆页，助手会自动读取。'
+          : '登录 AutoDL 并打开容器实例列表或克隆页，扩展会自动读取。'
   )
   input('copy').checked = clone?.copy ?? copyDraft
   visible('copySwitch', hasSources)
@@ -923,7 +923,7 @@ on('delete', async () => {
     )
   }
 })
-on('exportPlan', () => download('autodl-plans.json', JSON.stringify(presets(s.presets), null, 2)))
+on('exportPlan', () => download('AutoDL-Watch-plans.json', JSON.stringify(presets(s.presets), null, 2)))
 on('importPlan', () => input('file').click())
 input('file').onchange = async () => {
   dialog.close()
@@ -983,6 +983,13 @@ $('start').onclick = async (event) => {
   }
 }
 for (const op of ['pause', 'stop', 'focus']) on(op, () => send(op))
+$('repo').onclick = async () => {
+  try {
+    await chrome.tabs.create({ url: 'https://github.com/Violet2726/autodl-watch', active: false })
+  } catch {
+    notice('仓库未打开，请在浏览器访问 github.com/Violet2726/autodl-watch')
+  }
+}
 on('test', async () => {
   if (await send('test')) notice('已发送测试提醒。若未收到，请查看日志和系统通知设置。')
 })
@@ -1020,7 +1027,7 @@ on(
   () =>
     reviewTarget(s)?.phase === 'VERIFYING' &&
     prompt(
-      '仅当官网明确拒绝、无待处理弹窗且确认无新订单时，输入“确认失败”。助手将新开列表复查。结果不明请勿解锁。'
+      '仅当官网明确拒绝、无待处理弹窗且确认无新订单时，输入“确认失败”。扩展将新开列表复查。结果不明请勿解锁。'
     ) === '确认失败' &&
     send('review', '确认失败', reviewTarget(s)?.id)
 )
@@ -1034,7 +1041,7 @@ on('clipboard', async () => {
     notice('无法写入剪贴板，请改用导出日志')
   }
 })
-on('exportLog', () => download('autodl-log.txt', logText()))
+on('exportLog', () => download('AutoDL-Watch-log.txt', logText()))
 fill(defaults)
 write('version', 'v' + chrome.runtime.getManifest().version)
 function acceptState(value: unknown) {

@@ -548,6 +548,7 @@ try {
     edge,
     [
       '--headless',
+      '--edge-skip-compat-layer-relaunch', // 避免 Edge 二次启动后丢失 --dump-dom 输出。
       '--mute-audio',
       '--no-first-run',
       '--no-default-browser-check',

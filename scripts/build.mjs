@@ -1,7 +1,6 @@
 import { build } from 'esbuild'
 import { mkdir, mkdtemp, readFile, writeFile, lstat, readdir, rename, rm } from 'node:fs/promises'
 import { basename, join } from 'node:path'
-import { PNG } from 'pngjs'
 await mkdir('dist', { recursive: true })
 if ((await lstat('dist')).isSymbolicLink()) throw new Error('构建目录不能是链接')
 const result = await build({
@@ -24,31 +23,19 @@ const result = await build({
 const files = new Map(result.outputFiles.map((file) => [basename(file.path), file.contents]))
 for (const [from, to] of [
   ['manifest.json', 'manifest.json'],
+  ['LICENSE', 'LICENSE'],
+  ['src/github.svg', 'github.svg'],
   ['src/panel/panel.html', 'panel.html'],
   ['src/panel/panel.css', 'panel.css']
 ])
   files.set(to, await readFile(from))
 files.set(
   'audio.html',
-  '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>本地提醒</title><script src="audio.js"></script></html>'
+  '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>AutoDL Watch · 本地提醒</title><script src="audio.js"></script></html>'
 )
-// 小尺寸标志使用分层的白色芯片图形。
-for (const size of [16, 48, 128]) {
-  const png = new PNG({ width: size, height: size })
-  for (let y = 0; y < size; y++)
-    for (let x = 0; x < size; x++) {
-      const i = (size * y + x) * 4
-      const u = (x + 0.5) / size,
-        v = (y + 0.5) / size,
-        dx = Math.abs(u - 0.5),
-        dy = Math.abs(v - 0.5)
-      const a = Math.hypot(Math.max(dx - 0.27, 0), Math.max(dy - 0.27, 0)) < 0.22
-      const layer =
-        (dx < 0.32 && Math.abs(v - 0.37) + dx * 0.5 < 0.16) ||
-        [0.53, 0.67].some((h) => dx < 0.31 && Math.abs(v - h - dx * 0.48) < 0.04)
-      png.data.set(layer ? [255, 255, 255, 255] : [112 - 45 * v, 90 - 40 * v, 229 - 38 * v, a ? 255 : 0], i)
-    }
-  files.set('icon' + size + '.png', PNG.sync.write(png))
+for (const size of [16, 32, 48, 128]) {
+  const file = 'icon' + size + '.png'
+  files.set(file, await readFile(join('src', file)))
 }
 
 // 完成构建后逐个替换产物，最后发布清单。遇到用户文件或链接时保持原目录不动。
