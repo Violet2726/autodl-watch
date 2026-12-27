@@ -13,7 +13,9 @@ export async function limit<T>(work: Promise<T>, ms: number, error: string): Pro
     clearTimeout(t)
   }
 }
+let interruptReload: (() => void) | undefined
 export function cancel(id: number) {
+  interruptReload?.()
   if (id >= 0)
     void chrome.tabs.sendMessage(id, { channel: 'watch-page', op: 'cancel' }, { frameId: 0 }).catch(() => {})
 }
@@ -26,8 +28,23 @@ export async function tabInfo(id: number) {
   check(!tab.discarded && !tab.frozen, '受控标签页已休眠，请激活后继续', '网页')
   return { path, tab }
 }
-export async function ask(tab: number, command: Command, documentId?: string): Promise<Page> {
-  const { path } = await tabInfo(tab)
+export async function ask(
+  tab: number,
+  command: Command,
+  documentId?: string,
+  cancelled?: () => boolean
+): Promise<Page> {
+  const { path, tab: info } = await tabInfo(tab)
+  if (command.op === 'reloadCheck' && info.status === 'loading') await waitTab(tab, 'clone', cancelled)
+  if (command.op === 'confirmOnce') {
+    const [front] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+    check(
+      info.active && info.status === 'complete' && path === CLONE && front?.id === tab,
+      '选机页已切换，未发送创建，请核对官网',
+      '任务'
+    )
+  }
+  check(!cancelled?.(), '操作已取消', '任务')
   check(path === LIST || path === CLONE, '请打开容器实例列表或克隆选机页')
   let result: unknown
   try {
@@ -81,10 +98,11 @@ export async function waitTab(tab: number, kind: 'list' | 'clone', cancelled?: (
     chrome.tabs.onUpdated.removeListener(updated)
   }
 }
-export async function openList(active = false) {
+export async function openList(active = false, cancelled?: () => boolean) {
+  check(!cancelled?.(), '已取消', '任务')
   const tab = await chrome.tabs.create({ url: SITE + LIST, active })
   check(tab.id !== undefined, '无法打开新的实例列表')
-  await waitTab(tab.id, 'list')
+  await waitTab(tab.id, 'list', cancelled)
   return tab.id
 }
 // 一次只刷新一个标签。新文档的就绪消息须先于队列处理，避免队列等待自身。
@@ -92,9 +110,10 @@ let waiting: ((sender: chrome.runtime.MessageSender) => boolean) | undefined
 export function acceptDocument(sender: chrome.runtime.MessageSender) {
   return waiting?.(sender) === true
 }
-export async function reload(id: number, previousDocument?: string) {
+export async function reload(id: number, previousDocument?: string, cancelled?: () => boolean) {
   const { path, tab } = await tabInfo(id)
   check(path === CLONE, '标签页不再是克隆页面')
+  check(!cancelled?.(), '已取消', '任务')
   let finish!: (documentId?: string) => void
   const loaded = new Promise<string | undefined>((resolve) => {
     finish = resolve
@@ -123,12 +142,15 @@ export async function reload(id: number, previousDocument?: string) {
     return true
   }
   chrome.tabs.onUpdated.addListener(updated)
+  interruptReload = () => finish()
   try {
     await chrome.tabs.reload(id)
     const documentId = await limit(loaded, 15000, '等待选机页刷新超时')
+    check(!cancelled?.(), '操作已取消', '任务')
     check((await tabInfo(id)).path === CLONE, '刷新后选机页发生变化')
     return documentId
   } finally {
+    interruptReload = undefined
     waiting = undefined
     chrome.tabs.onUpdated.removeListener(updated)
   }

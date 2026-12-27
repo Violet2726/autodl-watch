@@ -1,5 +1,6 @@
 import { build } from 'esbuild'
-import { mkdir, copyFile, writeFile, lstat, readdir, unlink } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, writeFile, lstat, readdir, rename, rm } from 'node:fs/promises'
+import { basename, join } from 'node:path'
 import { PNG } from 'pngjs'
 await mkdir('dist', { recursive: true })
 if ((await lstat('dist')).isSymbolicLink()) throw new Error('构建目录不能是链接')
@@ -20,21 +21,15 @@ const result = await build({
   legalComments: 'none',
   logLevel: 'info'
 })
-// 只清理构建目录中的静态文件，拒绝意外目录或链接。
-for (const entry of await readdir('dist', { withFileTypes: true })) {
-  if (!entry.isFile() || !/^[-.\w]+\.(?:js|map|json|html|css|png)$/.test(entry.name))
-    throw new Error('请检查 dist 内的非构建文件')
-  await unlink('dist/' + entry.name)
-}
-for (const file of result.outputFiles) await writeFile(file.path, file.contents)
+const files = new Map(result.outputFiles.map((file) => [basename(file.path), file.contents]))
 for (const [from, to] of [
   ['manifest.json', 'manifest.json'],
   ['src/panel/panel.html', 'panel.html'],
   ['src/panel/panel.css', 'panel.css']
 ])
-  await copyFile(from, 'dist/' + to)
-await writeFile(
-  'dist/audio.html',
+  files.set(to, await readFile(from))
+files.set(
+  'audio.html',
   '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>本地提醒</title><script src="audio.js"></script></html>'
 )
 // 小尺寸标志使用分层的白色芯片图形。
@@ -53,5 +48,19 @@ for (const size of [16, 48, 128]) {
         [0.53, 0.67].some((h) => dx < 0.31 && Math.abs(v - h - dx * 0.48) < 0.04)
       png.data.set(layer ? [255, 255, 255, 255] : [112 - 45 * v, 90 - 40 * v, 229 - 38 * v, a ? 255 : 0], i)
     }
-  await writeFile('dist/icon' + size + '.png', PNG.sync.write(png))
+  files.set('icon' + size + '.png', PNG.sync.write(png))
+}
+
+// 完成构建后逐个替换产物，最后发布清单。遇到用户文件或链接时保持原目录不动。
+for (const entry of await readdir('dist', { withFileTypes: true })) {
+  if (!entry.isFile() || !files.has(entry.name)) throw new Error('dist 含非构建文件，请先移出 ' + entry.name)
+}
+const stage = await mkdtemp('.watch-build-')
+try {
+  for (const [name, data] of files) await writeFile(join(stage, name), data)
+  for (const name of files.keys())
+    if (name !== 'manifest.json') await rename(join(stage, name), join('dist', name))
+  await rename(join(stage, 'manifest.json'), 'dist/manifest.json')
+} finally {
+  await rm(stage, { recursive: true, force: true })
 }

@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { JSDOM } from 'jsdom'
 import { clone, list, source, plan, host } from './fixture'
 import type { State, Job } from '../src/domain'
+const manifest = JSON.parse(readFileSync('dist/manifest.json', 'utf8'))
 test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁止自动创建', async () => {
   const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), {
     runScripts: 'outside-only',
@@ -23,7 +24,7 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
         }
       },
       runtime: {
-        getManifest: () => ({ version: '1.0.7' }),
+        getManifest: () => manifest,
         sendMessage: async (m: unknown) => {
           sent.push(m)
           return { ok: true }
@@ -36,13 +37,14 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
     await new Promise<void>((r) => setTimeout(r, 15))
     const node = (id: string) => w.document.getElementById(id) as HTMLInputElement
     assert.equal(w.document.querySelector('#modes .active')?.textContent, '模拟检查')
+    assert.equal(node('version').textContent, 'v' + manifest.version)
     assert.equal(node('confirmOnce'), null)
     assert.equal(node('interval').value, '1')
     assert.equal(node('cuda').value, '13.0')
     w.document.querySelector<HTMLButtonElement>('[data-mode=once]')!.click()
     assert.ok(node('consent').hidden && !node('waitChoice').hidden)
     assert.ok(!node('authorization').hidden)
-    assert.match(node('authorization').textContent!, /不判断弹框正文直接点「继续」.*费用提示/)
+    assert.match(node('authorization').textContent!, /自动通过本单已识别的兼容提示或一致的费用明细/)
     assert.ok(node('untilStock').checked)
     assert.match(node('scope').textContent!, /持续等卡，最长 120 分钟/)
     assert.match(node('grantText').textContent!, /每 1 秒监测/)
@@ -75,7 +77,7 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
       revision: 1,
       input: { interval: 0.5, minutes: 19, failures: 3 }
     })
-    node('fast').click()
+    node('resetRun').click()
     await new Promise<void>((r) => setTimeout(r, 5))
     assert.equal(node('interval').value, '1')
     sent.pop()
@@ -110,6 +112,8 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
       'local'
     )
     assert.equal(node('total').textContent, '1')
+    assert.equal(node('rows').children.length, 0)
+    w.document.querySelector<HTMLButtonElement>('[data-view=hosts]')!.click()
     assert.match(node('rows').textContent!, /候选/)
     assert.equal(node('rows').querySelector('script'), null)
     assert.ok(node('copy').disabled)
@@ -125,7 +129,7 @@ test('新开面板加载自定义运行设置，不继承过往付费或刷新�
   const settings = { interval: 0.3, minutes: 17, failures: 4 }
   Object.assign(w, {
     chrome: {
-      runtime: { getManifest: () => ({ version: '1.0.7' }) },
+      runtime: { getManifest: () => manifest },
       storage: {
         local: { get: async () => ({ state: { logs: [], presets: [], revision: 0, settings } }) },
         onChanged: { addListener: () => {} }
@@ -179,7 +183,7 @@ test('面板打开、页面加载、切换标签后自动读取，已有自选�
         }
       },
       runtime: {
-        getManifest: () => ({ version: '1.0.7' }),
+        getManifest: () => manifest,
         sendMessage: async (m: { op: string }) => {
           ops.push(m.op)
           count++
@@ -262,7 +266,7 @@ test('从列表导航到克隆页，启动期间丢失的切页事件在一轮�
         onUpdated: stub
       },
       runtime: {
-        getManifest: () => ({ version: '1.0.7' }),
+        getManifest: () => manifest,
         sendMessage: async (m: (typeof sent)[number]) => {
           sent.push(m)
           if (m.op === 'autoScan' && onClone) {
@@ -322,7 +326,7 @@ test('运行参数和核对结果独立显示，重新绑定和结束任务不�
           }
         }
       },
-      runtime: { getManifest: () => ({ version: '1.0.7' }) }
+      runtime: { getManifest: () => manifest }
     }
   })
   const node = (id: string) => w.document.getElementById(id) as HTMLInputElement
@@ -394,4 +398,178 @@ test('运行参数和核对结果独立显示，重新绑定和结束任务不�
   } finally {
     w.close()
   }
+})
+
+test('自动读取不重建正在编辑的方案、来源和隐藏页，修改条件后重新打开主机页才更新', async (t) => {
+  const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), {
+    runScripts: 'outside-only',
+    pretendToBeVisual: true
+  }).window
+  t.after(() => w.close())
+  const state: State = {
+    revision: 1,
+    logs: [],
+    presets: [{ name: '训练', plan }],
+    bind: { at: 1, tab: 1, page: clone }
+  }
+  let change!: (event: object, area: string) => void
+  const emit = () => {
+    state.revision++
+    change({ state: { newValue: structuredClone(state) } }, 'local')
+  }
+  let timers = 0
+  const timer = w.setTimeout
+  w.setTimeout = (...args: Parameters<typeof timer>) => {
+    timers++
+    return timer(...args)
+  }
+  Object.assign(w, {
+    chrome: {
+      runtime: { getManifest: () => manifest },
+      storage: {
+        local: { get: async () => ({ state: structuredClone(state) }) },
+        onChanged: { addListener: (cb: typeof change) => (change = cb) }
+      }
+    }
+  })
+  w.eval(readFileSync('dist/panel.js', 'utf8'))
+  await new Promise<void>((r) => setImmediate(r))
+  const node = (k: string) => w.document.getElementById(k) as HTMLInputElement
+  const view = (k: string) => w.document.querySelector<HTMLButtonElement>('[data-view=' + k + ']')!.click()
+  const option = node('presets').lastChild,
+    identity = node('source').lastChild
+  const draft = node('models')
+  draft.value = '手动输入'
+  draft.dispatchEvent(new w.Event('input', { bubbles: true }))
+  draft.focus()
+  draft.setSelectionRange(1, 3)
+  for (let i = 2; i < 25; i++) {
+    state.bind!.at = i
+    emit()
+  }
+  assert.equal(node('presets').lastChild, option)
+  assert.equal(node('source').lastChild, identity)
+  assert.equal(w.document.activeElement, draft)
+  assert.equal(draft.selectionStart, 1)
+  assert.equal(draft.selectionEnd, 3)
+  assert.equal(node('rows').childElementCount, 0)
+  assert.equal(node('entries').childElementCount, 0)
+  assert.equal(timers, 0)
+  view('hosts')
+  assert.match(node('rows').textContent!, /型号不符/)
+  const first = node('rows').firstChild
+  emit()
+  assert.equal(node('rows').firstChild, first)
+  view('task')
+  draft.value = plan.models[0]
+  draft.dispatchEvent(new w.Event('input', { bubbles: true }))
+  view('hosts')
+  assert.match(node('rows').textContent!, /候选/)
+})
+test('来源暂时不可见时保留同账号选择，拒绝未关机来源、尚未就绪的表格与非法草稿', async (t) => {
+  const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), { runScripts: 'outside-only' }).window
+  t.after(() => w.close())
+  const second = { ...source, id: 'bbbbbbbbbb-87654321', status: '运行中' }
+  const page = { ...list, sources: [second, source] }
+  const state: State = { revision: 1, logs: [], presets: [], bind: { at: 1, tab: 1, page } }
+  let changed!: (event: object, area: string) => void
+  Object.assign(w, {
+    chrome: {
+      runtime: { getManifest: () => manifest },
+      storage: {
+        local: { get: async () => ({ state: structuredClone(state) }) },
+        onChanged: { addListener: (cb: typeof changed) => (changed = cb) }
+      }
+    }
+  })
+  w.eval(readFileSync('dist/panel.js', 'utf8'))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  const node = (k: string) => w.document.getElementById(k) as HTMLInputElement
+  const choose = (id: string) => {
+    node('source').value = id
+    node('source').dispatchEvent(new w.Event('change'))
+  }
+  const bind = (b?: State['bind']) =>
+    changed({ state: { newValue: { ...state, revision: ++state.revision, bind: b } } }, 'local')
+  choose(second.id)
+  assert.ok(node('start').disabled)
+  assert.match(node('blocked').textContent!, /未关机/)
+  choose(source.id)
+  assert.ok(!node('start').disabled)
+  bind()
+  assert.ok(node('start').disabled)
+  bind(state.bind)
+  assert.equal(node('source').value, source.id)
+  bind({ at: 10, tab: 2, page: { ...clone, hosts: [], loading: true } })
+  assert.ok(node('start').disabled)
+  assert.match(node('blocked').textContent!, /主机表/)
+  bind({ at: 11, tab: 2, page: clone })
+  assert.ok(!node('start').disabled)
+  node('count').value = ''
+  node('count').dispatchEvent(new w.Event('input', { bubbles: true }))
+  assert.ok(node('start').disabled)
+  assert.match(node('blocked').textContent!, /GPU/)
+  bind({ at: 12, tab: 4, page: { ...page, account: 'b'.repeat(64) } })
+  assert.equal(node('source').value, '')
+})
+
+test('保存方案时先验证名称，回执早于存储事件也能选中，新草稿不被其他面板的更新覆盖', async (t) => {
+  const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), { runScripts: 'outside-only' }).window
+  t.after(() => w.close())
+  const state: State = { revision: 1, logs: [], presets: [], bind: { at: 1, tab: 1, page: clone } }
+  let changed!: (event: object, area: string) => void
+  const writes: string[] = []
+  Object.assign(w, {
+    chrome: {
+      runtime: {
+        getManifest: () => manifest,
+        sendMessage: async (m: { op: string; input: State['presets'] }) => {
+          writes.push(m.op)
+          state.presets = structuredClone(m.input)
+          state.revision++
+          return { ok: true }
+        }
+      },
+      storage: {
+        local: { get: async () => ({ state: structuredClone(state) }) },
+        onChanged: { addListener: (cb: typeof changed) => (changed = cb) }
+      }
+    }
+  })
+  w.eval(readFileSync('dist/panel.js', 'utf8'))
+  const node = (key: string) => w.document.getElementById(key) as HTMLInputElement
+  const dialog = w.document.querySelector('dialog')!
+  dialog.showModal = () => (dialog.open = true)
+  dialog.close = () => (dialog.open = false)
+  const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
+  await tick()
+  node('manage').click()
+  await tick()
+  node('commit').click()
+  await tick()
+  assert.ok(dialog.open)
+  assert.match(node('planError').textContent!, /无效/)
+  assert.deepEqual(writes, [])
+  node('name').value = '测试方案'
+  node('commit').click()
+  await tick()
+  assert.equal(dialog.open, false)
+  assert.equal(node('presets').value, '测试方案')
+  assert.deepEqual(writes, ['presets'])
+  assert.deepEqual(state.presets[0].plan, plan)
+  state.presets[0].plan.minutes = 7
+  state.revision++
+  changed({ state: { newValue: structuredClone(state) } }, 'local')
+  assert.equal(node('presets').value, '')
+  assert.equal(node('minutes').value, '120')
+  node('presets').value = '测试方案'
+  node('presets').dispatchEvent(new w.Event('change'))
+  assert.equal(node('minutes').value, '7')
+  node('minutes').value = '8'
+  node('minutes').dispatchEvent(new w.Event('input', { bubbles: true }))
+  node('manage').click()
+  await tick()
+  assert.equal(node('name').value, '测试方案')
+  assert.equal(node('presets').value, '')
+  assert.equal(state.presets[0].plan.minutes, 7)
 })

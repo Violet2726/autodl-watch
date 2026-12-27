@@ -198,3 +198,29 @@ test('结构完整的空表与加载未完成、重复筛选框分别处理', ()
   assert.equal(readList('fixture').complete, false)
   l.close()
 })
+
+test('型号和表体都未加载时也能立即停止在验证码、权限或限流提示', async () => {
+  for (const html of [
+    '<iframe title="验证"></iframe>',
+    '<div id="captcha">验证</div>',
+    '<div role="alert">访问频繁</div>'
+  ]) {
+    const w = install(html)
+    try {
+      await assert.rejects(execute({ op: 'scan' }, new AbortController().signal), /验证|限制/)
+    } finally {
+      w.close()
+    }
+  }
+})
+test('报价摘要额外出现收费项时不接受已知两项价格', () => {
+  const w = install()
+  try {
+    document
+      .querySelector('.pay-wrap .sum')!
+      .insertAdjacentHTML('beforeend', '<span class="pay-mode">其他费用</span><span class="num">9</span>')
+    assert.throws(summary, /费用项目/)
+  } finally {
+    w.close()
+  }
+})

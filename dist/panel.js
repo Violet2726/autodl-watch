@@ -2,7 +2,7 @@
 (() => {
   // src/domain.ts
   var MIN_REFRESH_SECONDS = 0.1;
-  var CREATE_PROMPT = "创建后不判断正文，自动点击一次继续";
+  var CREATE_PROMPT = "仅在本单兼容提示或一致的创建费用明细中自动继续一次";
   var instancePattern = /^[a-z0-9]{10}-[a-z0-9]{8}$/;
   var Fault = class extends Error {
     constructor(kind, message) {
@@ -28,13 +28,49 @@
     failures: 5,
     extraPage: false
   };
-  var busy = (j) => !!j && ["PRECHECK", "NAVIGATING", "MONITORING", "MATCH_FOUND", "VALIDATING", "BACKOFF"].includes(j.phase);
-  var resumable = (j) => !!j && ["PAUSED", "LOGIN_REQUIRED"].includes(j.phase);
+  var phases = {
+    PRECHECK: "检查源实例",
+    NAVIGATING: "进入克隆页",
+    MONITORING: "监控中",
+    VALIDATING: "复核配置",
+    READY: "表单已准备",
+    PAUSED: "已暂停",
+    STOPPED: "已停止",
+    BACKOFF: "等待重试",
+    LOGIN_REQUIRED: "请重新登录",
+    CONFIRMING: "等待官网二次确认",
+    VERIFYING: "待人工核对",
+    RECORDED: "已确认抢到",
+    REJECTED: "已确认创建失败"
+  };
+  var busy = (j) => !!j && ["PRECHECK", "NAVIGATING", "MONITORING", "VALIDATING", "BACKOFF"].includes(j.phase);
+  var resumable = (j) => !!j && j.tab >= 0 && j.listTab >= 0 && ["PAUSED", "LOGIN_REQUIRED"].includes(j.phase);
   var pendingReview = (j) => !!j && (j.phase === "VERIFYING" || j.phase === "READY" && j.mode === "watch");
   var unresolved = (j) => !!j && (j.phase === "CONFIRMING" || j.phase === "VERIFYING" || j.attempted !== void 0 && j.phase !== "REJECTED" && !(j.phase === "RECORDED" && j.result));
   var locked = (j) => !!j && (unresolved(j) || !["STOPPED", "RECORDED", "REJECTED"].includes(j.phase));
   var editable = (j) => !locked(j) || j?.phase === "VERIFYING";
   var continuous = (j) => j.mode === "watch" || j.mode === "once" && j.waitForStock === true;
+  var inventoryKey = (hosts) => JSON.stringify(
+    hosts.map((h) => [
+      h.id,
+      h.gpu,
+      h.vram,
+      h.free,
+      h.total,
+      h.enabled,
+      h.selected,
+      h.region,
+      h.billing,
+      h.cpu,
+      h.memory,
+      h.cpuModel,
+      h.disk,
+      h.expand,
+      h.driver,
+      h.cuda,
+      h.cents
+    ])
+  );
   var formatMoney = (c) => c === null ? "未知" : "¥" + (c / 100).toFixed(2);
   var formatTime = (v) => v ? new Date(v).toLocaleTimeString("zh-CN", { hour12: false }) : "—";
   var sameList = (a, b) => a.length === b.length && new Set(a).size === a.length && a.every((x) => b.includes(x));
@@ -131,12 +167,12 @@
   }
 
   // src/authorization.ts
-  function scope(account, sourceId, p, wait) {
+  function scope(account2, sourceId, p, wait) {
     validate(p);
-    check(account && instancePattern.test(sourceId), "请先选择来源并核对完整 ID", "身份");
+    check(account2 && instancePattern.test(sourceId), "请先选择来源并核对完整 ID", "身份");
     return JSON.stringify([
       CREATE_PROMPT,
-      account,
+      account2,
       sourceId,
       p.region,
       p.billing,
@@ -158,26 +194,70 @@
   }
 
   // src/workflow.ts
-  function matchNew(job, page) {
-    if (!job.baselineComplete || !job.picked || page.sources.length !== job.baseline.length + 1 || page.account !== job.account || !page.complete || !job.baseline.every((id) => page.sources.some((s2) => s2.id === id)))
+  function matchNew(job, page2) {
+    if (!job.baselineComplete || !job.picked || page2.sources.length !== job.baseline.length + 1 || page2.account !== job.account || !page2.complete || !job.baseline.every((id2) => page2.sources.some((s2) => s2.id === id2)))
       return [];
     const h = job.picked;
-    return page.sources.filter(
+    return page2.sources.filter(
       (s2) => s2.id !== job.sourceId && !job.baseline.includes(s2.id) && s2.region === h.region && s2.machine === h.id && s2.gpu === h.gpu && s2.count === job.plan.count
     );
   }
 
   // src/catalog.ts
   var lifetime = 24 * 36e5;
-  function modelSuggestions(page, region, catalogs, now) {
+  function modelSuggestions(page2, region, catalogs, now) {
     const entry = catalogs.find(
-      (x) => x.account === page.account && x.region === region && now >= x.at && now - x.at < lifetime
+      (x) => x.account === page2.account && x.region === region && now >= x.at && now - x.at < lifetime
     );
-    if (page.kind === "clone")
-      return { choices: entry && entry.at >= page.at ? entry.choices : page.choices, caption: "选机页型号" };
+    if (page2.kind === "clone")
+      return { choices: entry && entry.at >= page2.at ? entry.choices : page2.choices, caption: "选机页型号" };
     if (entry) return { choices: entry.choices, caption: region + " · 最近读取的型号" };
-    const choices = [...new Set(page.sources.filter((x) => !region || x.region === region).map((x) => x.gpu))];
+    const choices = [...new Set(page2.sources.filter((x) => !region || x.region === region).map((x) => x.gpu))];
     return { choices, caption: choices.length ? "实例列表中的型号 · 进入选机页自动补全" : "" };
+  }
+
+  // src/protocol.ts
+  function object(v) {
+    return !!v && typeof v === "object" && !Array.isArray(v);
+  }
+  var text = (v, max = 128) => typeof v === "string" && v.length <= max;
+  var nonempty = (v, max = 128) => text(v, max) && !!v.trim();
+  var id = (v) => text(v) && instancePattern.test(v);
+  var int = (v, min = 0) => typeof v === "number" && Number.isSafeInteger(v) && v >= min;
+  var machine = (v) => text(v) && /^[A-Za-z0-9-]+机$/.test(v);
+  var names = (v) => Array.isArray(v) && v.length <= 150 && new Set(v).size === v.length && v.every((x) => nonempty(x, 64));
+  var account = (v) => nonempty(v, 64) && /^[\da-f]{64}$/.test(v);
+  function source(v) {
+    return object(v) && id(v.id) && text(v.name, 256) && nonempty(v.status) && machine(v.machine) && nonempty(v.gpu, 64) && int(v.count, 1) && nonempty(v.region, 32);
+  }
+  function host(v) {
+    return object(v) && machine(v.id) && nonempty(v.gpu, 64) && nonempty(v.region, 32) && nonempty(v.billing) && typeof v.enabled === "boolean" && typeof v.selected === "boolean" && int(v.at, 1) && typeof v.free === "number" && typeof v.total === "number" && int(v.free) && int(v.total, 1) && v.free <= v.total && text(v.driver) && text(v.cuda) && text(v.cpuModel) && (v.vram === null || typeof v.vram === "number" && Number.isFinite(v.vram) && v.vram > 0) && [v.cpu, v.memory, v.disk, v.expand, v.cents].every((n) => n === null || int(n));
+  }
+  function rows(v, isRow) {
+    return Array.isArray(v) && v.length <= 2e3 && v.every(isRow) && new Set(v.map((x) => x.id)).size === v.length;
+  }
+  function catalog(v) {
+    return object(v) && account(v.account) && nonempty(v.region, 32) && names(v.choices) && v.choices.length > 0 && int(v.at, 1);
+  }
+  function page(v) {
+    if (!object(v) || !account(v.account)) return false;
+    if (v.kind === "list") return typeof v.complete === "boolean" && rows(v.sources, source);
+    return v.kind === "clone" && catalog(v) && (v.loading === void 0 || v.loading === true && Array.isArray(v.hosts) && !v.hosts.length) && id(v.sourceId) && text(v.name, 256) && typeof v.copy === "boolean" && nonempty(v.billing) && int(v.count, 1) && names(v.models) && v.models.every((x) => v.choices.includes(x)) && rows(v.hosts, host) && v.hosts.every((h) => h.billing === v.billing && h.region === v.region && h.at <= v.at) && v.hosts.filter((h) => h.selected).length <= 1;
+  }
+  function storedJob(v) {
+    if (!object(v) || !nonempty(v.id) || !text(v.phase) || !Object.hasOwn(phases, v.phase) || v.mode !== "simulate" && v.mode !== "watch" && v.mode !== "once" || !source(v.source) || v.source.id !== v.sourceId || !account(v.account) || !int(v.tab, -1) || !int(v.listTab, -1) || !int(v.started, 1) || !int(v.until, 1) || !int(v.last) || !int(v.next) || !int(v.checks) || !int(v.errors) || typeof v.waitForStock !== "boolean" || !Array.isArray(v.baseline) || !v.baseline.includes(v.sourceId) || !v.baseline.every(id) || typeof v.baselineComplete !== "boolean" || !rows(v.hosts, host) || v.picked !== void 0 && !host(v.picked))
+      return false;
+    validate(v.plan);
+    if (v.attempted !== void 0 || v.phase === "CONFIRMING" || v.phase === "VERIFYING" || v.phase === "REJECTED")
+      return v.mode === "once" && int(v.attempted, 1) && host(v.picked) && v.picked.selected && (v.phase !== "RECORDED" || object(v.result) && nonempty(v.result.status) && (v.result.id === void 0 || id(v.result.id)));
+    return true;
+  }
+  function savedState(s2) {
+    check(
+      object(s2) && int(s2.revision) && Array.isArray(s2.logs) && Array.isArray(s2.presets) && (s2.job === void 0 || storedJob(s2.job)) && (s2.pendingOrder === void 0 || storedJob(s2.pendingOrder) && s2.pendingOrder.phase === "VERIFYING" && s2.job && s2.job.mode !== "once" && s2.pendingOrder.id !== s2.job.id) && (s2.bind === void 0 || object(s2.bind) && int(s2.bind.at) && int(s2.bind.tab) && page(s2.bind.page)),
+      "本地任务记录不完整，请先核对官网订单，禁止清除记录",
+      "任务"
+    );
   }
 
   // src/panel/sync.ts
@@ -218,34 +298,27 @@
   }
 
   // src/panel/index.ts
-  var $ = (id) => document.getElementById(id);
-  var input = (id) => $(id);
-  var select = (id) => $(id);
-  var val = (id) => input(id).value.trim();
-  var visible = (id, show) => $(id).hidden = !show;
-  var write = (id, s2) => $(id).textContent = String(s2);
-  var disable = (id, b) => input(id).disabled = b;
-  var element = (type, text, cls = "") => {
+  var $ = (id2) => document.getElementById(id2);
+  var input = (id2) => $(id2);
+  var select = (id2) => $(id2);
+  var val = (id2) => input(id2).value.trim();
+  var visible = (id2, show) => {
+    const e = $(id2);
+    if (e.hidden === show) e.hidden = !show;
+  };
+  var write = (id2, s2) => {
+    const e = $(id2);
+    if (e.textContent !== String(s2)) e.textContent = String(s2);
+  };
+  var disable = (id2, b) => {
+    const e = input(id2);
+    if (e.disabled !== b) e.disabled = b;
+  };
+  var element = (type, text2, cls = "") => {
     const node = document.createElement(type);
-    node.textContent = text;
+    node.textContent = text2;
     node.className = cls;
     return node;
-  };
-  var phases = {
-    PRECHECK: "检查源实例",
-    NAVIGATING: "进入克隆页",
-    MONITORING: "监控中",
-    MATCH_FOUND: "发现候选",
-    VALIDATING: "复核配置",
-    READY: "表单已准备",
-    PAUSED: "已暂停",
-    STOPPED: "已停止",
-    BACKOFF: "等待重试",
-    LOGIN_REQUIRED: "请重新登录",
-    CONFIRMING: "等待官网二次确认",
-    VERIFYING: "待人工核对",
-    RECORDED: "已确认抢到",
-    REJECTED: "已确认创建失败"
   };
   var split = (v) => v.split(/[,，、\n]+/).map((x) => x.trim()).filter(Boolean);
   var runKeys = ["interval", "minutes", "failures"];
@@ -259,15 +332,21 @@
   var s = { presets: [], logs: [], revision: 0 };
   var mode = "simulate";
   var pending = false;
+  var scanning = false;
   var lastBind = "";
   var initialized = false;
   var modelEdits = false;
   var countEdits = false;
   var copyDraft = false;
   var chipKey = "";
+  var savedNames = "";
+  var editingName = "";
+  var lastAccount = "";
+  var lastSource = "";
   function notice(message = "") {
-    write("notice", message);
-    visible("notice", !!message);
+    const id2 = $("plans").open ? "planError" : "notice";
+    write(id2, message);
+    visible(id2, !!message);
   }
   async function send(op, data) {
     notice();
@@ -282,12 +361,14 @@
       if (!r?.ok) throw new Error(r?.message || "后台未响应");
       return true;
     } catch (e) {
-      notice(e instanceof Error ? e.message : "请重新打开侧边栏");
+      notice(
+        e instanceof Error && /[\u4e00-\u9fff]/.test(e.message) ? e.message : "后台连接中断，请重新打开侧栏并核对任务，勿重复下单"
+      );
       return false;
     }
   }
-  function on(id, run) {
-    $(id).onclick = () => {
+  function on(id2, run) {
+    $(id2).onclick = () => {
       notice();
       void Promise.resolve().then(run).catch((e) => notice(e.message));
     };
@@ -309,7 +390,7 @@
       cuda: val("cuda"),
       driver: val("driver")
     };
-    for (const key of nums) p[key] = Number(val(key));
+    for (const key of nums) p[key] = val(key) === "" ? NaN : Number(val(key));
     return validate(p);
   }
   function fill(p) {
@@ -319,12 +400,12 @@
     input("extraPage").checked = p.extraPage;
   }
   function updateSource(reset = false) {
-    const page = s.bind?.page;
-    const pick = page?.kind === "list" ? page.sources.find((x) => x.id === val("source")) : void 0;
-    const clone = page?.kind === "clone" ? page : void 0;
+    const page2 = s.bind?.page;
+    const pick = page2?.kind === "list" ? page2.sources.find((x) => x.id === val("source")) : void 0;
+    const clone = page2?.kind === "clone" ? page2 : void 0;
     const off = pick?.status === "已关机";
     input("region").value = pick?.region || clone?.region || "";
-    write("sourceState", pick?.status || (clone ? "克隆页" : page ? "待选择" : "未连接"));
+    write("sourceState", pick?.status || (clone ? "克隆页" : page2 ? "待选择" : "未连接"));
     $("sourceState").classList.toggle("ok", off || !!clone);
     write(
       "identity",
@@ -333,7 +414,7 @@
         pick.region + " · " + pick.machine + " · " + pick.gpu + " × " + pick.count,
         off ? "" : "请先手动关机，助手不会关机"
       ].filter(Boolean).join("\n") : clone ? [
-        clone.sourceId,
+        (clone.name ? clone.name + " · " : "") + clone.sourceId,
         clone.region + " · " + clone.billing + " · " + (clone.copy ? "复制数据盘" : "仅系统盘"),
         "开始时将再次核对实例列表"
       ].join("\n") : "只接受已关机的源实例，不会自动关机。"
@@ -344,11 +425,12 @@
       if (!countEdits) input("count").value = String(clone?.count ?? pick?.count ?? 1);
     }
     disable("copy", !!clone);
+    visible("sourcePicker", !clone);
   }
   function drawModels() {
-    const page = s.bind?.page, region = val("region");
+    const page2 = s.bind?.page, region = val("region");
     const picked2 = split(val("models"));
-    const suggestion = page ? modelSuggestions(page, region, s.catalogs ?? [], Date.now()) : { choices: [], caption: "" };
+    const suggestion = page2 ? modelSuggestions(page2, region, s.catalogs ?? [], Date.now()) : { choices: [], caption: "" };
     const key = JSON.stringify([suggestion, picked2]);
     if (key === chipKey) return;
     chipKey = key;
@@ -372,28 +454,35 @@
     box.scrollTop = top;
   }
   function binding() {
-    const page = s.bind?.page, box = select("source"), before = box.value;
+    const page2 = s.bind?.page, box = select("source"), before = page2?.account === lastAccount ? lastSource : "";
     box.replaceChildren();
-    if (page?.kind === "list") {
-      box.add(new Option("请选择源实例（" + page.sources.length + "）", ""));
-      for (const item of page.sources)
+    if (page2?.kind === "list") {
+      box.add(new Option("请选择源实例（" + page2.sources.length + "）", ""));
+      for (const item of page2.sources)
         box.add(
           new Option((item.name || item.gpu) + " · " + item.machine + " · " + item.id + " · " + item.status, item.id)
         );
-      if (page.sources.some((x) => x.id === before)) box.value = before;
-      else if (page.sources.length === 1) box.value = page.sources[0].id;
-    } else if (page?.kind === "clone") {
-      box.add(new Option(page.name || page.sourceId, page.sourceId));
+      if (page2.sources.some((x) => x.id === before)) box.value = before;
+      else if (page2.sources.length === 1) box.value = page2.sources[0].id;
+    } else if (page2?.kind === "clone") {
+      box.add(new Option(page2.name || page2.sourceId, page2.sourceId));
     } else box.add(new Option("请打开 AutoDL 实例列表或克隆页", ""));
+    if (page2) {
+      lastAccount = page2.account;
+      lastSource = box.value;
+    }
+    disable("source", !page2 || page2.kind === "clone" || !page2.sources.length);
     updateSource(true);
     const saved = s.presets.find((p) => p.name === val("presets"));
     if (saved && (val("region") && saved.plan.region !== val("region") || saved.plan.copy !== input("copy").checked)) {
       input("presets").value = "";
+      editingName = "";
       notice("来源地区或磁盘选项已改变，请核对当前草稿");
     }
   }
   function presetEdited() {
     if (!val("presets")) return;
+    editingName = val("presets");
     input("presets").value = "";
     modelEdits = countEdits = true;
   }
@@ -405,41 +494,56 @@
     const plan = fromForm();
     return scope(s.bind.page.account, val("source"), plan, waitForStock());
   }
+  function draftProblem() {
+    const p = s.bind?.page;
+    if (!p) return "请先打开已登录的实例列表或克隆页";
+    if (p.kind === "clone" && p.loading) return "型号已识别，正在等待主机表。若未更新，请点读取当前页";
+    if (p.kind === "list") {
+      const item = p.sources.find((x) => x.id === val("source"));
+      if (!item) return "请选择一个已关机的源实例";
+      if (item.status !== "已关机") return "该来源未关机，请切换到已关机的实例";
+      if (mode === "once" && !p.complete) return "请清空列表筛选并在同一页显示全部实例";
+    }
+    try {
+      fromForm();
+    } catch (error) {
+      return error instanceof Error ? error.message : "请核对任务设置";
+    }
+    return "";
+  }
   function drawAuthorization() {
-    const active = mode === "once" && !locked(s.job);
+    const j = s.job;
+    const review = mode === "once" && j?.phase === "VERIFYING";
+    const active = mode === "once" && !locked(j);
+    const problem = editable(j) && !review ? draftProblem() : "";
     visible("authorization", active);
     visible("waitChoice", active);
+    visible("blocked", !!problem && !active && !!s.bind);
+    write("blocked", problem);
     if (active) {
-      let valid = false;
       write(
         "grantText",
         waitForStock() ? "已确认平台允许每 " + val("interval") + " 秒监测及自动下单。" : "已确认平台允许本轮自动下单。"
       );
-      try {
-        const key = grantScope();
+      if (problem) write("scope", problem);
+      else {
         const p = fromForm();
-        if (!key) throw new Error("请先读取网页");
-        valid = true;
         write(
           "scope",
-          val("source") + " · " + p.region + " · " + p.models.join(" / ") + " × " + p.count + " · " + (p.copy ? "含数据盘" : "仅系统盘") + "。" + (waitForStock() ? "持续等卡，最长 " + p.minutes + " 分钟" : "只检查一轮，无卡即结束") + "。匹配即创建并开机 1 台，按量计费，不扩容。"
+          val("source") + " · " + p.region + " · " + p.models.join(" / ") + " × " + p.count + " · " + (p.copy ? "含数据盘" : "仅系统盘") + "。" + (waitForStock() ? "持续等卡，最长 " + p.minutes + " 分钟" : "只检查一轮，无卡即结束") + "。开机 1 台，按量计费，不扩容。"
         );
-        if (key !== consentKey) input("payConsent").checked = false;
-      } catch (error) {
-        write("scope", error instanceof Error ? error.message : "请先核对源实例、GPU 和运行设置");
-        input("payConsent").checked = false;
       }
-      disable("payConsent", !valid);
-      disable("start", pending || !valid || !input("payConsent").checked);
-    } else {
-      consentKey = "";
-      input("payConsent").checked = false;
-      disable(
-        "start",
-        pending || !resumable(s.job) && (!editable(s.job) || !s.bind || !val("source") || mode === "watch" && !input("permission").checked)
-      );
-      if (mode === "once" && s.job?.phase === "VERIFYING") disable("start", pending);
+      if (problem || grantScope() !== consentKey) input("payConsent").checked = false;
+      disable("payConsent", !!problem || pending || scanning);
+      disable("start", pending || scanning || !!problem || !input("payConsent").checked);
+      return;
     }
+    consentKey = "";
+    input("payConsent").checked = false;
+    disable(
+      "start",
+      pending || scanning || !review && !resumable(j) && (!editable(j) || !!problem || mode === "watch" && !input("permission").checked)
+    );
   }
   function setMode(m) {
     mode = m;
@@ -456,7 +560,7 @@
     write("permissionText", "已确认平台允许每 " + val("interval") + " 秒刷新");
     write(
       "start",
-      m === "once" && s.job?.phase === "VERIFYING" ? "核对上次抢卡结果" : resumable(s.job) ? m === "once" ? "继续付费抢卡" : "继续任务" : m === "once" ? waitForStock() ? "授权持续等卡并开机 1 台" : "授权只查一轮，匹配即开机" : m === "watch" ? "开始监控" : "开始模拟（仅一轮）"
+      pending && editable(s.job) ? "正在核对页面…" : m === "once" && s.job?.phase === "VERIFYING" ? "核对上次抢卡结果" : resumable(s.job) ? m === "once" ? "继续付费抢卡" : "继续任务" : m === "once" ? waitForStock() ? "授权持续等卡并开机 1 台" : "授权只查一轮，匹配即开机" : m === "watch" ? "开始监控" : "开始模拟（仅一轮）"
     );
     drawAuthorization();
   }
@@ -464,41 +568,55 @@
     const n = Math.max(0, Math.floor(ms / 1e3));
     return [Math.floor(n / 3600), Math.floor(n / 60) % 60, n % 60].map((x) => String(x).padStart(2, "0")).join(":");
   }
+  var clock;
   function timing() {
+    clearTimeout(clock);
     const j = s.job, now = Date.now();
     if (j) {
-      const end = busy(j) || resumable(j) ? Math.min(now, j.until) : j.attempted || j.ended || j.last || j.started;
+      const running = busy(j) || resumable(j);
+      const end = running ? Math.min(now, j.until) : j.attempted || j.ended || j.last || j.started;
+      if (running && now < j.until && !document.hidden && !$("task").hidden)
+        clock = setTimeout(timing, j.next && j.plan.interval < 1 ? 100 : 1e3);
+      if (resumable(j) && now >= j.until) {
+        disable("start", true);
+        write("reason", "任务已到期，请停止后重新开始");
+      }
       write("duration", elapsed(end - j.started));
       const unit = j.plan.interval < 1 ? 100 : 1e3;
       const due = Math.max(0, Math.ceil((Math.min(j.next, j.until) - now) / unit) * unit / 1e3);
       const next = j.next >= j.until ? "结束" : j.phase === "BACKOFF" ? "重试" : "刷新";
       write(
         "timing",
-        "最近读取 " + formatTime(j.last) + (busy(j) && j.next ? due ? " · " + due + " 秒后" + next : " · 等待" + next : "") + (j.last && now - j.last > FRESH ? " · 历史快照" : "")
+        "最近读取 " + formatTime(j.last) + (busy(j) && j.next ? due ? " · " + due + " 秒后" + next : " · 正在" + next : "") + (j.last && (!busy(j) || now < j.last || now - j.last > FRESH) ? " · 历史快照" : "")
       );
     } else {
       write("duration", "00:00:00");
       write("timing", s.bind?.page.kind === "clone" ? "最近读取 " + formatTime(s.bind.at) : "尚未读取库存");
     }
   }
+  var displayedRows = "";
   function renderRows() {
-    const p = s.bind?.page;
-    const j = s.job;
-    const use = !!j && (!editable(j) || j.started >= (s.bind?.at ?? 0));
-    const rows = use ? j.hosts : p?.kind === "clone" ? p.hosts : [];
+    const p = s.bind?.page, j = s.job;
+    const use = !!j && (!editable(j) || (!p || p.account === j.account) && (p?.kind !== "clone" || j.last >= (s.bind?.at ?? 0)));
+    const rows2 = use ? j.hosts : p?.kind === "clone" ? p.hosts : [];
+    write("total", rows2.length);
+    if ($("hosts").hidden) return;
     let plan;
     try {
       plan = use ? j.plan : fromForm();
     } catch {
     }
     const box = $("rows");
-    box.replaceChildren();
-    write("total", rows.length);
+    const description = use ? busy(j) ? "当前任务" : "任务历史" : s.bind && Date.now() - s.bind.at > FRESH ? "历史库存" : "当前页";
     write(
       "snapshot",
-      rows.length ? "已加载 " + rows.length + " 行 · " + formatTime(rows[0].at) + " 快照。" + (plan ? "按读取时的库存和条件判断，提交前请重查。" : "请核对型号和卡数。") : ""
+      rows2.length ? description + " · 已加载 " + rows2.length + " 行 · " + formatTime(rows2[0].at) + " 快照。" + (plan ? "按读取时的库存和条件判断，提交前请重查。" : "请核对型号和卡数。") : ""
     );
-    const list = rows.map((h) => ({ h, r: plan ? reasons(h, plan, h.at) : ["未设置条件"] }));
+    const key = JSON.stringify([inventoryKey(rows2), plan, input("only").checked]);
+    if (displayedRows === key) return;
+    displayedRows = key;
+    box.replaceChildren();
+    const list = rows2.map((h) => ({ h, r: plan ? reasons(h, plan, h.at) : ["未设置条件"] }));
     for (const { h, r } of list) {
       if (r.length && input("only").checked) continue;
       const div = element("div", "", "card"), head = element("div", "", "row");
@@ -521,13 +639,21 @@
     }
     if (!box.children.length)
       box.append(
-        element("div", rows.length ? "本次没有候选主机" : "读取克隆选机页后，这里会显示已加载的主机。", "empty")
+        element("div", rows2.length ? "本次没有候选主机" : "读取克隆选机页后，这里会显示已加载的主机。", "empty")
       );
   }
+  function logEntries() {
+    const level = val("level");
+    return s.logs.filter((e) => !level || e.level === level);
+  }
+  var displayedLog = "";
   function renderLogs() {
     const box = $("entries");
+    const key = JSON.stringify([s.logs.length, s.logs[0], val("level")]);
+    if (displayedLog === key) return;
+    displayedLog = key;
     box.replaceChildren();
-    const list = s.logs.filter((e) => !val("level") || e.level === val("level"));
+    const list = logEntries();
     for (const e of list) {
       const row = element("div", "", e.level === "错误" ? "error" : "");
       row.append(
@@ -537,7 +663,9 @@
       box.append(row);
     }
     if (!list.length) box.append(element("div", "暂无相关日志", "empty"));
-    return list.map((e) => new Date(e.time).toLocaleString("zh-CN") + " [" + e.level + "/" + e.kind + "] " + e.message).join("\n");
+  }
+  function logText() {
+    return logEntries().map((e) => new Date(e.time).toLocaleString("zh-CN") + " [" + e.level + "/" + e.kind + "] " + e.message).join("\n");
   }
   function picked(j) {
     const h = j?.picked;
@@ -555,15 +683,19 @@
     );
     if (j.result) write("outcome", j.result.id ? j.result.id + " · " + j.result.status : j.result.status);
     visible("outcome", !!j.result);
-    visible("tracking", pendingReview(j));
+    write(
+      "pickHeading",
+      j.phase === "RECORDED" ? "已记录的抢卡结果" : j.phase === "VERIFYING" ? "待核对订单" : "已核对的主机"
+    );
+    visible("tracking", pendingReview(j) && !s.pendingOrder);
     const b = s.bind;
-    const page = b && b.reviewFor === j.id && b.page.account === j.account && b.page.kind === "list" ? b.page : void 0;
-    const list = page ? matchNew(j, page) : [];
+    const page2 = b && b.reviewFor === j.id && b.page.account === j.account && b.page.kind === "list" ? b.page : void 0;
+    const list = page2 ? matchNew(j, page2) : [];
     visible("record", list.length === 1);
     visible("acknowledge", j.phase === "VERIFYING" && !list.length);
-    const unchanged = page?.complete && sameList(
+    const unchanged = page2?.complete && sameList(
       j.baseline,
-      page.sources.map((x) => x.id)
+      page2.sources.map((x) => x.id)
     );
     visible("confirmedFailure", j.phase === "VERIFYING" && !!unchanged && j.baselineComplete);
     write(
@@ -578,14 +710,30 @@
   function render(state) {
     if (state.revision < s.revision) return;
     const wasLocked = locked(s.job);
-    s = state;
-    const j = s.job, lock = locked(j), key = s.bind ? [s.bind.tab, s.bind.at, s.bind.page.kind].join("/") : "";
     const prev = val("presets");
-    select("presets").replaceChildren(
-      new Option("自定义方案", ""),
-      ...s.presets.map((x) => new Option(x.name, x.name))
-    );
-    if (s.presets.some((p) => p.name === prev)) select("presets").value = prev;
+    const previousPreset = prev && s.presets.find((x) => x.name === prev);
+    s = state;
+    const j = s.job, lock = locked(j), page2 = s.bind?.page, key = page2 ? JSON.stringify([
+      s.bind?.tab,
+      page2.account,
+      page2.kind,
+      page2.kind === "list" ? page2.sources : [page2.sourceId, page2.name, page2.copy, page2.region, page2.billing, page2.count, page2.models]
+    ]) : "";
+    const samePreset = previousPreset && JSON.stringify(previousPreset.plan) === JSON.stringify(s.presets.find((x) => x.name === prev)?.plan);
+    if (previousPreset && !samePreset) {
+      input("presets").value = "";
+      editingName = "";
+      modelEdits = countEdits = true;
+    }
+    const names2 = JSON.stringify(s.presets.map((x) => x.name));
+    if (savedNames !== names2) {
+      savedNames = names2;
+      select("presets").replaceChildren(
+        new Option("自定义方案", ""),
+        ...s.presets.map((x) => new Option(x.name, x.name))
+      );
+      if (samePreset) select("presets").value = prev;
+    }
     if (!initialized) {
       initialized = true;
       if (s.settings)
@@ -609,6 +757,13 @@
       consentKey = "";
       input("permission").checked = false;
     }
+    visible("pendingOrder", !!s.pendingOrder);
+    if (s.pendingOrder)
+      write(
+        "pendingOrder",
+        "另有待核对订单 · " + s.pendingOrder.sourceId + "。停止当前任务后可核对，暂不能再次付费。"
+      );
+    visible("draft", editable2 && !!j);
     visible("settings", editable2);
     visible("modes", editable2);
     visible("stats", !!j);
@@ -618,7 +773,7 @@
     visible("controls", j?.phase !== "CONFIRMING");
     disable("forget", lock);
     $("task").dataset.status = unresolved(j) || resumable(j) ? "warning" : j?.phase === "RECORDED" || j?.phase === "READY" ? "ok" : "";
-    const tab = !editable2 && j ? j.tab : s.bind?.tab, connected = !!s.bind && j?.phase !== "LOGIN_REQUIRED";
+    const tab = !editable2 && j ? j.tab : s.bind?.tab, connected = !!s.bind && j?.phase !== "LOGIN_REQUIRED" && !(j?.phase === "PAUSED" && !resumable(j));
     const label = !editable2 && j && j.tab !== j.listTab ? j.checks ? "克隆选机" : "任务页" : s.bind?.page.kind === "list" ? "实例列表" : "克隆选机";
     write(
       "connected",
@@ -637,14 +792,15 @@
     disable("settings", !editable2 || pending);
     disable("pause", !busy(j));
     disable("stop", !lock || unresolved(j));
-    disable("scan", lock && !pendingReview(j) || pending && !pendingReview(j));
+    disable("scan", scanning || lock && !pendingReview(j) || pending && !pendingReview(j));
     for (const b of document.querySelectorAll("[data-mode]")) b.disabled = !editable2 || pending;
     setMode(mode);
     visible("diagnosis", lock);
+    write("jobHeading", j?.phase === "VERIFYING" ? "本次授权" : "当前任务");
     if (j)
       write(
         "jobInfo",
-        j.source.id + " · " + j.plan.region + " · " + (j.mode === "once" ? "授权 1 台，按开机价付费至关机" : "不会自动付费") + "\n" + j.plan.models.join("、") + " × " + j.plan.count + " · " + (j.plan.copy ? "含数据盘" : "仅系统盘") + "\nCUDA " + (j.plan.cuda ? "≥ " + j.plan.cuda : "不限") + " · 驱动 " + (j.plan.driver ? "≥ " + j.plan.driver : "不限") + " · 可扩容 ≥ " + j.plan.minExpand + " GB\n" + (continuous(j) ? "持续等卡 · 每轮读完等 " + j.plan.interval + " 秒 · 最长 " + j.plan.minutes + " 分钟\n连续异常 " + j.errors + "/" + j.plan.failures : "只检查一轮，无卡即结束") + "\n" + (j.lastError ? "最近异常 · " + j.lastError : "无已记录异常")
+        j.source.id + " · " + j.plan.region + " · " + (j.mode === "once" ? "授权 1 台，按开机价付费至关机" : "不会自动付费") + "\n" + j.plan.models.join("、") + " × " + j.plan.count + " · " + (j.plan.copy ? "含数据盘" : "仅系统盘") + "\nCUDA " + (j.plan.cuda ? "≥ " + j.plan.cuda : "不限") + " · 驱动 " + (j.plan.driver ? "≥ " + j.plan.driver : "不限") + " · 可扩容 ≥ " + j.plan.minExpand + " GB\n" + (continuous(j) ? "持续等卡 · 每轮读完等 " + j.plan.interval + " 秒 · 最长 " + j.plan.minutes + " 分钟\n连续异常 " + j.errors + "/" + j.plan.failures : "只检查一轮，无卡即结束") + (j.lastError && !j.reason.includes(j.lastError) ? "\n最近异常 · " + j.lastError : "")
       );
     if (editable2) drawModels();
     picked(j);
@@ -656,6 +812,7 @@
     b.onclick = () => {
       for (const peer of document.querySelectorAll("[data-view]")) peer.classList.toggle("active", b === peer);
       for (const v of ["task", "hosts", "logs"]) visible(v, v === b.dataset.view);
+      timing();
       if (b.dataset.view === "hosts") renderRows();
       if (b.dataset.view === "logs") renderLogs();
       document.querySelector("main").scrollTop = 0;
@@ -677,8 +834,9 @@
     resetConsent();
   });
   input("source").onchange = () => {
-    const page = s.bind?.page;
-    if (page?.kind === "list" && val("presets") && s.presets.find((p) => p.name === val("presets"))?.plan.region !== page.sources.find((x) => x.id === val("source"))?.region)
+    const page2 = s.bind?.page;
+    lastSource = val("source");
+    if (page2?.kind === "list" && val("presets") && s.presets.find((p) => p.name === val("presets"))?.plan.region !== page2.sources.find((x) => x.id === val("source"))?.region)
       input("presets").value = "";
     updateSource(true);
     drawModels();
@@ -711,8 +869,13 @@
     }
     drawAuthorization();
   };
-  on("fast", async () => {
+  on("resetRun", async () => {
+    const before = runKeys.map(val).join("/");
     if (!await send("settings", null)) return;
+    if (runKeys.map(val).join("/") !== before) {
+      notice("已恢复本机默认值，保留刚编辑的草稿");
+      return;
+    }
     fillSettings(defaults);
     presetEdited();
     resetConsent();
@@ -724,12 +887,14 @@
       minutes: Number(val("minutes")),
       failures: Number(val("failures"))
     });
-    if (await send("settings", next)) write("savedRun", "已保存到本机");
+    if (await send("settings", next) && runKeys.every((k) => Number(val(k)) === next[k]))
+      write("savedRun", "已保存到本机");
   });
   input("level").onchange = renderLogs;
   input("only").onchange = renderRows;
   input("presets").onchange = () => {
     const preset = s.presets.find((x) => x.name === val("presets"));
+    editingName = "";
     if (preset) {
       if (val("region") && preset.plan.region !== val("region")) {
         notice("方案与源实例地区不同，未切换");
@@ -754,26 +919,37 @@
     resetConsent();
   };
   var dialog = $("plans");
-  for (const k of ["manage", "savePlan"])
-    on(k, () => {
-      input("name").value = val("presets");
-      dialog.showModal();
-    });
+  on("manage", () => {
+    input("name").value = val("presets") || editingName;
+    disable("delete", !val("presets"));
+    dialog.showModal();
+    input("name").select();
+    notice();
+  });
+  dialog.onclose = () => pageSync?.schedule();
   on("close", () => dialog.close());
   on("commit", async () => {
     const name = val("name");
+    const next = presets([...s.presets.filter((p) => p.name !== name), { name, plan: fromForm() }]);
     if (s.presets.some((p) => p.name === name) && !confirm("更新同名方案？")) return;
-    dialog.close();
-    if (await send("presets", presets([...s.presets.filter((p) => p.name !== name), { name, plan: fromForm() }])))
-      input("presets").value = name;
+    if (await send("presets", next)) {
+      acceptState((await chrome.storage.local.get("state")).state);
+      dialog.close();
+      if (s.presets.some((x) => x.name === name)) input("presets").value = name;
+      editingName = name;
+      modelEdits = countEdits = true;
+      notice("方案已保存 · " + name);
+    }
   });
   on("delete", async () => {
     dialog.close();
-    if (val("presets") && confirm("删除当前选中方案？"))
+    if (val("presets") && confirm("删除当前选中方案？")) {
+      editingName = "";
       await send(
         "presets",
         s.presets.filter((x) => x.name !== val("presets"))
       );
+    }
   });
   on("exportPlan", () => download("autodl-plans.json", JSON.stringify(presets(s.presets), null, 2)));
   on("importPlan", () => input("file").click());
@@ -791,7 +967,7 @@
     }
   };
   $("start").onclick = async (event) => {
-    if (pending || !event.isTrusted && mode === "once") return;
+    if (pending || scanning || !event.isTrusted && mode === "once") return;
     if (mode === "once" && s.job?.phase === "VERIFYING") {
       document.querySelector('[data-view="task"]')?.click();
       $("tracking").scrollIntoView({ block: "center" });
@@ -800,6 +976,7 @@
     pending = true;
     disable("start", true);
     disable("settings", true);
+    write("start", "正在核对页面…");
     notice();
     try {
       if (resumable(s.job)) return void await send("resume");
@@ -821,7 +998,21 @@
       if (editable(s.job)) pageSync?.schedule();
     }
   };
-  for (const op of ["pause", "stop", "test", "focus", "scan"]) on(op, () => send(op));
+  for (const op of ["pause", "stop", "test", "focus"]) on(op, () => send(op));
+  on("scan", async () => {
+    if (scanning) return;
+    scanning = true;
+    drawAuthorization();
+    disable("scan", true);
+    write("scanLabel", "读取中…");
+    try {
+      if (await send("scan")) notice();
+    } finally {
+      scanning = false;
+      write("scanLabel", "读取当前页");
+      render(s);
+    }
+  });
   on("listFocus", () => send("focus", "list"));
   $("acknowledge").onclick = (event) => {
     if (event.isTrusted && s.job?.phase === "VERIFYING") void send("review", "已核实抢到");
@@ -835,28 +1026,61 @@
   on("clear", () => confirm("清空本地日志？") && send("clear"));
   on("forget", () => confirm("清除本地页面、任务、结果与日志？预设将保留。") && send("forget"));
   on("clipboard", async () => {
-    await navigator.clipboard.writeText(renderLogs());
-    notice("已复制当前筛选日志");
+    try {
+      await navigator.clipboard.writeText(logText());
+      notice("已复制当前筛选日志");
+    } catch {
+      notice("无法写入剪贴板，请改用导出日志");
+    }
   });
-  on("exportLog", () => download("autodl-log.txt", renderLogs()));
+  on("exportLog", () => download("autodl-log.txt", logText()));
   fill(defaults);
   write("version", "v" + chrome.runtime.getManifest().version);
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && changes.state?.newValue) render(changes.state.newValue);
-  });
+  function acceptState(value) {
+    try {
+      savedState(value);
+      render(value);
+    } catch {
+      disable("start", true);
+      disable("forget", true);
+      notice("本地任务记录异常，请先核对官网订单。请勿清除扩展数据。");
+    }
+  }
+  function stateChanged(changes, area) {
+    if (area === "local" && changes.state) acceptState(changes.state.newValue);
+  }
+  chrome.storage.onChanged.addListener(stateChanged);
   void chrome.storage.local.get("state").then((data) => {
-    render(data.state ?? s);
+    acceptState(data.state ?? s);
     if (chrome.tabs?.onActivated) {
       pageSync = followActivePage(
-        () => !input("payConsent").checked && (!pending && !locked(s.job) || pendingReview(s.job)),
+        () => !dialog.open && (!pending && !locked(s.job) || pendingReview(s.job)),
         async () => {
-          const r = await chrome.runtime.sendMessage({ channel: "watch-panel", op: "autoScan" });
-          return !!r?.ok && !r.retry;
+          if (scanning) return false;
+          scanning = true;
+          disable("scan", true);
+          drawAuthorization();
+          try {
+            const r = await chrome.runtime.sendMessage({ channel: "watch-panel", op: "autoScan" });
+            return !!r?.ok && !r.retry;
+          } finally {
+            scanning = false;
+            disable("scan", (locked(s.job) || pending) && !pendingReview(s.job));
+            drawAuthorization();
+          }
         }
       );
       window.addEventListener("pagehide", pageSync.stop, { once: true });
     }
   }).catch(() => notice("无法读取本地记录，请检查扩展后再操作"));
-  var clock = setInterval(timing, 250);
-  window.addEventListener("pagehide", () => clearInterval(clock), { once: true });
+  document.addEventListener("visibilitychange", timing);
+  window.addEventListener(
+    "pagehide",
+    () => {
+      clearTimeout(clock);
+      chrome.storage.onChanged.removeListener(stateChanged);
+      document.removeEventListener("visibilitychange", timing);
+    },
+    { once: true }
+  );
 })();

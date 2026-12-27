@@ -406,3 +406,31 @@ test('前台、来源清单、主机规格、卡数任一不符均不发出创�
     assert.ok(!env.calls.includes('confirmOnce'))
   }
 })
+
+test('长间隔睡眠后的库存变化不提前刷新或选机，原截止时间到后先刷新再核对', async () => {
+  const { env, start, resume } = mock()
+  env.clone.hosts[0].free = 0
+  await start('watch')
+  const j = env.job!
+  j.plan.interval = 60
+  j.next = j.nextRefresh = env.now + 60000
+  env.clone.hosts[0].free = 2
+  env.now += 30000
+  await resume('change')
+  assert.equal(env.job?.phase, 'MONITORING')
+  assert.ok(!env.calls.includes('select') && !env.calls.includes('reload'))
+  env.now += 30000
+  await resume('change')
+  assert.equal(env.job?.phase, 'READY')
+  assert.ok(env.calls.includes('reload') && env.calls.indexOf('reload') < env.calls.indexOf('select'))
+})
+test('两次读表之间时钟倒退即暂停，不延长付费授权', async () => {
+  const { env, start, resume } = mock()
+  env.clone.hosts[0].free = 0
+  await start('once')
+  env.now -= 1
+  env.clone.hosts[0].free = 2
+  await resume('change')
+  assert.equal(env.job?.phase, 'PAUSED')
+  assert.equal(env.job?.attempted, undefined)
+})

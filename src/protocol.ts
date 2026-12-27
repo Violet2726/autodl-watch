@@ -3,6 +3,9 @@ import {
   CREATE_PROMPT,
   instancePattern,
   issues,
+  phases,
+  type State,
+  type Job,
   type Command,
   type Host,
   type Page,
@@ -77,6 +80,7 @@ export function page(v: unknown): v is Page {
   return (
     v.kind === 'clone' &&
     catalog(v) &&
+    (v.loading === undefined || (v.loading === true && Array.isArray(v.hosts) && !v.hosts.length)) &&
     id(v.sourceId) &&
     text(v.name, 256) &&
     typeof v.copy === 'boolean' &&
@@ -87,6 +91,64 @@ export function page(v: unknown): v is Page {
     rows(v.hosts, host) &&
     v.hosts.every((h) => h.billing === v.billing && h.region === v.region && h.at <= v.at) &&
     v.hosts.filter((h) => h.selected).length <= 1
+  )
+}
+function storedJob(v: unknown): v is Job {
+  if (
+    !object(v) ||
+    !nonempty(v.id) ||
+    !text(v.phase) ||
+    !Object.hasOwn(phases, v.phase) ||
+    (v.mode !== 'simulate' && v.mode !== 'watch' && v.mode !== 'once') ||
+    !source(v.source) ||
+    v.source.id !== v.sourceId ||
+    !account(v.account) ||
+    !int(v.tab, -1) ||
+    !int(v.listTab, -1) ||
+    !int(v.started, 1) ||
+    !int(v.until, 1) ||
+    !int(v.last) ||
+    !int(v.next) ||
+    !int(v.checks) ||
+    !int(v.errors) ||
+    typeof v.waitForStock !== 'boolean' ||
+    !Array.isArray(v.baseline) ||
+    !v.baseline.includes(v.sourceId) ||
+    !v.baseline.every(id) ||
+    typeof v.baselineComplete !== 'boolean' ||
+    !rows(v.hosts, host) ||
+    (v.picked !== undefined && !host(v.picked))
+  )
+    return false
+  validate(v.plan)
+  if (v.attempted !== undefined || v.phase === 'CONFIRMING' || v.phase === 'VERIFYING' || v.phase === 'REJECTED')
+    return (
+      v.mode === 'once' &&
+      int(v.attempted, 1) &&
+      host(v.picked) &&
+      v.picked.selected &&
+      (v.phase !== 'RECORDED' ||
+        (object(v.result) && nonempty(v.result.status) && (v.result.id === undefined || id(v.result.id))))
+    )
+  return true
+}
+// 只接受完整的任务与订单组合。读取失败不会用空状态覆盖现有记录。
+export function savedState(s: unknown): asserts s is State {
+  check(
+    object(s) &&
+      int(s.revision) &&
+      Array.isArray(s.logs) &&
+      Array.isArray(s.presets) &&
+      (s.job === undefined || storedJob(s.job)) &&
+      (s.pendingOrder === undefined ||
+        (storedJob(s.pendingOrder) &&
+          s.pendingOrder.phase === 'VERIFYING' &&
+          s.job &&
+          s.job.mode !== 'once' &&
+          s.pendingOrder.id !== s.job.id)) &&
+      (s.bind === undefined || (object(s.bind) && int(s.bind.at) && int(s.bind.tab) && page(s.bind.page))),
+    '本地任务记录不完整，请先核对官网订单，禁止清除记录',
+    '任务'
   )
 }
 export function reply(v: unknown): v is Reply {

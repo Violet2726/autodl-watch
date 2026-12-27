@@ -1,17 +1,41 @@
-import { CLONE, Fault, type Reply } from '../domain'
+import { CLONE, Fault, type Command, type Reply } from '../domain'
+import { FRESH, sameOffer } from '../filters'
+import { scope } from '../authorization'
 import { command, object } from '../protocol'
 import { execute } from './actions'
 import { observeInventory } from './watch'
+import { onTakeover } from './confirmation'
 import { observeCatalog } from './catalog'
 
 let running: AbortController | undefined
-let prepared = ''
+type Selection = Extract<Command, { op: 'select' }>
+let prepared: { request: Selection; url: string; clear: () => void } | undefined
+
+function expireSelection() {
+  prepared?.clear()
+  prepared = undefined
+}
+function remember(request: Selection) {
+  const stop = onTakeover(expireSelection)
+  const timeout = setTimeout(expireSelection, FRESH)
+  prepared = {
+    request,
+    url: location.href,
+    clear: () => {
+      clearTimeout(timeout)
+      stop()
+    }
+  }
+}
+function selectionKey(c: Selection | Extract<Command, { op: 'confirmOnce' }>) {
+  return scope(c.account, c.sourceId, c.plan, false)
+}
 let disconnect: (() => void) | undefined
 function post(message: object) {
   if (chrome.runtime?.id) void chrome.runtime.sendMessage({ channel: 'watch-stock', ...message }).catch(() => {})
 }
 function cancel() {
-  prepared = ''
+  expireSelection()
   disconnect?.()
   disconnect = undefined
   running?.abort()
@@ -27,18 +51,20 @@ chrome.runtime.onMessage.addListener((msg: unknown, sender, send: (r: Reply | bo
   if (msg.op === 'listen' || msg.op === 'unlisten') {
     disconnect?.()
     disconnect = undefined
-    const { job, turn, due, baseline } = msg
+    const { job, turn, due, baseline, key } = msg
     if (
       msg.op === 'listen' &&
       typeof job === 'string' &&
+      typeof key === 'string' &&
+      !!key &&
       Number.isSafeInteger(turn) &&
       typeof due === 'number' &&
       Number.isSafeInteger(due) &&
       typeof baseline === 'string'
     ) {
-      disconnect = observeInventory(baseline, () => post({ op: 'changed', job, turn }), {
+      disconnect = observeInventory(baseline, () => post({ op: 'changed', job, turn, key }), {
         due,
-        run: () => post({ op: 'due', job, turn, due })
+        run: () => post({ op: 'due', job, turn, due, key })
       })
     }
     send(true)
@@ -49,23 +75,34 @@ chrome.runtime.onMessage.addListener((msg: unknown, sender, send: (r: Reply | bo
     return
   }
   const controller = (running = new AbortController())
+  const release = msg.op === 'select' && msg.taskId ? onTakeover(() => controller.abort()) : undefined
   void (async () => {
     try {
       const request: unknown = msg
       command(request)
       // 仅同一文档中紧接本次选机的提交有效。刷新、取消、其他指令都使凭据失效。
       const last = prepared
-      prepared = ''
-      if (request.op === 'confirmOnce' && last !== request.taskId)
-        throw new Fault('任务', '本页没有对应的选机记录，请核对官网')
+      expireSelection()
+      if (
+        request.op === 'confirmOnce' &&
+        (!last ||
+          last.request.taskId !== request.taskId ||
+          last.url !== location.href ||
+          last.request.until !== request.until ||
+          selectionKey(last.request) !== selectionKey(request) ||
+          !sameOffer(last.request.expected, request.expected) ||
+          last.request.expected.at !== request.expected.at)
+      )
+        throw new Fault('任务', '本次选机已失效或被接管，请核对官网')
       const page = await execute(request, controller.signal)
       if (controller.signal.aborted) throw new Fault('任务', '网页操作已取消')
-      if (request.op === 'select') prepared = request.taskId ?? ''
+      if (request.op === 'select' && request.taskId) remember(request)
       send({ ok: true, page })
     } catch (error) {
       const e = error instanceof Fault ? error : new Fault('网页', '网页结构异常，请检查后重试')
       send({ ok: false, kind: e.kind, message: e.message })
     } finally {
+      release?.()
       running = undefined
     }
   })()

@@ -1,6 +1,6 @@
 {
   "name": "autodl-watch",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "private": true,
   "type": "module",
   "engines": {
@@ -12,6 +12,7 @@
     "test": "node --import tsx --test tests/*.test.ts",
     "build": "npm run typecheck && node scripts/build.mjs",
     "verify": "npm test && node scripts/verify.mjs",
+    "benchmark": "node --import tsx scripts/edge-check.mjs dist",
     "release": "npm run verify && powershell.exe -NoProfile -File scripts/release.ps1"
   },
   "devDependencies": {

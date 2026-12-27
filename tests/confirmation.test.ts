@@ -46,18 +46,10 @@ test('创建后异步弹出已核实的兼容提示，仅在本次提交中点�
   w.close()
 })
 const blackwell = '您当前选择的为Blackwell架构的GPU（如50系列等），该架构的GPU需使用CUDA12.8及以上版本的CUDA'
-test('Blackwell、费用提示及其他正文均按同一个创建弹框处理，只点击一次继续', async () => {
-  for (const html of [
-    adaMarkup.replace(adaText, blackwell),
-    adaMarkup.replace(adaText, '测试费用信息 ￥4.00/时'),
-    adaMarkup.replace(adaText, adaText + '其他条件'),
-    adaMarkup.replace('11.3', '12.0'),
-    adaMarkup
-      .replace(adaText, '不同的提示内容')
-      .replace('重新选择', '取消')
-      .replace('el-icon-warning', 'el-icon-info')
-  ]) {
-    const { w, events, run } = await simulate(html)
+const quoted = '创建并开机：T1机，TEST GPU * 2卡，配置费用：￥6.40/时，日常费用：￥0.00/日'
+test('Blackwell 截图文案与完整同单报价夹具只自动继续一次', async () => {
+  for (const body of [blackwell, quoted]) {
+    const { w, events, run } = await simulate(adaMarkup.replace(adaText, body))
     try {
       await run()
       await assert.rejects(run())
@@ -67,34 +59,68 @@ test('Blackwell、费用提示及其他正文均按同一个创建弹框处理�
     }
   }
 })
-test('不读取确认正文，按钮异步渲染完成后立即通过', async () => {
-  const html = adaMarkup.replace(/<div class="el-message-box__btns">.*$/, '</div></div>')
-  const { w, events, run } = await simulate(html, () => {
-    const message = document.querySelector('.el-message-box__message')!
-    Object.defineProperty(message, 'innerText', {
-      get() {
-        throw Error('不应读取提示正文')
-      }
+test('同结构的无关弹窗、额外条款、限流、账号操作和冲突报价均不属于本单', async () => {
+  for (const body of [
+    '解除访问限制后继续',
+    '余额不足，请充值',
+    '费用 ￥6.40/时',
+    '授权登录',
+    '释放实例',
+    adaText + '，另收服务费',
+    adaText.replace('11.3', '12.0'),
+    ...[
+      ['6.40', '6.41'],
+      ['0.00', '1.00'],
+      ['T1机', 'T4机'],
+      ['2卡', '1卡'],
+      ['GPU', 'Other'],
+      ['/时', '/月']
+    ].map(([a, b]) => quoted.replace(a, b))
+  ]) {
+    const { w, events, run } = await simulate(adaMarkup.replace(adaText, body))
+    try {
+      await assert.rejects(run())
+      assert.deepEqual(events, ['first'])
+    } finally {
+      w.close()
+    }
+  }
+})
+test('按钮稍晚出现仍识别首次创建框，替换的弹窗不再继续', async () => {
+  for (const replaced of [false, true]) {
+    const html = adaMarkup.slice(0, adaMarkup.indexOf('<div class="el-message-box__btns">')) + '</div></div>'
+    const { w, events, run } = await simulate(html, () => {
+      setTimeout(() => {
+        if (replaced) document.querySelector('.el-overlay')!.outerHTML = adaMarkup
+        else
+          document
+            .querySelector('.el-message-box')!
+            .insertAdjacentHTML(
+              'beforeend',
+              '<div class="el-message-box__btns"><button type="button">重新选择</button><button type="button" class="el-button--primary">继续</button></div>'
+            )
+        document.querySelector('.el-button--primary')!.addEventListener('click', () => events.push('继续'))
+      }, 1)
     })
-    setTimeout(() => {
-      const box = document.querySelector('.el-message-box')!
-      box.insertAdjacentHTML(
-        'beforeend',
-        '<div class="el-message-box__btns"><button type="button" class="el-button--primary">继续</button></div>'
-      )
-      box.querySelector('.el-button--primary')!.addEventListener('click', () => events.push('继续'))
-    }, 1)
-  })
-  try {
-    await run()
-    assert.deepEqual(events, ['first', '继续'])
-  } finally {
-    w.close()
+    try {
+      if (replaced) await assert.rejects(run())
+      else await run()
+      assert.deepEqual(events, replaced ? ['first'] : ['first', '继续'])
+    } finally {
+      w.close()
+    }
   }
 })
 test('多个弹窗、表单或不唯一的继续按钮均不放行', async () => {
   for (const html of [
     adaMarkup + adaMarkup,
+    adaMarkup.replace('<button type="button">重新选择</button>', ''),
+    adaMarkup.replace('重新选择', '删除实例'),
+    adaMarkup.replace(
+      '<div class="el-message-box__btns">',
+      '<div>自动充值</div><div class="el-message-box__btns">'
+    ),
+    adaMarkup.replace(adaText, adaText + '<a href="#">付费条款</a>'),
     adaMarkup.replace('继续', '确认'),
     adaMarkup.replace('is-message-box', 'other'),
     adaMarkup.replace('el-button--primary', 'other'),
@@ -111,6 +137,10 @@ test('多个弹窗、表单或不唯一的继续按钮均不放行', async () =>
 })
 test('二次确认前复核价格、已选主机、账号、创建中状态与库存', async () => {
   for (const mutate of [
+    () => window.dispatchEvent(new window.Event('blur')),
+    () => window.dispatchEvent(new window.Event('keydown')),
+    () => window.history.replaceState({}, '', location.href + '&x=1'),
+    () => window.history.replaceState({}, '', location.href.replace('copy_data_disk=', 'copy_data_disk=1')),
     () => (document.querySelector('.sum .num')!.textContent = '1.00'),
     () => (document.querySelector('.machineId')!.textContent = 'T5机'),
     () => (document.querySelector('.user-info span')!.textContent = 'other'),
@@ -134,8 +164,11 @@ test('预先存在的同款弹窗不能触发任一步付费点击', async () =>
 test('模板匹配有界等待，人工接管和超时不补点', async () => {
   const w = install(),
     ctrl = new AbortController()
-  await assert.rejects(waitForPrompt(ctrl.signal, Date.now() + 20), /未等到|时限/)
-  const waiting = waitForPrompt(ctrl.signal, Date.now() + 1000)
+  await assert.rejects(
+    waitForPrompt(ctrl.signal, Date.now() + 20, () => {}),
+    /未等到|时限/
+  )
+  const waiting = waitForPrompt(ctrl.signal, Date.now() + 1000, () => {})
   w.dispatchEvent(new w.Event('pointerdown'))
   await assert.rejects(waiting, /用户接管/)
   w.close()
@@ -192,12 +225,34 @@ test('打包网页脚本要求同一文档内完成本次付费选机，取消�
     await send('select', 'task')
     await send('cancel')
     assert.equal(await send('confirmOnce', 'task'), false)
+    await send('select', 'task')
+    w.dispatchEvent(new w.Event('pointerdown'))
+    assert.equal(await send('confirmOnce', 'task'), false)
+    await send('select', 'task')
+    common.until++
+    assert.equal(await send('confirmOnce', 'task'), false)
     assert.deepEqual(clicks, [])
     assert.equal(await send('select', 'task'), true)
     const results = await Promise.all([send('confirmOnce', 'task'), send('confirmOnce', 'task')])
     assert.deepEqual(results, [true, false])
     assert.equal(await send('confirmOnce', 'task'), false)
     assert.deepEqual(clicks, ['创建', '继续'])
+  } finally {
+    w.close()
+  }
+})
+
+test('创建前已挂载的隐藏确认框稍后显示也不具备本次授权', async () => {
+  const { w, events, run } = await simulate('', () => {
+    document.querySelector<HTMLElement>('.el-overlay')!.hidden = false
+  })
+  try {
+    document.body.insertAdjacentHTML(
+      'beforeend',
+      adaMarkup.replace('<div class="el-overlay', '<div hidden class="el-overlay')
+    )
+    await assert.rejects(run(), /先前/)
+    assert.deepEqual(events, ['first'])
   } finally {
     w.close()
   }

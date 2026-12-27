@@ -12,6 +12,7 @@ type Msg = {
   job?: string
   input?: unknown
   due?: number
+  key?: string
   turn?: number
   revision?: number
 }
@@ -33,6 +34,7 @@ function worker() {
   const alarms = new Map<string, { scheduledTime: number }>()
   type Update = (id: number, info: { status: string }) => void
   const updates = new Set<Update>()
+  let removed!: (id: number) => void
   const actions: string[] = []
   const targets: [string, number, string | undefined][] = []
   const env = {
@@ -40,9 +42,15 @@ function worker() {
     pageOffset: 0,
     free: 0,
     armed: 0,
+    key: '',
     list: structuredClone(list),
     session: true,
     failWrite: false,
+    failVerify: false,
+    failSession: false,
+    lost: false,
+    writes: 0,
+    foreground: true,
     offline: false,
     hold: false,
     loading: false,
@@ -73,7 +81,10 @@ function worker() {
     },
     storage: {
       session: {
-        get: async () => ({ active: env.session }),
+        get: async () => {
+          if (env.failSession) throw new Error('session unavailable')
+          return { active: env.session }
+        },
         set: async () => {
           env.session = true
         }
@@ -83,6 +94,8 @@ function worker() {
         get: async () => ({ state: structuredClone(state) }),
         set: async (o: { state: State }) => {
           if (env.failWrite && o.state.job?.phase === 'CONFIRMING') throw new Error('storage full')
+          if (env.failVerify && o.state.job?.phase === 'VERIFYING') throw new Error('storage full')
+          env.writes++
           state = structuredClone(o.state)
         }
       }
@@ -102,21 +115,31 @@ function worker() {
     offscreen: { hasDocument: async () => true },
     notifications: { create: ignore },
     tabs: {
+      onRemoved: {
+        addListener: (fn: typeof removed) => {
+          removed = fn
+        }
+      },
       query: async (q: { active?: boolean }) =>
         q.active
-          ? [
-              {
-                id: env.tab,
-                url: SITE + (env.tab === 2 ? CLONE : LIST)
-              }
-            ]
+          ? !env.foreground
+            ? []
+            : [
+                {
+                  id: env.tab,
+                  url: SITE + (env.tab === 2 ? CLONE : LIST)
+                }
+              ]
           : [{ id: 1, url: SITE + LIST }],
-      get: async (id: number) => ({
-        id,
-        url: SITE + (id === 2 ? CLONE : LIST),
-        active: id === env.tab,
-        status: id === 2 && env.loading ? 'loading' : 'complete'
-      }),
+      get: async (id: number) => {
+        if (env.lost && id === 2) throw Error('tab closed')
+        return {
+          id,
+          url: SITE + (id === 2 ? CLONE : LIST),
+          active: id === env.tab,
+          status: id === 2 && env.loading ? 'loading' : 'complete'
+        }
+      },
       create: async () => {
         actions.push('openList')
         return { id: 8 }
@@ -149,7 +172,10 @@ function worker() {
           assert.ok(state.job?.attempted)
           if (env.offline) throw new Error('connection closed')
         }
-        if (m.op === 'listen') env.armed = m.due!
+        if (m.op === 'listen') {
+          env.armed = m.due!
+          env.key = m.key!
+        }
         if (m.op === 'listen' || m.op === 'unlisten') return true
         const p = structuredClone(clone)
         p.hosts[0].free = env.free
@@ -176,7 +202,8 @@ function worker() {
     tab?: number,
     job = state.job?.id,
     turn = state.job?.checks,
-    revision = state.revision
+    revision = state.revision,
+    key = env.key
   ) {
     return new Promise<Result>((resolve) => {
       const m: Msg = {
@@ -184,6 +211,7 @@ function worker() {
         input,
         job,
         turn,
+        key,
         revision,
         due: typeof input === 'number' ? input : undefined,
         channel: tab ? 'watch-stock' : 'watch-panel'
@@ -227,6 +255,7 @@ function worker() {
     selecting,
     targets,
     updates,
+    closeTab: (id: number) => removed(id),
     loaded(fields: Partial<Sender> = {}) {
       let accepted = false
       receive(
@@ -573,9 +602,16 @@ test('确认期间进程中断、网页断线或锁写入失败均不重放', as
     if (fault === 'crash') w.state.job!.phase = 'CONFIRMING'
     w.restart()
     await w.send('changed', null, 2)
+    if (fault === 'failWrite') {
+      assert.equal(w.paid(), 0)
+      assert.equal(w.state.job?.phase, 'PAUSED')
+      assert.equal(w.state.job?.attempted, undefined)
+      assert.match(w.state.job!.reason, /未发送创建/)
+      continue
+    }
     assert.equal(w.state.job?.phase, 'VERIFYING')
     for (const op of ['start', 'stop', 'forget', 'resume']) assert.equal((await w.send(op, w.request())).ok, false)
-    assert.equal(w.paid(), fault === 'failWrite' ? 0 : 1)
+    assert.equal(w.paid(), 1)
   }
 })
 test('恢复后允许同账号新标签核对唯一 ID，不把多条新增记录或不同账号误记为成功', async () => {
@@ -664,4 +700,155 @@ test('默认运行设置与预设由后台校验后写入，拒绝过期覆盖',
   assert.deepEqual(w.state.presets, [{ plan, name: '训练' }])
   await w.send('settings', null)
   assert.equal(w.state.settings, undefined)
+})
+
+test('提交回执连续写入失败，持久化锁与唤醒保留，存储恢复后仍不能重发', async () => {
+  const w = worker()
+  w.env.free = 2
+  w.env.failVerify = true
+  assert.equal((await w.start()).ok, false)
+  assert.equal(w.state.job?.phase, 'CONFIRMING')
+  assert.equal(w.paid(), 1)
+  assert.ok(w.alarms.has('watch-next'))
+  assert.equal((await w.send('forget')).ok, false)
+  w.env.failVerify = false
+  await w.send('autoScan')
+  assert.equal(w.state.job?.phase, 'VERIFYING')
+  assert.equal(w.alarms.size, 0)
+  assert.equal((await w.start()).ok, false)
+  assert.equal(w.paid(), 1)
+})
+test('会话读取失败时不能自动接管浏览器重启前的任务', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  const w = worker()
+  await w.start()
+  w.env.session = false
+  w.env.failSession = true
+  w.env.free = 2
+  t.mock.timers.tick(1000)
+  w.restart()
+  await w.send('due', w.env.armed, 2)
+  assert.equal(w.paid(), 0)
+  w.env.failSession = false
+  await w.send('autoScan')
+  assert.equal(w.state.job?.phase, 'PAUSED')
+  assert.equal(w.paid(), 0)
+})
+test('同任务同轮次重新挂载后，旧监听器不能触发选机', async () => {
+  const w = worker()
+  await w.start()
+  const old = w.env.key
+  await w.send('loaded', undefined, 2)
+  assert.notEqual(w.env.key, old)
+  w.env.free = 2
+  await w.send('changed', undefined, 2, undefined, undefined, undefined, old)
+  assert.equal(w.state.job?.checks, 1)
+  assert.equal(w.paid(), 0)
+  await w.send('changed', undefined, 2)
+  assert.equal(w.paid(), 1)
+})
+test('刷新等待时停止立即移除监听，迟到的新文档不能继续', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  const w = worker()
+  w.env.deferLoad = true
+  await w.start()
+  t.mock.timers.tick(1000)
+  const next = w.send('due', w.env.armed, 2)
+  await flush()
+  assert.equal(w.updates.size, 1)
+  await Promise.all([next, w.send('stop')])
+  assert.equal(w.updates.size, 0)
+  w.complete()
+  assert.equal(w.state.job?.phase, 'STOPPED')
+  assert.equal(w.alarms.size, 0)
+  assert.equal(w.paid(), 0)
+})
+test('标签关闭、前台窗口变化会暂停，不能付费', async () => {
+  for (const key of ['lost', 'foreground'] as const) {
+    const w = worker()
+    await w.start()
+    w.env.free = 2
+    w.env[key] = key === 'lost'
+    await w.send('changed', undefined, 2)
+    assert.equal(w.state.job?.phase, 'PAUSED')
+    assert.equal(w.paid(), 0)
+  }
+})
+test('连续 3600 轮模拟时间每轮只持久化一次，监听与日志有界，结束不重复下单', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  const w = worker()
+  await w.start()
+  const writes = w.env.writes
+  for (let n = 0; n < 3600; n++) {
+    t.mock.timers.tick(1000)
+    await w.send('due', w.env.armed, 2)
+  }
+  assert.equal(w.state.job?.checks, 3601)
+  assert.equal(w.env.writes - writes, 3600)
+  assert.equal(w.actions.filter((a) => a === 'reload').length, 3600)
+  assert.equal(w.updates.size, 0)
+  assert.equal(w.alarms.size, 2)
+  assert.ok(w.state.logs.length < 10)
+  w.env.free = 2
+  await Promise.all([w.send('changed', null, 2), w.send('changed', null, 2)])
+  assert.equal(w.state.job?.phase, 'VERIFYING')
+  assert.equal(w.alarms.size, 0)
+  assert.equal(w.paid(), 1)
+})
+
+test('手动刷新后只向新文档应用一次条件，等待完整加载再读，不追加重载', async () => {
+  const w = worker()
+  await w.start()
+  w.env.documentId = 'manual'
+  const n = w.targets.length
+  await Promise.all([w.send('loaded', null, 2), w.send('loaded', null, 2)])
+  assert.equal(w.state.job?.checks, 2)
+  assert.equal(w.state.job?.phase, 'MONITORING')
+  assert.deepEqual(
+    w.targets.slice(n).filter((x) => x[2]),
+    [
+      ['configure', 2, 'manual'],
+      ['inspect', 2, 'manual']
+    ]
+  )
+  assert.ok(!w.actions.includes('reload'))
+  assert.equal(w.paid(), 0)
+})
+test('关闭无关标签不打扰任务，关闭原列表即使长间隔仍能暂停并清理监听', async () => {
+  const w = worker()
+  await w.start()
+  w.closeTab(3)
+  await flush()
+  assert.equal(w.state.job?.phase, 'MONITORING')
+  w.closeTab(1)
+  await flush()
+  assert.equal(w.state.job?.phase, 'PAUSED')
+  assert.match(w.state.job!.reason, /关闭/)
+  assert.equal(w.alarms.size, 0)
+  assert.equal((await w.send('resume')).ok, false)
+  assert.equal(w.paid(), 0)
+})
+test('自动读取失败不保留旧绑定，无变化的完整列表不反复写入', async () => {
+  const w = worker()
+  w.env.tab = 1
+  await w.send('autoScan')
+  const n = w.env.writes
+  await w.send('autoScan')
+  assert.equal(w.env.writes, n)
+  w.env.tab = 2
+  w.env.free = NaN
+  await w.send('autoScan')
+  assert.equal(w.state.bind, undefined)
+})
+
+test('持久化订单损坏时拒绝覆盖、清除和再次授权，原记录不变', async () => {
+  const w = worker()
+  w.env.free = 2
+  await w.start()
+  const r = w.request()
+  delete w.state.job!.picked
+  const original = structuredClone(w.state)
+  for (const cmd of ['forget', 'start', 'stop', 'clear']) assert.equal((await w.send(cmd, r)).ok, false)
+  assert.deepEqual(w.state, original)
+  assert.equal(w.paid(), 1)
 })

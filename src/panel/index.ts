@@ -10,10 +10,11 @@ import {
   defaults,
   formatMoney,
   formatTime,
+  inventoryKey,
   type RunSettings,
   type State,
   type Mode,
-  type Phase,
+  phases,
   type Plan,
   type Job
 } from '../domain'
@@ -21,36 +22,30 @@ import { reasons, presets, validate, FRESH, runSettings } from '../filters'
 import { scope } from '../authorization'
 import { matchNew } from '../workflow'
 import { modelSuggestions } from '../catalog'
+import { savedState } from '../protocol'
 import { followActivePage } from './sync'
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const input = (id: string) => $<HTMLInputElement>(id)
 const select = (id: string) => $<HTMLSelectElement>(id)
 const val = (id: string) => input(id).value.trim()
-const visible = (id: string, show: boolean) => ($(id).hidden = !show)
-const write = (id: string, s: string | number) => ($(id).textContent = String(s))
-const disable = (id: string, b: boolean) => (input(id).disabled = b)
+const visible = (id: string, show: boolean) => {
+  const e = $(id)
+  if (e.hidden === show) e.hidden = !show
+}
+const write = (id: string, s: string | number) => {
+  const e = $(id)
+  if (e.textContent !== String(s)) e.textContent = String(s)
+}
+const disable = (id: string, b: boolean) => {
+  const e = input(id)
+  if (e.disabled !== b) e.disabled = b
+}
 const element = (type: string, text: string, cls = '') => {
   const node = document.createElement(type)
   node.textContent = text
   node.className = cls
   return node
-}
-const phases: Record<Phase, string> = {
-  PRECHECK: '检查源实例',
-  NAVIGATING: '进入克隆页',
-  MONITORING: '监控中',
-  MATCH_FOUND: '发现候选',
-  VALIDATING: '复核配置',
-  READY: '表单已准备',
-  PAUSED: '已暂停',
-  STOPPED: '已停止',
-  BACKOFF: '等待重试',
-  LOGIN_REQUIRED: '请重新登录',
-  CONFIRMING: '等待官网二次确认',
-  VERIFYING: '待人工核对',
-  RECORDED: '已确认抢到',
-  REJECTED: '已确认创建失败'
 }
 const split = (v: string) =>
   v
@@ -69,15 +64,21 @@ const nums = ['count', 'interval', 'failures', 'minutes', 'minExpand'] as const
 let s: State = { presets: [], logs: [], revision: 0 }
 let mode: Mode = 'simulate',
   pending = false,
+  scanning = false,
   lastBind = '',
   initialized = false
 let modelEdits = false,
   countEdits = false,
   copyDraft = false,
-  chipKey = ''
+  chipKey = '',
+  savedNames = '',
+  editingName = '',
+  lastAccount = '',
+  lastSource = ''
 function notice(message = '') {
-  write('notice', message)
-  visible('notice', !!message)
+  const id = $<HTMLDialogElement>('plans').open ? 'planError' : 'notice'
+  write(id, message)
+  visible(id, !!message)
 }
 async function send(op: string, data?: unknown) {
   notice()
@@ -92,7 +93,11 @@ async function send(op: string, data?: unknown) {
     if (!r?.ok) throw new Error(r?.message || '后台未响应')
     return true
   } catch (e) {
-    notice(e instanceof Error ? e.message : '请重新打开侧边栏')
+    notice(
+      e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
+        ? e.message
+        : '后台连接中断，请重新打开侧栏并核对任务，勿重复下单'
+    )
     return false
   }
 }
@@ -121,7 +126,7 @@ function fromForm() {
     cuda: val('cuda'),
     driver: val('driver')
   }
-  for (const key of nums) p[key] = Number(val(key))
+  for (const key of nums) p[key] = val(key) === '' ? NaN : Number(val(key))
   return validate(p)
 }
 function fill(p: Plan) {
@@ -150,7 +155,7 @@ function updateSource(reset = false) {
           .join('\n')
       : clone
         ? [
-            clone.sourceId,
+            (clone.name ? clone.name + ' · ' : '') + clone.sourceId,
             clone.region + ' · ' + clone.billing + ' · ' + (clone.copy ? '复制数据盘' : '仅系统盘'),
             '开始时将再次核对实例列表'
           ].join('\n')
@@ -162,6 +167,7 @@ function updateSource(reset = false) {
     if (!countEdits) input('count').value = String(clone?.count ?? pick?.count ?? 1)
   }
   disable('copy', !!clone)
+  visible('sourcePicker', !clone)
 }
 function drawModels() {
   const page = s.bind?.page,
@@ -196,7 +202,7 @@ function drawModels() {
 function binding() {
   const page = s.bind?.page,
     box = select('source'),
-    before = box.value
+    before = page?.account === lastAccount ? lastSource : ''
   box.replaceChildren()
   if (page?.kind === 'list') {
     box.add(new Option('请选择源实例（' + page.sources.length + '）', ''))
@@ -209,6 +215,11 @@ function binding() {
   } else if (page?.kind === 'clone') {
     box.add(new Option(page.name || page.sourceId, page.sourceId))
   } else box.add(new Option('请打开 AutoDL 实例列表或克隆页', ''))
+  if (page) {
+    lastAccount = page.account
+    lastSource = box.value
+  }
+  disable('source', !page || page.kind === 'clone' || !page.sources.length)
   updateSource(true)
   const saved = s.presets.find((p) => p.name === val('presets'))
   if (
@@ -216,11 +227,13 @@ function binding() {
     ((val('region') && saved.plan.region !== val('region')) || saved.plan.copy !== input('copy').checked)
   ) {
     input('presets').value = ''
+    editingName = ''
     notice('来源地区或磁盘选项已改变，请核对当前草稿')
   }
 }
 function presetEdited() {
   if (!val('presets')) return
+  editingName = val('presets')
   input('presets').value = ''
   modelEdits = countEdits = true
 }
@@ -232,23 +245,42 @@ function grantScope() {
   const plan = fromForm()
   return scope(s.bind.page.account, val('source'), plan, waitForStock())
 }
+function draftProblem() {
+  const p = s.bind?.page
+  if (!p) return '请先打开已登录的实例列表或克隆页'
+  if (p.kind === 'clone' && p.loading) return '型号已识别，正在等待主机表。若未更新，请点读取当前页'
+  if (p.kind === 'list') {
+    const item = p.sources.find((x) => x.id === val('source'))
+    if (!item) return '请选择一个已关机的源实例'
+    if (item.status !== '已关机') return '该来源未关机，请切换到已关机的实例'
+    if (mode === 'once' && !p.complete) return '请清空列表筛选并在同一页显示全部实例'
+  }
+  try {
+    fromForm()
+  } catch (error) {
+    return error instanceof Error ? error.message : '请核对任务设置'
+  }
+  return ''
+}
 function drawAuthorization() {
-  const active = mode === 'once' && !locked(s.job)
+  const j = s.job
+  const review = mode === 'once' && j?.phase === 'VERIFYING'
+  const active = mode === 'once' && !locked(j)
+  const problem = canEdit(j) && !review ? draftProblem() : ''
   visible('authorization', active)
   visible('waitChoice', active)
+  visible('blocked', !!problem && !active && !!s.bind)
+  write('blocked', problem)
   if (active) {
-    let valid = false
     write(
       'grantText',
       waitForStock()
         ? '已确认平台允许每 ' + val('interval') + ' 秒监测及自动下单。'
         : '已确认平台允许本轮自动下单。'
     )
-    try {
-      const key = grantScope()
+    if (problem) write('scope', problem)
+    else {
       const p = fromForm()
-      if (!key) throw new Error('请先读取网页')
-      valid = true
       write(
         'scope',
         val('source') +
@@ -262,26 +294,24 @@ function drawAuthorization() {
           (p.copy ? '含数据盘' : '仅系统盘') +
           '。' +
           (waitForStock() ? '持续等卡，最长 ' + p.minutes + ' 分钟' : '只检查一轮，无卡即结束') +
-          '。匹配即创建并开机 1 台，按量计费，不扩容。'
+          '。开机 1 台，按量计费，不扩容。'
       )
-      if (key !== consentKey) input('payConsent').checked = false
-    } catch (error) {
-      write('scope', error instanceof Error ? error.message : '请先核对源实例、GPU 和运行设置')
-      input('payConsent').checked = false
     }
-    disable('payConsent', !valid)
-    disable('start', pending || !valid || !input('payConsent').checked)
-  } else {
-    consentKey = ''
-    input('payConsent').checked = false
-    disable(
-      'start',
-      pending ||
-        (!resumable(s.job) &&
-          (!canEdit(s.job) || !s.bind || !val('source') || (mode === 'watch' && !input('permission').checked)))
-    )
-    if (mode === 'once' && s.job?.phase === 'VERIFYING') disable('start', pending)
+    if (problem || grantScope() !== consentKey) input('payConsent').checked = false
+    disable('payConsent', !!problem || pending || scanning)
+    disable('start', pending || scanning || !!problem || !input('payConsent').checked)
+    return
   }
+  consentKey = ''
+  input('payConsent').checked = false
+  disable(
+    'start',
+    pending ||
+      scanning ||
+      (!review &&
+        !resumable(j) &&
+        (!canEdit(j) || !!problem || (mode === 'watch' && !input('permission').checked)))
+  )
 }
 function setMode(m: Mode) {
   mode = m
@@ -305,19 +335,21 @@ function setMode(m: Mode) {
   write('permissionText', '已确认平台允许每 ' + val('interval') + ' 秒刷新')
   write(
     'start',
-    m === 'once' && s.job?.phase === 'VERIFYING'
-      ? '核对上次抢卡结果'
-      : resumable(s.job)
-        ? m === 'once'
-          ? '继续付费抢卡'
-          : '继续任务'
-        : m === 'once'
-          ? waitForStock()
-            ? '授权持续等卡并开机 1 台'
-            : '授权只查一轮，匹配即开机'
-          : m === 'watch'
-            ? '开始监控'
-            : '开始模拟（仅一轮）'
+    pending && canEdit(s.job)
+      ? '正在核对页面…'
+      : m === 'once' && s.job?.phase === 'VERIFYING'
+        ? '核对上次抢卡结果'
+        : resumable(s.job)
+          ? m === 'once'
+            ? '继续付费抢卡'
+            : '继续任务'
+          : m === 'once'
+            ? waitForStock()
+              ? '授权持续等卡并开机 1 台'
+              : '授权只查一轮，匹配即开机'
+            : m === 'watch'
+              ? '开始监控'
+              : '开始模拟（仅一轮）'
   )
   drawAuthorization()
 }
@@ -325,11 +357,20 @@ function elapsed(ms: number) {
   const n = Math.max(0, Math.floor(ms / 1000))
   return [Math.floor(n / 3600), Math.floor(n / 60) % 60, n % 60].map((x) => String(x).padStart(2, '0')).join(':')
 }
+let clock: ReturnType<typeof setTimeout> | undefined
 function timing() {
+  clearTimeout(clock)
   const j = s.job,
     now = Date.now()
   if (j) {
-    const end = busy(j) || resumable(j) ? Math.min(now, j.until) : j.attempted || j.ended || j.last || j.started
+    const running = busy(j) || resumable(j)
+    const end = running ? Math.min(now, j.until) : j.attempted || j.ended || j.last || j.started
+    if (running && now < j.until && !document.hidden && !$('task').hidden)
+      clock = setTimeout(timing, j.next && j.plan.interval < 1 ? 100 : 1000)
+    if (resumable(j) && now >= j.until) {
+      disable('start', true)
+      write('reason', '任务已到期，请停止后重新开始')
+    }
     write('duration', elapsed(end - j.started))
     const unit = j.plan.interval < 1 ? 100 : 1000
     const due = Math.max(0, (Math.ceil((Math.min(j.next, j.until) - now) / unit) * unit) / 1000)
@@ -338,30 +379,41 @@ function timing() {
       'timing',
       '最近读取 ' +
         formatTime(j.last) +
-        (busy(j) && j.next ? (due ? ' · ' + due + ' 秒后' + next : ' · 等待' + next) : '') +
-        (j.last && now - j.last > FRESH ? ' · 历史快照' : '')
+        (busy(j) && j.next ? (due ? ' · ' + due + ' 秒后' + next : ' · 正在' + next) : '') +
+        (j.last && (!busy(j) || now < j.last || now - j.last > FRESH) ? ' · 历史快照' : '')
     )
   } else {
     write('duration', '00:00:00')
     write('timing', s.bind?.page.kind === 'clone' ? '最近读取 ' + formatTime(s.bind.at) : '尚未读取库存')
   }
 }
+let displayedRows = ''
 function renderRows() {
-  const p = s.bind?.page
-  const j = s.job
-  const use = !!j && (!canEdit(j) || j.started >= (s.bind?.at ?? 0))
+  const p = s.bind?.page,
+    j = s.job
+  const use =
+    !!j &&
+    (!canEdit(j) || ((!p || p.account === j.account) && (p?.kind !== 'clone' || j.last >= (s.bind?.at ?? 0))))
   const rows = use ? j.hosts : p?.kind === 'clone' ? p.hosts : []
+  write('total', rows.length)
+  if ($('hosts').hidden) return
   let plan: Plan | undefined
   try {
     plan = use ? j.plan : fromForm()
   } catch {}
   const box = $('rows')
-  box.replaceChildren()
-  write('total', rows.length)
+  const description = use
+    ? busy(j)
+      ? '当前任务'
+      : '任务历史'
+    : s.bind && Date.now() - s.bind.at > FRESH
+      ? '历史库存'
+      : '当前页'
   write(
     'snapshot',
     rows.length
-      ? '已加载 ' +
+      ? description +
+          ' · 已加载 ' +
           rows.length +
           ' 行 · ' +
           formatTime(rows[0].at) +
@@ -369,6 +421,10 @@ function renderRows() {
           (plan ? '按读取时的库存和条件判断，提交前请重查。' : '请核对型号和卡数。')
       : ''
   )
+  const key = JSON.stringify([inventoryKey(rows), plan, input('only').checked])
+  if (displayedRows === key) return
+  displayedRows = key
+  box.replaceChildren()
   const list = rows.map((h) => ({ h, r: plan ? reasons(h, plan, h.at) : ['未设置条件'] }))
   for (const { h, r } of list) {
     if (r.length && input('only').checked) continue
@@ -396,10 +452,18 @@ function renderRows() {
       element('div', rows.length ? '本次没有候选主机' : '读取克隆选机页后，这里会显示已加载的主机。', 'empty')
     )
 }
+function logEntries() {
+  const level = val('level')
+  return s.logs.filter((e) => !level || e.level === level)
+}
+let displayedLog = ''
 function renderLogs() {
   const box = $('entries')
+  const key = JSON.stringify([s.logs.length, s.logs[0], val('level')])
+  if (displayedLog === key) return
+  displayedLog = key
   box.replaceChildren()
-  const list = s.logs.filter((e) => !val('level') || e.level === val('level'))
+  const list = logEntries()
   for (const e of list) {
     const row = element('div', '', e.level === '错误' ? 'error' : '')
     row.append(
@@ -409,7 +473,9 @@ function renderLogs() {
     box.append(row)
   }
   if (!list.length) box.append(element('div', '暂无相关日志', 'empty'))
-  return list
+}
+function logText() {
+  return logEntries()
     .map((e) => new Date(e.time).toLocaleString('zh-CN') + ' [' + e.level + '/' + e.kind + '] ' + e.message)
     .join('\n')
 }
@@ -438,7 +504,11 @@ function picked(j?: Job) {
   )
   if (j.result) write('outcome', j.result.id ? j.result.id + ' · ' + j.result.status : j.result.status)
   visible('outcome', !!j.result)
-  visible('tracking', pendingReview(j))
+  write(
+    'pickHeading',
+    j.phase === 'RECORDED' ? '已记录的抢卡结果' : j.phase === 'VERIFYING' ? '待核对订单' : '已核对的主机'
+  )
+  visible('tracking', pendingReview(j) && !s.pendingOrder)
   const b = s.bind
   const page =
     b && b.reviewFor === j.id && b.page.account === j.account && b.page.kind === 'list' ? b.page : undefined
@@ -468,16 +538,39 @@ function picked(j?: Job) {
 function render(state: State) {
   if (state.revision < s.revision) return
   const wasLocked = locked(s.job)
+  const prev = val('presets')
+  const previousPreset = prev && s.presets.find((x) => x.name === prev)
   s = state
   const j = s.job,
     lock = locked(j),
-    key = s.bind ? [s.bind.tab, s.bind.at, s.bind.page.kind].join('/') : ''
-  const prev = val('presets')
-  select('presets').replaceChildren(
-    new Option('自定义方案', ''),
-    ...s.presets.map((x) => new Option(x.name, x.name))
-  )
-  if (s.presets.some((p) => p.name === prev)) select('presets').value = prev
+    page = s.bind?.page,
+    key = page
+      ? JSON.stringify([
+          s.bind?.tab,
+          page.account,
+          page.kind,
+          page.kind === 'list'
+            ? page.sources
+            : [page.sourceId, page.name, page.copy, page.region, page.billing, page.count, page.models]
+        ])
+      : ''
+  const samePreset =
+    previousPreset &&
+    JSON.stringify(previousPreset.plan) === JSON.stringify(s.presets.find((x) => x.name === prev)?.plan)
+  if (previousPreset && !samePreset) {
+    input('presets').value = ''
+    editingName = ''
+    modelEdits = countEdits = true
+  }
+  const names = JSON.stringify(s.presets.map((x) => x.name))
+  if (savedNames !== names) {
+    savedNames = names
+    select('presets').replaceChildren(
+      new Option('自定义方案', ''),
+      ...s.presets.map((x) => new Option(x.name, x.name))
+    )
+    if (samePreset) select('presets').value = prev
+  }
   if (!initialized) {
     initialized = true
     if (s.settings)
@@ -501,6 +594,13 @@ function render(state: State) {
     consentKey = ''
     input('permission').checked = false
   }
+  visible('pendingOrder', !!s.pendingOrder)
+  if (s.pendingOrder)
+    write(
+      'pendingOrder',
+      '另有待核对订单 · ' + s.pendingOrder.sourceId + '。停止当前任务后可核对，暂不能再次付费。'
+    )
+  visible('draft', editable && !!j)
   visible('settings', editable)
   visible('modes', editable)
   visible('stats', !!j)
@@ -512,7 +612,7 @@ function render(state: State) {
   $('task').dataset.status =
     unresolved(j) || resumable(j) ? 'warning' : j?.phase === 'RECORDED' || j?.phase === 'READY' ? 'ok' : ''
   const tab = !editable && j ? j.tab : s.bind?.tab,
-    connected = !!s.bind && j?.phase !== 'LOGIN_REQUIRED'
+    connected = !!s.bind && j?.phase !== 'LOGIN_REQUIRED' && !(j?.phase === 'PAUSED' && !resumable(j))
   const label =
     !editable && j && j.tab !== j.listTab
       ? j.checks
@@ -544,10 +644,11 @@ function render(state: State) {
   disable('settings', !editable || pending)
   disable('pause', !busy(j))
   disable('stop', !lock || unresolved(j))
-  disable('scan', (lock && !pendingReview(j)) || (pending && !pendingReview(j)))
+  disable('scan', scanning || (lock && !pendingReview(j)) || (pending && !pendingReview(j)))
   for (const b of document.querySelectorAll<HTMLButtonElement>('[data-mode]')) b.disabled = !editable || pending
   setMode(mode)
   visible('diagnosis', lock)
+  write('jobHeading', j?.phase === 'VERIFYING' ? '本次授权' : '当前任务')
   if (j)
     write(
       'jobInfo',
@@ -579,8 +680,7 @@ function render(state: State) {
             '/' +
             j.plan.failures
           : '只检查一轮，无卡即结束') +
-        '\n' +
-        (j.lastError ? '最近异常 · ' + j.lastError : '无已记录异常')
+        (j.lastError && !j.reason.includes(j.lastError) ? '\n最近异常 · ' + j.lastError : '')
     )
   if (editable) drawModels()
   picked(j)
@@ -592,6 +692,7 @@ for (const b of document.querySelectorAll<HTMLButtonElement>('[data-view]'))
   b.onclick = () => {
     for (const peer of document.querySelectorAll('[data-view]')) peer.classList.toggle('active', b === peer)
     for (const v of ['task', 'hosts', 'logs']) visible(v, v === b.dataset.view)
+    timing()
     if (b.dataset.view === 'hosts') renderRows()
     if (b.dataset.view === 'logs') renderLogs()
     document.querySelector('main')!.scrollTop = 0
@@ -614,6 +715,7 @@ $('settings').addEventListener('input', (event) => {
 })
 input('source').onchange = () => {
   const page = s.bind?.page
+  lastSource = val('source')
   if (
     page?.kind === 'list' &&
     val('presets') &&
@@ -652,8 +754,13 @@ input('payConsent').onchange = (event) => {
   }
   drawAuthorization()
 }
-on('fast', async () => {
+on('resetRun', async () => {
+  const before = runKeys.map(val).join('/')
   if (!(await send('settings', null))) return
+  if (runKeys.map(val).join('/') !== before) {
+    notice('已恢复本机默认值，保留刚编辑的草稿')
+    return
+  }
   fillSettings(defaults)
   presetEdited()
   resetConsent()
@@ -665,12 +772,14 @@ on('saveRun', async () => {
     minutes: Number(val('minutes')),
     failures: Number(val('failures'))
   })
-  if (await send('settings', next)) write('savedRun', '已保存到本机')
+  if ((await send('settings', next)) && runKeys.every((k) => Number(val(k)) === next[k]))
+    write('savedRun', '已保存到本机')
 })
 input('level').onchange = renderLogs
 input('only').onchange = renderRows
 input('presets').onchange = () => {
   const preset = s.presets.find((x) => x.name === val('presets'))
+  editingName = ''
   if (preset) {
     if (val('region') && preset.plan.region !== val('region')) {
       notice('方案与源实例地区不同，未切换')
@@ -695,26 +804,37 @@ input('presets').onchange = () => {
   resetConsent()
 }
 const dialog = $<HTMLDialogElement>('plans')
-for (const k of ['manage', 'savePlan'])
-  on(k, () => {
-    input('name').value = val('presets')
-    dialog.showModal()
-  })
+on('manage', () => {
+  input('name').value = val('presets') || editingName
+  disable('delete', !val('presets'))
+  dialog.showModal()
+  input('name').select()
+  notice()
+})
+dialog.onclose = () => pageSync?.schedule()
 on('close', () => dialog.close())
 on('commit', async () => {
   const name = val('name')
+  const next = presets([...s.presets.filter((p) => p.name !== name), { name, plan: fromForm() }])
   if (s.presets.some((p) => p.name === name) && !confirm('更新同名方案？')) return
-  dialog.close()
-  if (await send('presets', presets([...s.presets.filter((p) => p.name !== name), { name, plan: fromForm() }])))
-    input('presets').value = name
+  if (await send('presets', next)) {
+    acceptState((await chrome.storage.local.get('state')).state)
+    dialog.close()
+    if (s.presets.some((x) => x.name === name)) input('presets').value = name
+    editingName = name
+    modelEdits = countEdits = true
+    notice('方案已保存 · ' + name)
+  }
 })
 on('delete', async () => {
   dialog.close()
-  if (val('presets') && confirm('删除当前选中方案？'))
+  if (val('presets') && confirm('删除当前选中方案？')) {
+    editingName = ''
     await send(
       'presets',
       s.presets.filter((x) => x.name !== val('presets'))
     )
+  }
 })
 on('exportPlan', () => download('autodl-plans.json', JSON.stringify(presets(s.presets), null, 2)))
 on('importPlan', () => input('file').click())
@@ -732,7 +852,7 @@ input('file').onchange = async () => {
   }
 }
 $('start').onclick = async (event) => {
-  if (pending || (!event.isTrusted && mode === 'once')) return
+  if (pending || scanning || (!event.isTrusted && mode === 'once')) return
   if (mode === 'once' && s.job?.phase === 'VERIFYING') {
     document.querySelector<HTMLButtonElement>('[data-view="task"]')?.click()
     $('tracking').scrollIntoView({ block: 'center' })
@@ -741,6 +861,7 @@ $('start').onclick = async (event) => {
   pending = true
   disable('start', true)
   disable('settings', true)
+  write('start', '正在核对页面…')
   notice()
   try {
     if (resumable(s.job)) return void (await send('resume'))
@@ -765,7 +886,21 @@ $('start').onclick = async (event) => {
     if (canEdit(s.job)) pageSync?.schedule()
   }
 }
-for (const op of ['pause', 'stop', 'test', 'focus', 'scan']) on(op, () => send(op))
+for (const op of ['pause', 'stop', 'test', 'focus']) on(op, () => send(op))
+on('scan', async () => {
+  if (scanning) return
+  scanning = true
+  drawAuthorization()
+  disable('scan', true)
+  write('scanLabel', '读取中…')
+  try {
+    if (await send('scan')) notice()
+  } finally {
+    scanning = false
+    write('scanLabel', '读取当前页')
+    render(s)
+  }
+})
 on('listFocus', () => send('focus', 'list'))
 $('acknowledge').onclick = (event) => {
   if (event.isTrusted && s.job?.phase === 'VERIFYING') void send('review', '已核实抢到')
@@ -782,30 +917,63 @@ on(
 on('clear', () => confirm('清空本地日志？') && send('clear'))
 on('forget', () => confirm('清除本地页面、任务、结果与日志？预设将保留。') && send('forget'))
 on('clipboard', async () => {
-  await navigator.clipboard.writeText(renderLogs())
-  notice('已复制当前筛选日志')
+  try {
+    await navigator.clipboard.writeText(logText())
+    notice('已复制当前筛选日志')
+  } catch {
+    notice('无法写入剪贴板，请改用导出日志')
+  }
 })
-on('exportLog', () => download('autodl-log.txt', renderLogs()))
+on('exportLog', () => download('autodl-log.txt', logText()))
 fill(defaults)
 write('version', 'v' + chrome.runtime.getManifest().version)
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.state?.newValue) render(changes.state.newValue as State)
-})
+function acceptState(value: unknown) {
+  try {
+    savedState(value)
+    render(value)
+  } catch {
+    disable('start', true)
+    disable('forget', true)
+    notice('本地任务记录异常，请先核对官网订单。请勿清除扩展数据。')
+  }
+}
+function stateChanged(changes: Record<string, chrome.storage.StorageChange>, area: string) {
+  if (area === 'local' && changes.state) acceptState(changes.state.newValue)
+}
+chrome.storage.onChanged.addListener(stateChanged)
 void chrome.storage.local
   .get('state')
   .then((data) => {
-    render((data.state as State) ?? s)
+    acceptState(data.state ?? s)
     if (chrome.tabs?.onActivated) {
       pageSync = followActivePage(
-        () => !input('payConsent').checked && ((!pending && !locked(s.job)) || pendingReview(s.job)),
+        () => !dialog.open && ((!pending && !locked(s.job)) || pendingReview(s.job)),
         async () => {
-          const r = await chrome.runtime.sendMessage({ channel: 'watch-panel', op: 'autoScan' })
-          return !!r?.ok && !r.retry
+          if (scanning) return false
+          scanning = true
+          disable('scan', true)
+          drawAuthorization()
+          try {
+            const r = await chrome.runtime.sendMessage({ channel: 'watch-panel', op: 'autoScan' })
+            return !!r?.ok && !r.retry
+          } finally {
+            scanning = false
+            disable('scan', (locked(s.job) || pending) && !pendingReview(s.job))
+            drawAuthorization()
+          }
         }
       )
       window.addEventListener('pagehide', pageSync.stop, { once: true })
     }
   })
   .catch(() => notice('无法读取本地记录，请检查扩展后再操作'))
-const clock = setInterval(timing, 250)
-window.addEventListener('pagehide', () => clearInterval(clock), { once: true })
+document.addEventListener('visibilitychange', timing)
+window.addEventListener(
+  'pagehide',
+  () => {
+    clearTimeout(clock)
+    chrome.storage.onChanged.removeListener(stateChanged)
+    document.removeEventListener('visibilitychange', timing)
+  },
+  { once: true }
+)

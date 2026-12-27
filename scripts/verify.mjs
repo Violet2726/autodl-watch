@@ -30,7 +30,14 @@ assert.deepEqual(
   [['content.js']]
 )
 assert.ok(manifest.content_security_policy.extension_pages.includes("connect-src 'none'"))
-for (const file of ['README.md', 'docs/test-report.md', 'docs/user-guide.md'])
+for (const file of [
+  'README.md',
+  'docs/architecture.md',
+  'docs/maintenance.md',
+  'docs/research.md',
+  'docs/test-report.md',
+  'docs/user-guide.md'
+])
   assert.ok((await readFile(file, 'utf8')).includes(manifest.version), file + ' 版本与清单不一致')
 assert.equal(manifest.manifest_version, 3)
 assert.deepEqual(manifest.host_permissions, ['https://www.autodl.com/*'])
@@ -40,6 +47,7 @@ assert.deepEqual(manifest.permissions.sort(), ['alarms', 'notifications', 'offsc
 for (const name of names.filter((n) => n.endsWith('.js'))) {
   const code = await readFile('dist/' + name, 'utf8')
   new Script(code)
+  assert.doesNotMatch(code, /127\.0\.0\.1|localhost|testtarget-|tablesRead/, '发行版不得含本地测试代码')
   assert.doesNotMatch(
     code,
     /\b(fetch|XMLHttpRequest|WebSocket|sendBeacon|EventSource|eval|importScripts|requestSubmit)\b|document\.cookie|chrome\.cookies|\.submit\s*\(/,

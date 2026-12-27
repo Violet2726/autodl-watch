@@ -44,14 +44,17 @@ export const loading = (scope?: '.machine-table') =>
   )
 export const visibleDialogs = () =>
   all(document, '[role="dialog"],[role="alertdialog"],dialog,.el-message-box,[aria-modal=true]')
-export function inspectSafety(dialogAllowed: boolean | HTMLElement = false) {
+export function inspectSafety(dialogAllowed: boolean | HTMLElement = false, allowLoading = false) {
   check(location.origin === SITE, '仅支持 AutoDL 官网', '权限')
-  if (!navigator.onLine) throw new Fault('网络', '网络断开')
+  if (!navigator.onLine) throw new Fault('网络', '网络已断开，请检查网络连接')
   if (location.pathname === '/login' || all(document, 'input[type=password]').length)
     throw new Fault('登录', '请在官网手动登录')
   check(location.pathname === LIST || location.pathname === CLONE, '请打开容器实例列表或克隆选机页')
-  if (all(document, 'iframe').some((x) => /captcha|验证/i.test(x.getAttribute('title') || '')))
-    throw new Fault('权限', '需要人工验证')
+  if (
+    all(document, 'iframe').some((x) => /captcha|验证/i.test([x.title, x.id, x.getAttribute('src')].join(' '))) ||
+    all(document, '[id*=captcha i],[class*=captcha i]').length
+  )
+    throw new Fault('权限', '网页要求验证，请在官网手动完成后继续')
   const dialog = visibleDialogs()
   if (!dialog.length && all(document, '.el-overlay').length)
     throw new Fault('权限', '页面存在未识别遮罩，请先核对')
@@ -73,18 +76,27 @@ export function inspectSafety(dialogAllowed: boolean | HTMLElement = false) {
         !s.includes('克隆后源实例不受影响') &&
         !s.includes('安全提醒'))
     )
-      throw new Fault('网页', '出现未识别的页面消息')
+      throw new Fault('网页', '网页出现未知消息，请在官网核实后继续')
   }
-  if (loading()) throw new Fault('加载', '页面仍在加载')
+  if (!allowLoading && loading()) throw new Fault('加载', '页面仍在加载')
 }
-export async function account() {
+export function accountLabel() {
   const node = one(document, '.navigator .user-info > div > span', '账号显示区')
   const s = txt(node)
   check(s.length > 0 && !/登录|注册/.test(s), '登录状态待确认', '登录')
-  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s))
-  return Array.from(new Uint8Array(hash))
-    .map((v) => v.toString(16).padStart(2, '0'))
-    .join('')
+  return s
+}
+let lastLabel = '',
+  lastKey = ''
+export async function account() {
+  const s = accountLabel()
+  if (s !== lastLabel) {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s))
+    check(accountLabel() === s, '账号显示已切换，请重新读取', '身份')
+    lastLabel = s
+    lastKey = Array.from(new Uint8Array(hash), (v) => v.toString(16).padStart(2, '0')).join('')
+  }
+  return lastKey
 }
 function table(root: Element, names: string[]) {
   const heads = all(one(root, 'table.el-table__header', '表头'), 'th').map(compact)
@@ -96,14 +108,14 @@ function table(root: Element, names: string[]) {
   )
   const body = one(root, 'table.el-table__body', '数据表')
   check(body.querySelectorAll('tbody').length === 1, '数据表尚未就绪', '加载')
-  check(
-    body.querySelectorAll('tbody > tr').length === all(body, 'tbody > tr').length,
-    '表格含未显示行，请等待页面稳定',
-    '加载'
-  )
-  return all(body, 'tbody > tr').map((row) => {
+  const rows = Array.from(body.querySelectorAll<HTMLElement>('tbody > tr'))
+  check(rows.every(visible), '表格含未显示行，请等待页面稳定', '加载')
+  return rows.map((row) => {
     const cells = Array.from(row.children) as HTMLElement[]
-    check(cells.length === heads.length, '表格列数变化')
+    check(
+      cells.length === heads.length && positions.every((i) => visible(cells[i])),
+      '表格列数或可见列发生变化，请核对官网'
+    )
     return { row, cells: positions.map((i) => cells[i]) }
   })
 }
@@ -149,11 +161,12 @@ export function readList(account: string): InstancePage {
   const complete = total.length === 1 && compact(total[0]) === '共' + sources.length + '条' && unfiltered
   return { kind: 'list', account, sources, complete }
 }
-export function options(name: string, allowMissing = false) {
+function filterGroups() {
   const wrap = one(document, '.create-wrap .select-server', '选机区')
-  const groups = all(wrap, '.filter-item').filter((node) =>
-    all(node, '.filter-label').some((e) => txt(e) === name)
-  )
+  return all(wrap, '.filter-item').map((group) => ({ group, labels: all(group, '.filter-label').map(txt) }))
+}
+export function options(name: string, allowMissing = false, filters = filterGroups()) {
+  const groups = filters.filter((x) => x.labels.includes(name)).map((x) => x.group)
   if (allowMissing && !groups.length) return []
   const group = unique(groups, name)
   return all(group, 'label').map((label) => {
@@ -161,21 +174,22 @@ export function options(name: string, allowMissing = false) {
     return { label, input }
   })
 }
-const selected = (name: string) =>
+const selected = (name: string, filters: ReturnType<typeof filterGroups>) =>
   txt(
     unique(
-      options(name).filter((x) => x.input.checked),
+      options(name, false, filters).filter((x) => x.input.checked),
       name + '选中项'
     ).label
   )
 // 克隆页的表格、全部选项、各型号分批渲染。空白不等同于型号不匹配。
-const modelInputs = () => options('GPU型号:', true).filter((x) => txt(x.label) !== '全部')
+const modelInputs = (filters = filterGroups()) =>
+  options('GPU型号:', true, filters).filter((x) => txt(x.label) !== '全部')
 export function gpuLabelsReady() {
   const items = modelInputs()
   return items.length > 0 && items.every(({ input, label }) => !!input.value && !!txt(label))
 }
-export function gpuOptions() {
-  const items = modelInputs()
+export function gpuOptions(filters = filterGroups()) {
+  const items = modelInputs(filters)
   check(items.length, 'GPU 型号尚未加载', '加载')
   check(
     items.every(
@@ -210,10 +224,11 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
   check(disk.length === 1 && ['1', ''].includes(disk[0]), '无法核实复制数据盘选项', '配置')
   const copy = disk[0] === '1'
   const billing = txt(one(labeledCard('计费方式:'), 'label[role=radio][aria-checked=true]', '计费方式'))
-  const region = selected('选择地区:'),
-    count = Number(selected('GPU数量:'))
+  const filters = filterGroups()
+  const region = selected('选择地区:', filters),
+    count = Number(selected('GPU数量:', filters))
   check(Number.isSafeInteger(count) && count > 0, 'GPU 数量未知')
-  const opts = gpuOptions(),
+  const opts = gpuOptions(filters),
     models = opts.filter((x) => x.input.checked).map((x) => x.input.value)
   if (g) {
     check(
@@ -283,6 +298,9 @@ export function hostRows(c: Pick<ClonePage, 'billing' | 'region'>) {
       const m = re.exec(s)
       return m ? Number(m[1]) : null
     }
+    const hardware = compact(alloc),
+      capacity = compact(disk),
+      capabilities = compact(versions)
     const host: Host = {
       id,
       gpu: model,
@@ -293,13 +311,13 @@ export function hostRows(c: Pick<ClonePage, 'billing' | 'region'>) {
       selected: radio.checked && label.getAttribute('aria-checked') === 'true',
       region: c.region,
       billing: c.billing,
-      cpu: value(compact(alloc), /CPU：(\d+)核/),
-      memory: value(compact(alloc), /内存：(\d+)GB/),
+      cpu: value(hardware, /CPU：(\d+)核/),
+      memory: value(hardware, /内存：(\d+)GB/),
       cpuModel: txt(cpuModel).slice(0, 100),
-      disk: value(compact(disk), /数据盘：(\d+)GB/),
-      expand: value(compact(disk), /可扩容：(\d+)GB/),
-      driver: compact(versions).match(/驱动：([\d.]+)/)?.[1] || '',
-      cuda: compact(versions).match(/CUDA：([\d.]+)/)?.[1] || '',
+      disk: value(capacity, /数据盘：(\d+)GB/),
+      expand: value(capacity, /可扩容：(\d+)GB/),
+      driver: capabilities.match(/驱动：([\d.]+)/)?.[1] || '',
+      cuda: capabilities.match(/CUDA：([\d.]+)/)?.[1] || '',
       cents: price(cost),
       at: Date.now()
     }
@@ -330,6 +348,11 @@ export function summary() {
       )
     )
   const sum = one(document, '.pay-wrap .sum', '费用摘要')
+  check(
+    all(sum, '.pay-mode').length === 2 && all(sum, '.num').length === 2,
+    '费用项目数量变化，请在官网核对',
+    '费用'
+  )
   const fee = (name: string, unit: string) => {
     const box = exact(sum, '.pay-mode', name).parentElement!
     if (txt(one(box, '.unit', '价格单位')) !== unit || !/^元$|^[￥¥]$/.test(txt(one(box, '.rmb', '币种'))))

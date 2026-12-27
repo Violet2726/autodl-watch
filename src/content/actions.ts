@@ -15,6 +15,7 @@ import { continueButton, waitForPrompt } from './confirmation'
 import { readyToScan } from './catalog'
 import {
   account,
+  accountLabel,
   all,
   compact,
   context,
@@ -211,8 +212,7 @@ async function settled(signal: AbortSignal, quiet: number | (() => number) = 650
   )
   inspectSafety()
 }
-function assertCriteria(g: Guard) {
-  const c = context(g.account, g)
+function assertCriteria(g: Guard, c = context(g.account, g)) {
   check(c.count === g.plan.count && sameList(c.models, g.plan.models), '页面筛选条件已变化', '配置')
   return c
 }
@@ -224,6 +224,7 @@ async function configure(g: Guard, signal: AbortSignal) {
     '该地区页面未提供所填型号，请按网页原文填写',
     '配置'
   )
+  if (!plan.extraPage && c.count === plan.count && sameList(c.models, plan.models)) return
   const amount = unique(
     options('GPU数量:').filter((x) => txt(x.label) === String(plan.count)),
     'GPU 卡数'
@@ -240,7 +241,7 @@ async function configure(g: Guard, signal: AbortSignal) {
     ...c.models.filter((x) => !plan.models.includes(x))
   ]
   check(changes.length <= 8, '请先在网页缩小型号范围，单次最多变更 8 项', '配置')
-  for (const name of changes) {
+  for (const [index, name] of changes.entries()) {
     const cur = context(g.account, g)
     if (cur.models.includes(name) === plan.models.includes(name)) continue
     const o = unique(
@@ -263,14 +264,14 @@ async function configure(g: Guard, signal: AbortSignal) {
         ids.length >= previous.size &&
         ids.every((id) => /^[A-Za-z0-9-]+机$/.test(id)) &&
         (tableLoading || ids.some((id) => !previous.has(id)))
-        ? 100
+        ? tableLoading && index < changes.length - 1
+          ? 40
+          : 100
         : 950
     })
     check(context(g.account, g).models.includes(name) === plan.models.includes(name), '网页未应用型号', '配置')
   }
-  const verified = assertCriteria(g)
-  inspectSafety()
-  if (plan.extraPage && !hostRows(verified).some((x) => !reasons(x.host, plan, Date.now()).length)) {
+  if (plan.extraPage && !hostRows(assertCriteria(g)).some((x) => !reasons(x.host, plan, Date.now()).length)) {
     const body = one(document, '.machine-table .el-table__body-wrapper', '主机滚动区域')
     if (body.scrollHeight > body.clientHeight && body.scrollTop + body.clientHeight < body.scrollHeight - 2) {
       active(signal)
@@ -278,7 +279,6 @@ async function configure(g: Guard, signal: AbortSignal) {
       await settled(signal, 1100)
     }
   }
-  assertCriteria(g)
 }
 async function selectHost(g: Guard, h: Host, signal: AbortSignal) {
   const c = assertCriteria(g)
@@ -307,9 +307,9 @@ async function selectHost(g: Guard, h: Host, signal: AbortSignal) {
     )
   }
   check((await account()) === g.account, '账号显示发生变化', '身份')
-  assertCriteria(g)
   inspectSafety()
   const final = readClone(g.account, g)
+  assertCriteria(g, final)
   const selected = final.hosts.filter((x) => x.id === h.id && x.selected)
   check(selected.length === 1, '候选主机已不可选', '库存')
   const fresh = selected[0]
@@ -328,26 +328,32 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
     inspectSafety()
     if (location.pathname === LIST) return readList(key)
     if (all(document, '.machine-table table.el-table__body').length === 0)
-      return { ...context(key), hosts: [], at: Date.now() }
+      return { ...context(key), hosts: [], loading: true, at: Date.now() }
     return readClone(key)
   }
   await until(
-    () =>
-      location.pathname === '/login' ||
-      all(document, '.navigator .user-info > div > span').some((node) => !!txt(node)) ||
-      all(document, 'input[type=password]').length > 0,
+    () => {
+      if (all(document, '.navigator .user-info > div > span').some((node) => !!txt(node))) return true
+      inspectSafety(false, true)
+      return false
+    },
     signal,
-    7000
+    7000,
+    150,
+    document.body,
+    '登录状态'
   )
   await until(
     () => {
-      if (location.pathname === '/login' || all(document, 'input[type=password]').length) return true
-      if (loading()) return false
-      return location.pathname === LIST
-        ? all(document, '.el-table.instance-table tbody tr').length > 0
-        : location.pathname !== CLONE ||
-            (all(document, '.machine-table table.el-table__body').some((t) => !!t.querySelector('tbody')) &&
-              gpuLabelsReady())
+      const ready =
+        !loading() &&
+        (location.pathname === LIST
+          ? all(document, '.el-table.instance-table tbody tr').length > 0
+          : location.pathname === CLONE &&
+            all(document, '.machine-table table.el-table__body').some((t) => !!t.querySelector('tbody')) &&
+            gpuLabelsReady())
+      if (!ready) inspectSafety(false, true)
+      return ready
     },
     signal,
     12500,
@@ -355,7 +361,6 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
     document.body,
     location.pathname === CLONE ? 'GPU 型号和主机表加载' : '实例列表加载'
   )
-  inspectSafety()
   const key = await account()
   active(signal)
   inspectSafety()
@@ -365,23 +370,26 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
     check(location.pathname === LIST, '实例列表已切换')
     return enter(cmd, signal)
   }
-  context(key, cmd)
-  if (!all(document, '.machine-table tbody tr').length) await settled(signal)
-  if (cmd.op === 'configure') await configure(cmd, signal)
-  if (cmd.op === 'select') return selectHost(cmd, cmd.expected, signal)
-  if (cmd.op === 'inspect') assertCriteria(cmd)
-  active(signal)
-  inspectSafety()
-  check((await account()) === key, '操作期间账号变化', '身份')
-  active(signal)
-  inspectSafety()
+  if (cmd.op === 'select') {
+    if (cmd.taskId) check(!used.has(document), '此页面已尝试过创建，请核对订单并刷新后再开始', '任务')
+    return selectHost(cmd, cmd.expected, signal)
+  }
+  if (cmd.op === 'configure') {
+    if (!all(document, '.machine-table tbody tr').length) await settled(signal)
+    await configure(cmd, signal)
+    check((await account()) === key, '操作期间账号变化，请重新读取', '身份')
+    active(signal)
+    inspectSafety()
+  }
   const page = readClone(key, cmd)
-  if (cmd.op !== 'reloadCheck')
+  if (cmd.op !== 'reloadCheck') {
+    assertCriteria(cmd, page)
     check(
       page.hosts.every((h) => cmd.plan.models.includes(h.gpu)),
-      '主机表未同步筛选条件',
+      '主机表未同步筛选条件，请等待加载完成',
       '加载'
     )
+  }
   return page
 }
 
@@ -396,10 +404,10 @@ function revalidate(cmd: ConfirmCommand, key: string, signal: AbortSignal, modal
   )
   inspectSafety(modal)
   active(signal)
-  assertCriteria(cmd)
   const page = readClone(key, cmd),
     p = cmd.plan,
     h = cmd.expected
+  assertCriteria(cmd, page)
   const fresh = unique(
     page.hosts.filter((x) => x.selected),
     '当前选中主机'
@@ -410,7 +418,9 @@ function revalidate(cmd: ConfirmCommand, key: string, signal: AbortSignal, modal
   return page
 }
 async function confirmOnce(cmd: ConfirmCommand, signal: AbortSignal) {
+  const owner = accountLabel()
   const key = await account()
+  check(owner === accountLabel() && key === cmd.account, '账号发生变化，未点击创建', '身份')
   check(!used.has(document), '本页已尝试提交，禁止重复操作', '任务')
   revalidate(cmd, key, signal)
   const button = exact(document, '.pay-wrap .operation button', '创建并开机')
@@ -423,18 +433,18 @@ async function confirmOnce(cmd: ConfirmCommand, signal: AbortSignal) {
   )
   const deadline = Math.min(Date.now() + 8000, cmd.until, cmd.expected.at + FRESH)
   used.add(document)
-  safeClick(button, signal)
-  const { box, button: confirm, current } = await waitForPrompt(signal, deadline)
-  const page = revalidate(cmd, current, signal, box)
+  const here = location.href
+  const box = await waitForPrompt(signal, deadline, () => safeClick(button, signal))
+  check(accountLabel() === owner && location.href === here, '账号或页面发生变化，未自动继续', '身份')
+  const page = revalidate(cmd, key, signal, box)
+  const confirm = continueButton(box, cmd)
   check(
-    current === key &&
-      Date.now() < deadline &&
+    Date.now() < deadline &&
       button === exact(document, '.pay-wrap .operation button', '创建并开机') &&
       button.matches('.is-loading:disabled'),
     '创建操作已变化，未自动确认',
     '任务'
   )
-  check(continueButton(box) === confirm, '弹窗按钮已更换，未自动确认', '任务')
   safeClick(confirm, signal, box)
   return page
 }

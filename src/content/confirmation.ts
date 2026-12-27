@@ -1,67 +1,114 @@
-import { check, CLONE, Fault } from '../domain'
-import { account, all, enabled, exact, inspectSafety, one, visibleDialogs } from './dom'
+import { check, CLONE, Fault, type Command } from '../domain'
+import { money } from '../filters'
+import { all, compact, enabled, exact, inspectSafety, one, visibleDialogs } from './dom'
 
-// 只识别本次创建弹窗及其操作区，不根据提示正文、架构或 CUDA 版本判断。
-export function continueButton(box: HTMLElement) {
-  inspectSafety(box)
-  const unknown = '创建弹窗结构或按钮异常，未点击「继续」'
-  check(
-    all(document, '.el-overlay').length === 1 &&
-      box.matches('.el-overlay.is-message-box > .el-message-box[aria-modal=true][aria-label=dialog]'),
-    unknown
+type Confirm = Extract<Command, { op: 'confirmOnce' }>
+const boxSelector = '.el-overlay.is-message-box > .el-message-box[aria-modal=true][aria-label=dialog]'
+
+// 只放行实测的兼容性说明，或能完整对应本单的费用明细。任何附加条款都需人工核对。
+function permitted(text: string, cmd: Confirm) {
+  const normalized = text.replaceAll('（', '(').replaceAll('）', ')').replaceAll('，', ',').replace(/。$/, '')
+  const gpu = cmd.expected.gpu.replace(/\s/g, '')
+  if (normalized === '您当前选择的为Ada架构的GPU(40系列、H800等),该架构的GPU需使用CUDA11.3及以上版本的CUDA')
+    return !/^RTX50/i.test(gpu)
+  if (normalized === '您当前选择的为Blackwell架构的GPU(如50系列等),该架构的GPU需使用CUDA12.8及以上版本的CUDA')
+    return !/^(RTX40|H800)/i.test(gpu)
+  const fee =
+    /^创建并开机[:：]?([^,]+),([^,]+),配置费用[:：][￥¥](\d+(?:\.\d{1,2})?)\/时,日常费用[:：][￥¥](\d+(?:\.\d{1,2})?)\/日$/.exec(
+      normalized
+    )
+  return (
+    fee &&
+    fee[1] === cmd.expected.id &&
+    fee[2] === gpu + '*' + cmd.plan.count + '卡' &&
+    cmd.expected.cents !== null &&
+    money(fee[3]) === cmd.expected.cents * cmd.plan.count &&
+    money(fee[4]) === 0
   )
+}
+
+export function continueButton(box: HTMLElement, cmd: Confirm) {
+  const unknown = '无法确认这是本次创建弹窗，请在官网核对，未自动继续'
+  check(all(document, '.el-overlay').length === 1 && box.matches(boxSelector), unknown)
+  const message = one(box, ':scope > .el-message-box__content .el-message-box__message', '确认说明')
   const actions = one(box, ':scope > .el-message-box__btns', '创建弹窗操作区')
   const confirm = exact(actions, ':scope > button[type=button]', '继续')
   const buttons = all(actions, ':scope > button[type=button]')
   check(
-    buttons.length <= 2 &&
+    buttons.length === 2 &&
+      buttons[1] === confirm &&
+      /^(重新选择|取消)$/.test(compact(buttons[0])) &&
       all(box, 'button,[role=button]').every(
         (e) => buttons.includes(e) || e.matches('button.el-message-box__headerbtn[type=button][aria-label=Close]')
       ) &&
-      all(box, 'input,textarea,select,[role=checkbox],[role=radio],iframe,form,[contenteditable=true]').length ===
-        0 &&
+      !all(box, 'a,input,textarea,select,[role=checkbox],[role=radio],iframe,form,[contenteditable=true]')
+        .length &&
+      compact(box) === compact(message) + compact(buttons[0]) + '继续' &&
       all(actions, 'button.el-button--primary').length === 1 &&
       confirm.matches('.el-button--primary') &&
       enabled(confirm),
     unknown
   )
+  check(permitted(compact(message), cmd), '提示内容或费用与本次授权不符，请在官网核对，未自动继续', '权限')
   return confirm
 }
 
-// 只监听当前文档中本次创建引发的首个弹窗；超时、换页、人工介入均不得补点。
-export function waitForPrompt(signal: AbortSignal, deadline: number) {
-  type Prompt = { box: HTMLElement; button: HTMLElement; current: string }
-  return new Promise<Prompt>((resolve, reject) => {
+export function onTakeover(intervene: () => void) {
+  const events = ['pointerdown', 'keydown', 'pagehide', 'visibilitychange', 'popstate', 'hashchange'] as const
+  for (const event of events) window.addEventListener(event, intervene, true)
+  window.addEventListener('blur', intervene)
+  return () => {
+    for (const event of events) window.removeEventListener(event, intervene, true)
+    window.removeEventListener('blur', intervene)
+  }
+}
+// 先监听再点击。首个弹窗被撤换、页面切换或人接管后，不接受后来的弹窗。
+export function waitForPrompt(signal: AbortSignal, deadline: number, click: () => void) {
+  return new Promise<HTMLElement>((resolve, reject) => {
+    const previous = new Set(document.querySelectorAll('.el-message-box'))
+    const original = location.href
     let first: HTMLElement | undefined
     const observer = new MutationObserver(probe)
     const timer = setTimeout(
       () => finish(new Fault('任务', '未等到可核实的二次确认，请检查官网')),
       Math.max(0, deadline - Date.now())
     )
-    const events = ['pointerdown', 'keydown', 'pagehide', 'visibilitychange'] as const
+    const stop = onTakeover(intervene)
     function intervene() {
       finish(new Fault('任务', '已切换页面或用户接管，未自动确认'))
     }
-    function finish(value: Prompt | Error) {
+    function finish(value: HTMLElement | Error) {
       clearTimeout(timer)
       observer.disconnect()
       signal.removeEventListener('abort', intervene)
-      for (const type of events) window.removeEventListener(type, intervene, true)
+      stop()
       if (value instanceof Error) reject(value)
       else resolve(value)
     }
-    async function probe() {
+    function probe(changes: MutationRecord[] = []) {
       try {
         check(
           !signal.aborted &&
             document.visibilityState === 'visible' &&
             location.pathname === CLONE &&
+            location.href === original &&
             Date.now() < deadline,
-          '页面、任务或确认时限变化',
+          '页面、任务或确认时限变化，请核对官网',
           '任务'
         )
         const dialogs = visibleDialogs()
         check(dialogs.length <= 1, '出现多个弹窗，未自动确认')
+        for (const m of changes) {
+          for (const node of m.removedNodes)
+            if (node.nodeType === 1) {
+              const e = node as Element
+              check(
+                !e.matches('.el-message-box,[role=dialog],.el-overlay') &&
+                  !e.querySelector('.el-message-box,[role=dialog]'),
+                '弹窗已撤换，未自动确认'
+              )
+            }
+        }
         if (first) check(dialogs[0] === first, '弹窗已变化，未自动确认')
         if (!dialogs.length) {
           if (all(document, '.el-overlay.is-message-box').length === 1) return
@@ -73,19 +120,13 @@ export function waitForPrompt(signal: AbortSignal, deadline: number) {
           return
         }
         const box = dialogs[0]
+        check(box.matches(boxSelector) && !previous.has(box), '出现无关或先前的弹窗，未自动确认')
         first = box
-        if (
-          box.matches('.el-overlay.is-message-box > .el-message-box') &&
-          !all(box, ':scope > .el-message-box__btns button').length
-        )
-          return
-        const button = continueButton(box)
-        observer.disconnect()
-        // 账号复核期间仍保留用户接管、取消和超时监听。
-        const current = await account()
-        finish({ box, button, current })
+        inspectSafety(box)
+        if (!all(box, ':scope > .el-message-box__btns button').length) return
+        finish(box)
       } catch (error) {
-        finish(error instanceof Error ? error : new Fault('网页', '未能核实二次确认'))
+        finish(error instanceof Error ? error : new Fault('网页', '请在官网核实二次确认'))
       }
     }
     observer.observe(document.body, {
@@ -96,7 +137,12 @@ export function waitForPrompt(signal: AbortSignal, deadline: number) {
       attributeFilter: ['class', 'style', 'aria-hidden', 'hidden', 'aria-modal']
     })
     signal.addEventListener('abort', intervene, { once: true })
-    for (const type of events) window.addEventListener(type, intervene, true)
-    probe()
+    try {
+      check(!signal.aborted && Date.now() < deadline, '已取消或超时，未点击创建', '任务')
+      click()
+      probe(observer.takeRecords())
+    } catch (e) {
+      finish(e instanceof Error ? e : new Fault('任务', '创建时出现异常，请核对官网'))
+    }
   })
 }

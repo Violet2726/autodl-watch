@@ -9,9 +9,20 @@ export function observeInventory(baseline: string, wake: () => void, deadline?: 
     if (
       mutations.some((change) => {
         const el = change.target.nodeType === 1 ? (change.target as Element) : change.target.parentElement
+        // 替换等值纯文本没有改变库存。元素替换仍须核对，不能跳过禁用或选中状态。
+        if (change.type === 'characterData' && change.oldValue === change.target.nodeValue) return false
+        if (
+          change.type === 'childList' &&
+          change.addedNodes.length === 1 &&
+          change.removedNodes.length === 1 &&
+          change.addedNodes[0].nodeType === 3 &&
+          change.removedNodes[0].nodeType === 3 &&
+          change.addedNodes[0].nodeValue === change.removedNodes[0].nodeValue
+        )
+          return false
         if (
           el?.closest(
-            '.machine-table,.filter-item,.user-info,[role=alert],[role=dialog],[aria-modal=true],.el-message,.el-overlay'
+            '.machine-table,.filter-item,.user-info,.instanceID,[role=alert],[role=dialog],[aria-modal=true],.el-message,.el-overlay'
           )
         )
           return true
@@ -51,6 +62,7 @@ export function observeInventory(baseline: string, wake: () => void, deadline?: 
     subtree: true,
     childList: true,
     characterData: true,
+    characterDataOldValue: true,
     attributes: true,
     attributeFilter: ['aria-disabled', 'disabled', 'aria-checked', 'aria-busy', 'hidden']
   })
@@ -66,11 +78,9 @@ export function observeInventory(baseline: string, wake: () => void, deadline?: 
       timer = setTimeout(arm, left)
       return
     }
-    compare()
-    if (!stopped) {
-      stop()
-      deadline.run()
-    }
+    // 到期后后台先读一次当前表，再决定是否重载。
+    stop()
+    deadline.run()
   }
   arm()
   return stop

@@ -1,6 +1,6 @@
 # AutoDL 克隆选机网页依据
 
-AutoDL Watch 1.0.7 适配普通容器的同地区克隆。以下定位依据来自 Microsoft Edge 中实际可见的 DOM、可访问性信息及正常网页操作。页面结构与平台规则可能变化。
+AutoDL Watch 1.0.8 适配普通容器的同地区克隆。以下定位依据来自 Microsoft Edge 中实际可见的 DOM、可访问性信息及正常网页操作。页面结构与平台规则可能变化。
 
 ## 官方资料
 
@@ -25,7 +25,7 @@ AutoDL Watch 1.0.7 适配普通容器的同地区克隆。以下定位依据来�
 
 ## 创建确认与型号标签
 
-已在 Edge 对照截图核实创建后的 Ada 兼容性提示。底层原按钮呈 disabled 和 is-loading。弹窗为 .el-overlay.is-message-box 下的 .el-message-box，具有 aria-modal=true、aria-label=dialog，无 role 属性。消息区 .el-message-box__message 提示 Ada 架构 GPU（40 系列、H800 等）要求 CUDA 11.3 及以上。操作区 .el-message-box__btns 内有「重新选择」和主按钮「继续」。关闭按钮位于头部。页面保留源、选中行和费用摘要。另有用户提供的 RTX 5090 截图，显示 Blackwell 架构需要 CUDA 12.8 及以上，按钮为「重新选择」及「继续」。扩展按本次创建流程和按钮识别，不匹配正文。Blackwell 的实际 DOM 及费用弹框尚未在真实网页单独验证。
+已在 Edge 对照截图核实创建后的 Ada 兼容性提示。底层原按钮呈 disabled 和 is-loading。弹窗为 .el-overlay.is-message-box 下的 .el-message-box，具有 aria-modal=true、aria-label=dialog，无 role 属性。消息区 .el-message-box__message 提示 Ada 架构 GPU（40 系列、H800 等）要求 CUDA 11.3 及以上。操作区 .el-message-box__btns 内有「重新选择」和主按钮「继续」。关闭按钮位于头部。页面保留源、选中行和费用摘要。另有用户提供的 RTX 5090 截图，显示 Blackwell 架构需要 CUDA 12.8 及以上，按钮为「重新选择」及「继续」。扩展核对本次创建流程、弹窗归属、按钮和完整正文。Blackwell 的实际 DOM 与费用弹框均缺少官网实测样本。费用判定只用本地模拟的完整明细测试，不能据此推断官网会采用该格式。未知提示需本人在官网处理。
 
 GPU 选项由 .st-checkbox 内的 label 提供，读取可见文字并与 checkbox 的值精确匹配，排除「全部」。主机库存必须来自真实表格行。
 

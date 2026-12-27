@@ -2,7 +2,7 @@ export const SITE = 'https://www.autodl.com'
 export const LIST = '/console/instance/list',
   CLONE = '/cloneInstance'
 export const MIN_REFRESH_SECONDS = 0.1
-export const CREATE_PROMPT = '创建后不判断正文，自动点击一次继续'
+export const CREATE_PROMPT = '仅在本单兼容提示或一致的创建费用明细中自动继续一次'
 export const instancePattern = /^[a-z0-9]{10}-[a-z0-9]{8}$/
 export const issues = ['登录', '权限', '网页', '网络', '加载', '配置', '库存', '费用', '身份', '任务'] as const
 export type Issue = (typeof issues)[number]
@@ -99,6 +99,7 @@ export type ClonePage = {
   models: string[]
   choices: string[]
   hosts: Host[]
+  loading?: true
   at: number
 }
 export type Page = InstancePage | ClonePage
@@ -115,21 +116,22 @@ export type Command =
   | ({ op: 'select'; expected: Host; taskId?: string } & Guard)
   | ({ op: 'confirmOnce'; expected: Host; taskId: string; prompt: typeof CREATE_PROMPT } & Guard)
 export type Reply = { ok: true; page: Page } | { ok: false; kind: Issue; message: string }
-export type Phase =
-  | 'PRECHECK'
-  | 'NAVIGATING'
-  | 'MONITORING'
-  | 'MATCH_FOUND'
-  | 'VALIDATING'
-  | 'READY'
-  | 'PAUSED'
-  | 'STOPPED'
-  | 'BACKOFF'
-  | 'LOGIN_REQUIRED'
-  | 'CONFIRMING'
-  | 'VERIFYING'
-  | 'RECORDED'
-  | 'REJECTED'
+export const phases = {
+  PRECHECK: '检查源实例',
+  NAVIGATING: '进入克隆页',
+  MONITORING: '监控中',
+  VALIDATING: '复核配置',
+  READY: '表单已准备',
+  PAUSED: '已暂停',
+  STOPPED: '已停止',
+  BACKOFF: '等待重试',
+  LOGIN_REQUIRED: '请重新登录',
+  CONFIRMING: '等待官网二次确认',
+  VERIFYING: '待人工核对',
+  RECORDED: '已确认抢到',
+  REJECTED: '已确认创建失败'
+}
+export type Phase = keyof typeof phases
 export interface Job extends Guard {
   id: string
   mode: Mode
@@ -185,8 +187,9 @@ export interface State {
   settings?: RunSettings
 }
 export const busy = (j?: Job) =>
-  !!j && ['PRECHECK', 'NAVIGATING', 'MONITORING', 'MATCH_FOUND', 'VALIDATING', 'BACKOFF'].includes(j.phase)
-export const resumable = (j?: Job) => !!j && ['PAUSED', 'LOGIN_REQUIRED'].includes(j.phase)
+  !!j && ['PRECHECK', 'NAVIGATING', 'MONITORING', 'VALIDATING', 'BACKOFF'].includes(j.phase)
+export const resumable = (j?: Job) =>
+  !!j && j.tab >= 0 && j.listTab >= 0 && ['PAUSED', 'LOGIN_REQUIRED'].includes(j.phase)
 export const pendingReview = (j?: Job) =>
   !!j && (j.phase === 'VERIFYING' || (j.phase === 'READY' && j.mode === 'watch'))
 export const unresolved = (j?: Job) =>

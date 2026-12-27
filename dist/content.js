@@ -5,7 +5,7 @@
   var LIST = "/console/instance/list";
   var CLONE = "/cloneInstance";
   var MIN_REFRESH_SECONDS = 0.1;
-  var CREATE_PROMPT = "创建后不判断正文，自动点击一次继续";
+  var CREATE_PROMPT = "仅在本单兼容提示或一致的创建费用明细中自动继续一次";
   var instancePattern = /^[a-z0-9]{10}-[a-z0-9]{8}$/;
   var Fault = class extends Error {
     constructor(kind, message) {
@@ -153,6 +153,33 @@
     );
   }
 
+  // src/authorization.ts
+  function scope(account3, sourceId, p, wait) {
+    validate(p);
+    check(account3 && instancePattern.test(sourceId), "请先选择来源并核对完整 ID", "身份");
+    return JSON.stringify([
+      CREATE_PROMPT,
+      account3,
+      sourceId,
+      p.region,
+      p.billing,
+      p.models,
+      p.count,
+      p.copy,
+      p.cuda,
+      p.driver,
+      p.minExpand,
+      p.extraPage,
+      p.minutes,
+      p.interval,
+      p.failures,
+      wait,
+      1,
+      "开机时平台价",
+      0
+    ]);
+  }
+
   // src/protocol.ts
   function object(v) {
     return !!v && typeof v === "object" && !Array.isArray(v);
@@ -198,18 +225,18 @@
     );
   }
   var enabled = (e) => !e.matches(':disabled,.is-disabled,[aria-disabled="true"]') && !e.closest('.is-disabled,[aria-disabled="true"]');
-  var loading = (scope) => all(document, ".el-loading-mask,[aria-busy=true]").some(
-    (e) => (!scope || e.closest(scope)) && e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0
+  var loading = (scope2) => all(document, ".el-loading-mask,[aria-busy=true]").some(
+    (e) => (!scope2 || e.closest(scope2)) && e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0
   );
   var visibleDialogs = () => all(document, '[role="dialog"],[role="alertdialog"],dialog,.el-message-box,[aria-modal=true]');
-  function inspectSafety(dialogAllowed = false) {
+  function inspectSafety(dialogAllowed = false, allowLoading = false) {
     check(location.origin === SITE, "仅支持 AutoDL 官网", "权限");
-    if (!navigator.onLine) throw new Fault("网络", "网络断开");
+    if (!navigator.onLine) throw new Fault("网络", "网络已断开，请检查网络连接");
     if (location.pathname === "/login" || all(document, "input[type=password]").length)
       throw new Fault("登录", "请在官网手动登录");
     check(location.pathname === LIST || location.pathname === CLONE, "请打开容器实例列表或克隆选机页");
-    if (all(document, "iframe").some((x) => /captcha|验证/i.test(x.getAttribute("title") || "")))
-      throw new Fault("权限", "需要人工验证");
+    if (all(document, "iframe").some((x) => /captcha|验证/i.test([x.title, x.id, x.getAttribute("src")].join(" "))) || all(document, "[id*=captcha i],[class*=captcha i]").length)
+      throw new Fault("权限", "网页要求验证，请在官网手动完成后继续");
     const dialog = visibleDialogs();
     if (!dialog.length && all(document, ".el-overlay").length)
       throw new Fault("权限", "页面存在未识别遮罩，请先核对");
@@ -223,16 +250,27 @@
       if (/登录|登陆/.test(s)) throw new Fault("登录", "请检查登录状态");
       if (/频繁|限流|验证|限制|稍后|权限/.test(s)) throw new Fault("权限", "网页出现限制或验证提示，请人工处理");
       if (e.matches(".el-message,.el-notification") || !s.includes("克隆实例仅能在同一地区内进行") && !s.includes("克隆后源实例不受影响") && !s.includes("安全提醒"))
-        throw new Fault("网页", "出现未识别的页面消息");
+        throw new Fault("网页", "网页出现未知消息，请在官网核实后继续");
     }
-    if (loading()) throw new Fault("加载", "页面仍在加载");
+    if (!allowLoading && loading()) throw new Fault("加载", "页面仍在加载");
   }
-  async function account2() {
+  function accountLabel() {
     const node = one(document, ".navigator .user-info > div > span", "账号显示区");
     const s = txt(node);
     check(s.length > 0 && !/登录|注册/.test(s), "登录状态待确认", "登录");
-    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
-    return Array.from(new Uint8Array(hash)).map((v) => v.toString(16).padStart(2, "0")).join("");
+    return s;
+  }
+  var lastLabel = "";
+  var lastKey = "";
+  async function account2() {
+    const s = accountLabel();
+    if (s !== lastLabel) {
+      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+      check(accountLabel() === s, "账号显示已切换，请重新读取", "身份");
+      lastLabel = s;
+      lastKey = Array.from(new Uint8Array(hash), (v) => v.toString(16).padStart(2, "0")).join("");
+    }
+    return lastKey;
   }
   function table(root, names) {
     const heads = all(one(root, "table.el-table__header", "表头"), "th").map(compact);
@@ -244,14 +282,14 @@
     );
     const body = one(root, "table.el-table__body", "数据表");
     check(body.querySelectorAll("tbody").length === 1, "数据表尚未就绪", "加载");
-    check(
-      body.querySelectorAll("tbody > tr").length === all(body, "tbody > tr").length,
-      "表格含未显示行，请等待页面稳定",
-      "加载"
-    );
-    return all(body, "tbody > tr").map((row) => {
+    const rows = Array.from(body.querySelectorAll("tbody > tr"));
+    check(rows.every(visible), "表格含未显示行，请等待页面稳定", "加载");
+    return rows.map((row) => {
       const cells = Array.from(row.children);
-      check(cells.length === heads.length, "表格列数变化");
+      check(
+        cells.length === heads.length && positions.every((i) => visible(cells[i])),
+        "表格列数或可见列发生变化，请核对官网"
+      );
       return { row, cells: positions.map((i) => cells[i]) };
     });
   }
@@ -291,11 +329,12 @@
     const complete = total.length === 1 && compact(total[0]) === "共" + sources.length + "条" && unfiltered;
     return { kind: "list", account: account3, sources, complete };
   }
-  function options(name, allowMissing = false) {
+  function filterGroups() {
     const wrap = one(document, ".create-wrap .select-server", "选机区");
-    const groups = all(wrap, ".filter-item").filter(
-      (node) => all(node, ".filter-label").some((e) => txt(e) === name)
-    );
+    return all(wrap, ".filter-item").map((group) => ({ group, labels: all(group, ".filter-label").map(txt) }));
+  }
+  function options(name, allowMissing = false, filters = filterGroups()) {
+    const groups = filters.filter((x) => x.labels.includes(name)).map((x) => x.group);
     if (allowMissing && !groups.length) return [];
     const group = unique(groups, name);
     return all(group, "label").map((label) => {
@@ -303,19 +342,19 @@
       return { label, input };
     });
   }
-  var selected = (name) => txt(
+  var selected = (name, filters) => txt(
     unique(
-      options(name).filter((x) => x.input.checked),
+      options(name, false, filters).filter((x) => x.input.checked),
       name + "选中项"
     ).label
   );
-  var modelInputs = () => options("GPU型号:", true).filter((x) => txt(x.label) !== "全部");
+  var modelInputs = (filters = filterGroups()) => options("GPU型号:", true, filters).filter((x) => txt(x.label) !== "全部");
   function gpuLabelsReady() {
     const items = modelInputs();
     return items.length > 0 && items.every(({ input, label }) => !!input.value && !!txt(label));
   }
-  function gpuOptions() {
-    const items = modelInputs();
+  function gpuOptions(filters = filterGroups()) {
+    const items = modelInputs(filters);
     check(items.length, "GPU 型号尚未加载", "加载");
     check(
       items.every(
@@ -347,9 +386,10 @@
     check(disk.length === 1 && ["1", ""].includes(disk[0]), "无法核实复制数据盘选项", "配置");
     const copy = disk[0] === "1";
     const billing = txt(one(labeledCard("计费方式:"), "label[role=radio][aria-checked=true]", "计费方式"));
-    const region = selected("选择地区:"), count = Number(selected("GPU数量:"));
+    const filters = filterGroups();
+    const region = selected("选择地区:", filters), count = Number(selected("GPU数量:", filters));
     check(Number.isSafeInteger(count) && count > 0, "GPU 数量未知");
-    const opts = gpuOptions(), models = opts.filter((x) => x.input.checked).map((x) => x.input.value);
+    const opts = gpuOptions(filters), models = opts.filter((x) => x.input.checked).map((x) => x.input.value);
     if (g) {
       check(
         g.account === account3 && sourceId === g.sourceId && region === g.plan.region,
@@ -406,6 +446,7 @@
         const m = re.exec(s);
         return m ? Number(m[1]) : null;
       };
+      const hardware = compact(alloc), capacity = compact(disk), capabilities = compact(versions);
       const host2 = {
         id: id2,
         gpu: model,
@@ -416,13 +457,13 @@
         selected: radio.checked && label.getAttribute("aria-checked") === "true",
         region: c.region,
         billing: c.billing,
-        cpu: value(compact(alloc), /CPU：(\d+)核/),
-        memory: value(compact(alloc), /内存：(\d+)GB/),
+        cpu: value(hardware, /CPU：(\d+)核/),
+        memory: value(hardware, /内存：(\d+)GB/),
         cpuModel: txt(cpuModel).slice(0, 100),
-        disk: value(compact(disk), /数据盘：(\d+)GB/),
-        expand: value(compact(disk), /可扩容：(\d+)GB/),
-        driver: compact(versions).match(/驱动：([\d.]+)/)?.[1] || "",
-        cuda: compact(versions).match(/CUDA：([\d.]+)/)?.[1] || "",
+        disk: value(capacity, /数据盘：(\d+)GB/),
+        expand: value(capacity, /可扩容：(\d+)GB/),
+        driver: capabilities.match(/驱动：([\d.]+)/)?.[1] || "",
+        cuda: capabilities.match(/CUDA：([\d.]+)/)?.[1] || "",
         cents: price(cost),
         at: Date.now()
       };
@@ -452,6 +493,11 @@
       )
     );
     const sum = one(document, ".pay-wrap .sum", "费用摘要");
+    check(
+      all(sum, ".pay-mode").length === 2 && all(sum, ".num").length === 2,
+      "费用项目数量变化，请在官网核对",
+      "费用"
+    );
     const fee = (name, unit) => {
       const box = exact(sum, ".pay-mode", name).parentElement;
       if (txt(one(box, ".unit", "价格单位")) !== unit || !/^元$|^[￥¥]$/.test(txt(one(box, ".rmb", "币种"))))
@@ -472,33 +518,55 @@
   }
 
   // src/content/confirmation.ts
-  function continueButton(box) {
-    inspectSafety(box);
-    const unknown = "创建弹窗结构或按钮异常，未点击「继续」";
-    check(
-      all(document, ".el-overlay").length === 1 && box.matches(".el-overlay.is-message-box > .el-message-box[aria-modal=true][aria-label=dialog]"),
-      unknown
+  var boxSelector = ".el-overlay.is-message-box > .el-message-box[aria-modal=true][aria-label=dialog]";
+  function permitted(text2, cmd) {
+    const normalized = text2.replaceAll("（", "(").replaceAll("）", ")").replaceAll("，", ",").replace(/。$/, "");
+    const gpu = cmd.expected.gpu.replace(/\s/g, "");
+    if (normalized === "您当前选择的为Ada架构的GPU(40系列、H800等),该架构的GPU需使用CUDA11.3及以上版本的CUDA")
+      return !/^RTX50/i.test(gpu);
+    if (normalized === "您当前选择的为Blackwell架构的GPU(如50系列等),该架构的GPU需使用CUDA12.8及以上版本的CUDA")
+      return !/^(RTX40|H800)/i.test(gpu);
+    const fee = /^创建并开机[:：]?([^,]+),([^,]+),配置费用[:：][￥¥](\d+(?:\.\d{1,2})?)\/时,日常费用[:：][￥¥](\d+(?:\.\d{1,2})?)\/日$/.exec(
+      normalized
     );
+    return fee && fee[1] === cmd.expected.id && fee[2] === gpu + "*" + cmd.plan.count + "卡" && cmd.expected.cents !== null && money(fee[3]) === cmd.expected.cents * cmd.plan.count && money(fee[4]) === 0;
+  }
+  function continueButton(box, cmd) {
+    const unknown = "无法确认这是本次创建弹窗，请在官网核对，未自动继续";
+    check(all(document, ".el-overlay").length === 1 && box.matches(boxSelector), unknown);
+    const message = one(box, ":scope > .el-message-box__content .el-message-box__message", "确认说明");
     const actions = one(box, ":scope > .el-message-box__btns", "创建弹窗操作区");
     const confirm = exact(actions, ":scope > button[type=button]", "继续");
     const buttons = all(actions, ":scope > button[type=button]");
     check(
-      buttons.length <= 2 && all(box, "button,[role=button]").every(
+      buttons.length === 2 && buttons[1] === confirm && /^(重新选择|取消)$/.test(compact(buttons[0])) && all(box, "button,[role=button]").every(
         (e) => buttons.includes(e) || e.matches("button.el-message-box__headerbtn[type=button][aria-label=Close]")
-      ) && all(box, "input,textarea,select,[role=checkbox],[role=radio],iframe,form,[contenteditable=true]").length === 0 && all(actions, "button.el-button--primary").length === 1 && confirm.matches(".el-button--primary") && enabled(confirm),
+      ) && !all(box, "a,input,textarea,select,[role=checkbox],[role=radio],iframe,form,[contenteditable=true]").length && compact(box) === compact(message) + compact(buttons[0]) + "继续" && all(actions, "button.el-button--primary").length === 1 && confirm.matches(".el-button--primary") && enabled(confirm),
       unknown
     );
+    check(permitted(compact(message), cmd), "提示内容或费用与本次授权不符，请在官网核对，未自动继续", "权限");
     return confirm;
   }
-  function waitForPrompt(signal, deadline) {
+  function onTakeover(intervene) {
+    const events = ["pointerdown", "keydown", "pagehide", "visibilitychange", "popstate", "hashchange"];
+    for (const event of events) window.addEventListener(event, intervene, true);
+    window.addEventListener("blur", intervene);
+    return () => {
+      for (const event of events) window.removeEventListener(event, intervene, true);
+      window.removeEventListener("blur", intervene);
+    };
+  }
+  function waitForPrompt(signal, deadline, click) {
     return new Promise((resolve, reject) => {
+      const previous = new Set(document.querySelectorAll(".el-message-box"));
+      const original = location.href;
       let first;
       const observer = new MutationObserver(probe);
       const timer = setTimeout(
         () => finish(new Fault("任务", "未等到可核实的二次确认，请检查官网")),
         Math.max(0, deadline - Date.now())
       );
-      const events = ["pointerdown", "keydown", "pagehide", "visibilitychange"];
+      const stop = onTakeover(intervene);
       function intervene() {
         finish(new Fault("任务", "已切换页面或用户接管，未自动确认"));
       }
@@ -506,19 +574,29 @@
         clearTimeout(timer);
         observer.disconnect();
         signal.removeEventListener("abort", intervene);
-        for (const type of events) window.removeEventListener(type, intervene, true);
+        stop();
         if (value instanceof Error) reject(value);
         else resolve(value);
       }
-      async function probe() {
+      function probe(changes = []) {
         try {
           check(
-            !signal.aborted && document.visibilityState === "visible" && location.pathname === CLONE && Date.now() < deadline,
-            "页面、任务或确认时限变化",
+            !signal.aborted && document.visibilityState === "visible" && location.pathname === CLONE && location.href === original && Date.now() < deadline,
+            "页面、任务或确认时限变化，请核对官网",
             "任务"
           );
           const dialogs = visibleDialogs();
           check(dialogs.length <= 1, "出现多个弹窗，未自动确认");
+          for (const m of changes) {
+            for (const node of m.removedNodes)
+              if (node.nodeType === 1) {
+                const e = node;
+                check(
+                  !e.matches(".el-message-box,[role=dialog],.el-overlay") && !e.querySelector(".el-message-box,[role=dialog]"),
+                  "弹窗已撤换，未自动确认"
+                );
+              }
+          }
           if (first) check(dialogs[0] === first, "弹窗已变化，未自动确认");
           if (!dialogs.length) {
             if (all(document, ".el-overlay.is-message-box").length === 1) return;
@@ -530,15 +608,13 @@
             return;
           }
           const box = dialogs[0];
+          check(box.matches(boxSelector) && !previous.has(box), "出现无关或先前的弹窗，未自动确认");
           first = box;
-          if (box.matches(".el-overlay.is-message-box > .el-message-box") && !all(box, ":scope > .el-message-box__btns button").length)
-            return;
-          const button = continueButton(box);
-          observer.disconnect();
-          const current = await account2();
-          finish({ box, button, current });
+          inspectSafety(box);
+          if (!all(box, ":scope > .el-message-box__btns button").length) return;
+          finish(box);
         } catch (error) {
-          finish(error instanceof Error ? error : new Fault("网页", "未能核实二次确认"));
+          finish(error instanceof Error ? error : new Fault("网页", "请在官网核实二次确认"));
         }
       }
       observer.observe(document.body, {
@@ -549,8 +625,13 @@
         attributeFilter: ["class", "style", "aria-hidden", "hidden", "aria-modal"]
       });
       signal.addEventListener("abort", intervene, { once: true });
-      for (const type of events) window.addEventListener(type, intervene, true);
-      probe();
+      try {
+        check(!signal.aborted && Date.now() < deadline, "已取消或超时，未点击创建", "任务");
+        click();
+        probe(observer.takeRecords());
+      } catch (e) {
+        finish(e instanceof Error ? e : new Fault("任务", "创建时出现异常，请核对官网"));
+      }
     });
   }
 
@@ -616,9 +697,9 @@
   function active(signal) {
     check(!signal.aborted, "操作已取消", "任务");
   }
-  function until(test, signal, timeout = 9e3, quiet = 100, scope = document.body, label = "页面") {
+  function until(test, signal, timeout = 9e3, quiet = 100, scope2 = document.body, label = "页面") {
     active(signal);
-    const page = scope === document.body;
+    const page = scope2 === document.body;
     if (page && test()) return Promise.resolve();
     return new Promise((resolve, reject) => {
       let timer, done = false;
@@ -654,7 +735,7 @@
           early ? 40 : typeof quiet === "number" ? quiet : quiet()
         );
       }
-      observer.observe(scope, {
+      observer.observe(scope2, {
         subtree: true,
         childList: true,
         characterData: true,
@@ -758,18 +839,17 @@
     return before;
   }
   async function settled(signal, quiet = 650) {
-    const scope = one(document, ".select-server", "选机区");
+    const scope2 = one(document, ".select-server", "选机区");
     await until(
-      () => !all(scope, ".el-loading-mask,[aria-busy=true]").length && all(scope, ".machine-table table.el-table__body").length === 1,
+      () => !all(scope2, ".el-loading-mask,[aria-busy=true]").length && all(scope2, ".machine-table table.el-table__body").length === 1,
       signal,
       1e4,
       quiet,
-      scope
+      scope2
     );
     inspectSafety();
   }
-  function assertCriteria(g) {
-    const c = context(g.account, g);
+  function assertCriteria(g, c = context(g.account, g)) {
     check(c.count === g.plan.count && sameList(c.models, g.plan.models), "页面筛选条件已变化", "配置");
     return c;
   }
@@ -781,6 +861,7 @@
       "该地区页面未提供所填型号，请按网页原文填写",
       "配置"
     );
+    if (!plan.extraPage && c.count === plan.count && sameList(c.models, plan.models)) return;
     const amount = unique(
       options("GPU数量:").filter((x) => txt(x.label) === String(plan.count)),
       "GPU 卡数"
@@ -796,7 +877,7 @@
       ...c.models.filter((x) => !plan.models.includes(x))
     ];
     check(changes.length <= 8, "请先在网页缩小型号范围，单次最多变更 8 项", "配置");
-    for (const name of changes) {
+    for (const [index, name] of changes.entries()) {
       const cur = context(g.account, g);
       if (cur.models.includes(name) === plan.models.includes(name)) continue;
       const o = unique(
@@ -814,13 +895,11 @@
           return 950;
         }
         const ids = machineIds();
-        return previous.size > 0 && ids.length >= previous.size && ids.every((id2) => /^[A-Za-z0-9-]+机$/.test(id2)) && (tableLoading || ids.some((id2) => !previous.has(id2))) ? 100 : 950;
+        return previous.size > 0 && ids.length >= previous.size && ids.every((id2) => /^[A-Za-z0-9-]+机$/.test(id2)) && (tableLoading || ids.some((id2) => !previous.has(id2))) ? tableLoading && index < changes.length - 1 ? 40 : 100 : 950;
       });
       check(context(g.account, g).models.includes(name) === plan.models.includes(name), "网页未应用型号", "配置");
     }
-    const verified = assertCriteria(g);
-    inspectSafety();
-    if (plan.extraPage && !hostRows(verified).some((x) => !reasons(x.host, plan, Date.now()).length)) {
+    if (plan.extraPage && !hostRows(assertCriteria(g)).some((x) => !reasons(x.host, plan, Date.now()).length)) {
       const body = one(document, ".machine-table .el-table__body-wrapper", "主机滚动区域");
       if (body.scrollHeight > body.clientHeight && body.scrollTop + body.clientHeight < body.scrollHeight - 2) {
         active(signal);
@@ -828,7 +907,6 @@
         await settled(signal, 1100);
       }
     }
-    assertCriteria(g);
   }
   async function selectHost(g, h, signal) {
     const c = assertCriteria(g);
@@ -857,9 +935,9 @@
       );
     }
     check(await account2() === g.account, "账号显示发生变化", "身份");
-    assertCriteria(g);
     inspectSafety();
     const final = readClone(g.account, g);
+    assertCriteria(g, final);
     const selected2 = final.hosts.filter((x) => x.id === h.id && x.selected);
     check(selected2.length === 1, "候选主机已不可选", "库存");
     const fresh = selected2[0];
@@ -878,19 +956,26 @@
       inspectSafety();
       if (location.pathname === LIST) return readList(key2);
       if (all(document, ".machine-table table.el-table__body").length === 0)
-        return { ...context(key2), hosts: [], at: Date.now() };
+        return { ...context(key2), hosts: [], loading: true, at: Date.now() };
       return readClone(key2);
     }
     await until(
-      () => location.pathname === "/login" || all(document, ".navigator .user-info > div > span").some((node) => !!txt(node)) || all(document, "input[type=password]").length > 0,
+      () => {
+        if (all(document, ".navigator .user-info > div > span").some((node) => !!txt(node))) return true;
+        inspectSafety(false, true);
+        return false;
+      },
       signal,
-      7e3
+      7e3,
+      150,
+      document.body,
+      "登录状态"
     );
     await until(
       () => {
-        if (location.pathname === "/login" || all(document, "input[type=password]").length) return true;
-        if (loading()) return false;
-        return location.pathname === LIST ? all(document, ".el-table.instance-table tbody tr").length > 0 : location.pathname !== CLONE || all(document, ".machine-table table.el-table__body").some((t) => !!t.querySelector("tbody")) && gpuLabelsReady();
+        const ready = !loading() && (location.pathname === LIST ? all(document, ".el-table.instance-table tbody tr").length > 0 : location.pathname === CLONE && all(document, ".machine-table table.el-table__body").some((t) => !!t.querySelector("tbody")) && gpuLabelsReady());
+        if (!ready) inspectSafety(false, true);
+        return ready;
       },
       signal,
       12500,
@@ -898,7 +983,6 @@
       document.body,
       location.pathname === CLONE ? "GPU 型号和主机表加载" : "实例列表加载"
     );
-    inspectSafety();
     const key = await account2();
     active(signal);
     inspectSafety();
@@ -908,23 +992,26 @@
       check(location.pathname === LIST, "实例列表已切换");
       return enter(cmd, signal);
     }
-    context(key, cmd);
-    if (!all(document, ".machine-table tbody tr").length) await settled(signal);
-    if (cmd.op === "configure") await configure(cmd, signal);
-    if (cmd.op === "select") return selectHost(cmd, cmd.expected, signal);
-    if (cmd.op === "inspect") assertCriteria(cmd);
-    active(signal);
-    inspectSafety();
-    check(await account2() === key, "操作期间账号变化", "身份");
-    active(signal);
-    inspectSafety();
+    if (cmd.op === "select") {
+      if (cmd.taskId) check(!used.has(document), "此页面已尝试过创建，请核对订单并刷新后再开始", "任务");
+      return selectHost(cmd, cmd.expected, signal);
+    }
+    if (cmd.op === "configure") {
+      if (!all(document, ".machine-table tbody tr").length) await settled(signal);
+      await configure(cmd, signal);
+      check(await account2() === key, "操作期间账号变化，请重新读取", "身份");
+      active(signal);
+      inspectSafety();
+    }
     const page = readClone(key, cmd);
-    if (cmd.op !== "reloadCheck")
+    if (cmd.op !== "reloadCheck") {
+      assertCriteria(cmd, page);
       check(
         page.hosts.every((h) => cmd.plan.models.includes(h.gpu)),
-        "主机表未同步筛选条件",
+        "主机表未同步筛选条件，请等待加载完成",
         "加载"
       );
+    }
     return page;
   }
   var used = /* @__PURE__ */ new WeakSet();
@@ -936,8 +1023,8 @@
     );
     inspectSafety(modal);
     active(signal);
-    assertCriteria(cmd);
     const page = readClone(key, cmd), p = cmd.plan, h = cmd.expected;
+    assertCriteria(cmd, page);
     const fresh = unique(
       page.hosts.filter((x) => x.selected),
       "当前选中主机"
@@ -948,7 +1035,9 @@
     return page;
   }
   async function confirmOnce(cmd, signal) {
+    const owner = accountLabel();
     const key = await account2();
+    check(owner === accountLabel() && key === cmd.account, "账号发生变化，未点击创建", "身份");
     check(!used.has(document), "本页已尝试提交，禁止重复操作", "任务");
     revalidate(cmd, key, signal);
     const button = exact(document, ".pay-wrap .operation button", "创建并开机");
@@ -958,15 +1047,16 @@
     );
     const deadline = Math.min(Date.now() + 8e3, cmd.until, cmd.expected.at + FRESH);
     used.add(document);
-    safeClick(button, signal);
-    const { box, button: confirm, current } = await waitForPrompt(signal, deadline);
-    const page = revalidate(cmd, current, signal, box);
+    const here = location.href;
+    const box = await waitForPrompt(signal, deadline, () => safeClick(button, signal));
+    check(accountLabel() === owner && location.href === here, "账号或页面发生变化，未自动继续", "身份");
+    const page = revalidate(cmd, key, signal, box);
+    const confirm = continueButton(box, cmd);
     check(
-      current === key && Date.now() < deadline && button === exact(document, ".pay-wrap .operation button", "创建并开机") && button.matches(".is-loading:disabled"),
+      Date.now() < deadline && button === exact(document, ".pay-wrap .operation button", "创建并开机") && button.matches(".is-loading:disabled"),
       "创建操作已变化，未自动确认",
       "任务"
     );
-    check(continueButton(box) === confirm, "弹窗按钮已更换，未自动确认", "任务");
     safeClick(confirm, signal, box);
     return page;
   }
@@ -978,8 +1068,11 @@
     const observer = new MutationObserver((mutations) => {
       if (mutations.some((change) => {
         const el = change.target.nodeType === 1 ? change.target : change.target.parentElement;
+        if (change.type === "characterData" && change.oldValue === change.target.nodeValue) return false;
+        if (change.type === "childList" && change.addedNodes.length === 1 && change.removedNodes.length === 1 && change.addedNodes[0].nodeType === 3 && change.removedNodes[0].nodeType === 3 && change.addedNodes[0].nodeValue === change.removedNodes[0].nodeValue)
+          return false;
         if (el?.closest(
-          ".machine-table,.filter-item,.user-info,[role=alert],[role=dialog],[aria-modal=true],.el-message,.el-overlay"
+          ".machine-table,.filter-item,.user-info,.instanceID,[role=alert],[role=dialog],[aria-modal=true],.el-message,.el-overlay"
         ))
           return true;
         if (change.type !== "childList") return false;
@@ -1015,6 +1108,7 @@
       subtree: true,
       childList: true,
       characterData: true,
+      characterDataOldValue: true,
       attributes: true,
       attributeFilter: ["aria-disabled", "disabled", "aria-checked", "aria-busy", "hidden"]
     });
@@ -1028,11 +1122,8 @@
         timer = setTimeout(arm, left);
         return;
       }
-      compare();
-      if (!stopped) {
-        stop();
-        deadline.run();
-      }
+      stop();
+      deadline.run();
     }
     arm();
     return stop;
@@ -1040,14 +1131,33 @@
 
   // src/content/index.ts
   var running;
-  var prepared = "";
+  var prepared;
+  function expireSelection() {
+    prepared?.clear();
+    prepared = void 0;
+  }
+  function remember(request) {
+    const stop = onTakeover(expireSelection);
+    const timeout = setTimeout(expireSelection, FRESH);
+    prepared = {
+      request,
+      url: location.href,
+      clear: () => {
+        clearTimeout(timeout);
+        stop();
+      }
+    };
+  }
+  function selectionKey(c) {
+    return scope(c.account, c.sourceId, c.plan, false);
+  }
   var disconnect;
   function post(message) {
     if (chrome.runtime?.id) void chrome.runtime.sendMessage({ channel: "watch-stock", ...message }).catch(() => {
     });
   }
   function cancel() {
-    prepared = "";
+    expireSelection();
     disconnect?.();
     disconnect = void 0;
     running?.abort();
@@ -1062,11 +1172,11 @@
     if (msg.op === "listen" || msg.op === "unlisten") {
       disconnect?.();
       disconnect = void 0;
-      const { job, turn, due, baseline } = msg;
-      if (msg.op === "listen" && typeof job === "string" && Number.isSafeInteger(turn) && typeof due === "number" && Number.isSafeInteger(due) && typeof baseline === "string") {
-        disconnect = observeInventory(baseline, () => post({ op: "changed", job, turn }), {
+      const { job, turn, due, baseline, key } = msg;
+      if (msg.op === "listen" && typeof job === "string" && typeof key === "string" && !!key && Number.isSafeInteger(turn) && typeof due === "number" && Number.isSafeInteger(due) && typeof baseline === "string") {
+        disconnect = observeInventory(baseline, () => post({ op: "changed", job, turn, key }), {
           due,
-          run: () => post({ op: "due", job, turn, due })
+          run: () => post({ op: "due", job, turn, due, key })
         });
       }
       send(true);
@@ -1077,22 +1187,24 @@
       return;
     }
     const controller = running = new AbortController();
+    const release = msg.op === "select" && msg.taskId ? onTakeover(() => controller.abort()) : void 0;
     void (async () => {
       try {
         const request = msg;
         command(request);
         const last = prepared;
-        prepared = "";
-        if (request.op === "confirmOnce" && last !== request.taskId)
-          throw new Fault("任务", "本页没有对应的选机记录，请核对官网");
+        expireSelection();
+        if (request.op === "confirmOnce" && (!last || last.request.taskId !== request.taskId || last.url !== location.href || last.request.until !== request.until || selectionKey(last.request) !== selectionKey(request) || !sameOffer(last.request.expected, request.expected) || last.request.expected.at !== request.expected.at))
+          throw new Fault("任务", "本次选机已失效或被接管，请核对官网");
         const page = await execute(request, controller.signal);
         if (controller.signal.aborted) throw new Fault("任务", "网页操作已取消");
-        if (request.op === "select") prepared = request.taskId ?? "";
+        if (request.op === "select" && request.taskId) remember(request);
         send({ ok: true, page });
       } catch (error) {
         const e = error instanceof Fault ? error : new Fault("网页", "网页结构异常，请检查后重试");
         send({ ok: false, kind: e.kind, message: e.message });
       } finally {
+        release?.();
         running = void 0;
       }
     })();

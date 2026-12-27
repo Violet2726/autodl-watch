@@ -63,6 +63,9 @@ export function failure(job: Job, err: unknown, now: number) {
   job.phase = fault.kind === '登录' ? 'LOGIN_REQUIRED' : retry ? 'BACKOFF' : 'PAUSED'
   job.reason =
     fault.message + (temporary && continuous(job) ? ' · 连续异常 ' + job.errors + '/' + job.plan.failures : '')
+  if (retry) job.reason += '，将自动重试'
+  else if (!/请|继续|重新|停止后/.test(fault.message))
+    job.reason += fault.kind === '配置' ? '。请停止任务并调整条件' : '。请核对官网后继续或停止'
   return fault
 }
 export function matchNew(job: Job, page: InstancePage): Source[] {
@@ -90,6 +93,7 @@ export function matchNew(job: Job, page: InstancePage): Source[] {
 function verifyPage(page: Page, j: Job) {
   check(
     page.kind === 'clone' &&
+      !page.loading &&
       page.account === j.account &&
       page.sourceId === j.sourceId &&
       page.region === j.plan.region &&
@@ -104,7 +108,11 @@ export class Workflow {
   constructor(private io: Ports) {}
   private alive(j?: Job) {
     check(!this.io.cancelled(), '操作已取消', '任务')
-    if (j) check(this.io.now() < j.until, '已达到监控时长', '任务')
+    if (j) {
+      const now = this.io.now()
+      check(now >= j.started && now >= j.last, '系统时间发生回拨，请校准后继续', '任务')
+      check(now < j.until, '已达到监控时长', '任务')
+    }
   }
   private async phase(j: Job, p: Phase, s: string) {
     this.alive()
@@ -169,7 +177,17 @@ export class Workflow {
     check(!reasons(h, j.plan, now).length, '报价已过期或主机不符，请重查', '费用')
     // 这一笔写入是唯一提交边界。回读不一致、发送中断及未知回执一律只核对。
     j.attempted = now
-    await this.phase(j, 'CONFIRMING', '已锁定本次提交，等待官网二次确认')
+    try {
+      await this.phase(j, 'CONFIRMING', '已锁定本次提交，正在核对官网确认流程')
+    } catch (e) {
+      // 仅在未发送指令且能读回原有未提交记录时，才允许回到暂停状态。
+      const prior = await io.readJob().catch(() => undefined)
+      if (prior?.id === j.id && prior.phase === 'VALIDATING' && prior.attempted === undefined) {
+        delete j.attempted
+        throw new Fault('任务', '未能保存提交保护，未发送创建。请检查本地存储后继续')
+      }
+      throw e
+    }
     const saved = await io.readJob()
     this.alive(j)
     check(
@@ -188,18 +206,28 @@ export class Workflow {
     )
     assertAuthorized(saved, io.now())
     check(!reasons(h, j.plan, io.now()).length, '报价已过期', '费用')
-    await io.ask(j.tab, {
-      op: 'confirmOnce',
-      prompt: CREATE_PROMPT,
-      taskId: j.id,
-      account: j.account,
-      sourceId: j.sourceId,
-      expected: h,
-      plan: j.plan,
-      until: j.until
-    })
+    const submitted = verifyPage(
+      await io.ask(j.tab, {
+        op: 'confirmOnce',
+        prompt: CREATE_PROMPT,
+        taskId: j.id,
+        account: j.account,
+        sourceId: j.sourceId,
+        expected: h,
+        plan: j.plan,
+        until: j.until
+      }),
+      j
+    )
+    check(
+      submitted.count === j.plan.count &&
+        sameList(submitted.models, j.plan.models) &&
+        submitted.hosts.some((x) => x.selected && sameOffer(h, x)),
+      '创建回执不符，结果未确认',
+      '任务'
+    )
     j.phase = 'VERIFYING'
-    j.reason = '已点击「创建并开机」和「继续」，请核对新实例'
+    j.reason = '已点击创建和继续，尚未确认平台受理。请核对官网订单和新实例'
     await io.save(j)
     await io.notify('请核对新实例', h.id + ' · ' + h.gpu + ' × ' + j.plan.count + '，请查看官网受理结果和新 ID')
   }
@@ -266,15 +294,20 @@ export class Workflow {
     await this.phase(job, 'PRECHECK', '源实例已关机，已记录现有实例')
     await this.cycle(job, 'start')
   }
-  async cycle(j: Job, why: 'start' | 'alarm' | 'resume' | 'change') {
+  async cycle(j: Job, why: 'start' | 'alarm' | 'resume' | 'change' | 'page') {
     const io = this.io
-    if (j.attempted !== undefined || (why === 'change' && !listening(j))) return
+    const reloaded = why === 'page'
+    if (j.attempted !== undefined || ((why === 'change' || reloaded) && !listening(j))) return
     if (why === 'resume') check(resumable(j), '当前任务不能继续', '任务')
     else if (!busy(j)) return
     if (io.now() >= j.until) return this.phase(j, 'STOPPED', '已达到最大监控时长')
-    if (why === 'alarm' && j.next > io.now()) return
-    const local = why === 'change'
-    const routine = why === 'alarm' && listening(j)
+    if (why === 'alarm' && j.next > io.now() && io.now() >= j.last && io.now() >= j.started) return
+    const delayed = why === 'change' && io.now() - j.last > FRESH
+    // 长时间没有新读数时，旧文档的变化不能直接作为付费依据，也不能提前刷新。
+    if (delayed && io.now() < j.next) return
+    const change = why === 'change' && !delayed
+    const local = reloaded || change
+    const routine = (why === 'alarm' || delayed) && listening(j)
     const refreshAt = j.nextRefresh ?? j.next
     try {
       this.alive(j)
@@ -283,13 +316,16 @@ export class Workflow {
       j.picked = undefined
       if (why !== 'start' && !local) {
         check(j.tab >= 0 && j.tab !== j.listTab, '导航未完成，请停止后重新开始', '网页')
-        if (routine) await this.phase(j, 'MONITORING', '正在刷新主机库存')
-        else await this.phase(j, 'PRECHECK', '重新核对账号与源实例')
+        // 常规空轮只在取得新结果时写一次。到期时间已持久化，重启可重新核对。
+        if (!routine) await this.phase(j, 'PRECHECK', '重新核对账号与源实例')
       }
       const g: Guard = { account: j.account, sourceId: j.sourceId, plan: j.plan, until: j.until }
       // 等卡时只周期性重读原列表。恢复、选机和提交仍各自重新核对来源。
       const sourceAge = io.now() - (j.sourceCheckedAt ?? 0)
-      if (why !== 'start' && ((!local && !routine) || !j.sourceCheckedAt || sourceAge < 0 || sourceAge >= 30000))
+      if (
+        why !== 'start' &&
+        (reloaded || (!local && !routine) || !j.sourceCheckedAt || sourceAge < 0 || sourceAge >= 30000)
+      )
         await this.verifyList(j)
       let ready: { hosts: Job['hosts']; received: number } | undefined
       if (j.tab < 0) {
@@ -318,7 +354,7 @@ export class Workflow {
       }
       this.alive(j)
       if (!local && !routine) await this.phase(j, 'MONITORING', '同步网页型号和卡数，读取主机')
-      const page = ready ?? (await this.inventory(j, { ...g, op: local ? 'inspect' : 'configure' }))
+      const page = ready ?? (await this.inventory(j, { ...g, op: change ? 'inspect' : 'configure' }))
       j.checks++
       j.last = page.received
       j.hosts = page.hosts
@@ -334,7 +370,7 @@ export class Workflow {
           return this.phase(j, 'STOPPED', result + '，未提交。' + hint)
         }
         // 计时从读表完成算起，慢加载不会造成连续补刷。仅 DOM 变更沿用原截止时间。
-        if (local || (why === 'resume' && refreshAt > j.last)) j.nextRefresh = refreshAt
+        if (change || (why === 'resume' && refreshAt > j.last)) j.nextRefresh = refreshAt
         else j.nextRefresh = j.last + j.plan.interval * 1000
         j.next = j.nextRefresh
         const reason = !j.hosts.length
@@ -344,9 +380,8 @@ export class Workflow {
             : '已读 ' + j.hosts.length + ' 台，暂无足够的空闲卡'
         return this.phase(j, 'MONITORING', reason + '。继续等卡')
       }
-      await this.phase(j, 'MATCH_FOUND', '已找到首台匹配主机，正在核对 ' + first.id)
+      await this.phase(j, 'VALIDATING', '匹配到 ' + first.id + '，正在核对来源、主机和费用')
       await this.verifyList(j)
-      await this.phase(j, 'VALIDATING', '核对已选主机、配置费用和日费')
       this.alive(j)
       const final = await this.inventory(j, {
         ...g,
@@ -394,7 +429,11 @@ export class Workflow {
       if (io.cancelled()) return
       if (io.now() >= j.until) return this.phase(j, 'STOPPED', '已达到最大监控时长')
       const e = failure(j, error, io.now())
-      if (!j.checks && j.phase !== 'LOGIN_REQUIRED' && e.message.includes('更多菜单')) {
+      if (j.tab < 0) {
+        j.phase = 'PAUSED'
+        j.next = 0
+        j.reason = e.message + '。导航未完成，请停止后重新开始'
+      } else if (!j.checks && j.phase !== 'LOGIN_REQUIRED' && e.message.includes('更多菜单')) {
         j.phase = 'PAUSED'
         j.next = 0
         j.reason = '更多菜单未打开。请在新标签页手动进入同一源实例的克隆选机页，再点继续任务'

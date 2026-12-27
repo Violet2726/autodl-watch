@@ -62,6 +62,8 @@ try {
     Write-VerifiedArchive $root $files 'source'
     node.exe scripts/edge-smoke.mjs $stage
     if ($LASTEXITCODE -ne 0) { throw 'Edge smoke test failed' }
+    node.exe --import tsx scripts/edge-check.mjs (Join-Path $stage 'edge') 3 --order
+    if ($LASTEXITCODE -ne 0) { throw 'Edge workflow test failed' }
     foreach ($file in Get-ChildItem -LiteralPath $stage -File -Filter '*.zip') {
         Copy-Item -LiteralPath $file.FullName -Destination $release.FullName -Force
         $dest = Join-Path $release.FullName $file.Name
