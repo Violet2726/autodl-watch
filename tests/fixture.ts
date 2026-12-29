@@ -57,7 +57,8 @@ function tables(heads: string[], cells: string[]) {
 }
 const nav = '<div class="navigator"><div class="user-info"><div><span>fixture</span></div></div></div>'
 // 官网 Ada 兼容提示的脱敏结构。
-export const adaText = '您当前选择的为Ada架构的GPU（40系列、H800等）, 该架构的GPU需使用CUDA11.3及以上版本的CUDA'
+export const adaText =
+  '您当前选择的为Ada架构的GPU（40系列、H800等）, 该架构的GPU需使用CUDA11.3及以上版本的CUDA'
 export const adaMarkup =
   '<div class="el-overlay is-message-box"><div class="el-message-box" aria-label="dialog" aria-modal="true">' +
   '<div class="el-message-box__header"><button class="el-message-box__headerbtn" aria-label="Close" type="button"></button></div>' +
@@ -133,7 +134,11 @@ export const markup =
   ]
     .map(
       ([k, v]) =>
-        '<div class="item"><span class="ins-label">' + k + '</span><span class="ins-value">' + v + '</span></div>'
+        '<div class="item"><span class="ins-label">' +
+        k +
+        '</span><span class="ins-value">' +
+        v +
+        '</span></div>'
     )
     .join('') +
   '</div>' +
@@ -164,8 +169,9 @@ export function install(
       return this.textContent
     }
   })
-  w.Element.prototype.getClientRects = function () {
-    return [{ width: 50, height: 20 }] as unknown as DOMRectList
+  // jsdom 没有布局树。真实盒子和可见性另由隔离 Edge 测试。
+  w.Element.prototype.checkVisibility = function () {
+    return w.getComputedStyle(this).visibility === 'visible' && w.getComputedStyle(this).display !== 'none'
   }
   for (const key of [
     'window',

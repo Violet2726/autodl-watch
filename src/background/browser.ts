@@ -52,7 +52,7 @@ export async function ask(
     throw new Fault('网页', '此标签仍在实例列表。请在此页从同一来源进入克隆页，核对复制选项后继续')
   if (sourceList && (info.frozen || info.discarded)) {
     check(command.op === 'scan' && path === LIST, '原实例列表已切换，请核对页面后继续')
-    await reload(tab, undefined, cancelled, LIST)
+    await reload(tab, { cancelled, expected: LIST })
   }
   if (command.op === 'confirmOnce') {
     check(path === CLONE && (await foreground(info)), '选机页已切换，未发送创建，请核对官网', '任务')
@@ -80,7 +80,10 @@ export async function ask(
   } catch (e) {
     cancel(tab)
     if (e instanceof Fault) throw e
-    throw new Fault('加载', '网页脚本未连接，请刷新 AutoDL 标签页后重试')
+    throw new Fault(
+      '加载',
+      scanning ? '网页脚本未连接，请点「读取当前页」刷新并重试' : '网页脚本未连接，请刷新 AutoDL 标签页后重试'
+    )
   } finally {
     if (bound) chrome.tabs.onUpdated.removeListener(changed)
   }
@@ -92,13 +95,18 @@ export async function ask(
 export async function waitTab(tab: number, kind: 'list' | 'clone', cancelled?: () => boolean) {
   const start = Date.now()
   let wake: (() => void) | undefined
+  let changed = false
   function updated(id: number, change: chrome.tabs.OnUpdatedInfo) {
-    if (id === tab && (change.url || change.status === 'complete')) wake?.()
+    if (id === tab && (change.url || change.status === 'complete')) {
+      changed = true
+      wake?.()
+    }
   }
   chrome.tabs.onUpdated.addListener(updated)
   try {
     for (;;) {
       check(!cancelled?.(), '已取消', '任务')
+      changed = false
       const t = await chrome.tabs.get(tab).catch(() => undefined)
       check(t, '受控标签页已关闭')
       if (t.url?.startsWith(SITE + '/')) {
@@ -107,6 +115,7 @@ export async function waitTab(tab: number, kind: 'list' | 'clone', cancelled?: (
         if (t.status === 'complete' && path === (kind === 'list' ? LIST : CLONE)) return
       }
       check(Date.now() - start < 15000, '导航未完成，请核对页面', '加载')
+      if (changed) continue
       // 导航完成事件直接唤醒，漏接事件或单页路由无通知时再补查。
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, 250)
@@ -135,15 +144,30 @@ export function acceptDocument(sender: chrome.runtime.MessageSender) {
 }
 export async function reload(
   id: number,
-  previousDocument?: string,
-  cancelled?: () => boolean,
-  expected = CLONE,
-  refreshList = false
+  {
+    previousDocument,
+    cancelled,
+    expected = CLONE,
+    refreshList,
+    activeUrl
+  }: {
+    previousDocument?: string
+    cancelled?: () => boolean
+    expected?: string
+    refreshList?: boolean
+    activeUrl?: string
+  }
 ) {
-  const { path, tab } = await tabInfo(id, expected === LIST)
+  const { path, tab } = await tabInfo(id, expected === LIST && !activeUrl)
   check(path === expected, '待刷新标签已切换，请先核对网页')
   check(!tab.pendingUrl, '受控页面正在跳转，请核对网页')
-  if (expected === LIST)
+  if (activeUrl) {
+    check(
+      tab.active && tab.url === activeUrl && tab.status === 'complete',
+      '当前网页已切换或正在加载，请稍后重试',
+      '加载'
+    )
+  } else if (expected === LIST)
     check(
       sleepingList(tab) || (refreshList && !tab.active && tab.status === 'complete'),
       '原实例列表状态已变化，请激活列表后继续'
@@ -179,10 +203,22 @@ export async function reload(
   chrome.tabs.onUpdated.addListener(updated)
   interruptReload = () => finish()
   try {
-    await chrome.tabs.reload(id)
+    await chrome.tabs.reload(id).catch(() => {
+      throw new Fault('加载', '无法刷新网页，请检查当前标签页和网络后重试')
+    })
     const documentId = await limit(loaded, 15000, '等待网页刷新超时')
     check(!cancelled?.(), '操作已取消', '任务')
-    check((await tabInfo(id)).path === expected, '刷新后页面发生变化，请重新核对')
+    const current = await tabInfo(id)
+    check(current.path === expected, '刷新后页面发生变化，请重新核对')
+    if (activeUrl)
+      check(
+        current.tab.active &&
+          current.tab.url === activeUrl &&
+          current.tab.status === 'complete' &&
+          !current.tab.pendingUrl,
+        '刷新过程中页面已切换，请重新读取当前页',
+        '加载'
+      )
     return documentId
   } finally {
     interruptReload = undefined

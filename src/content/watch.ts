@@ -1,17 +1,16 @@
-import { CLONE, inventoryKey, sameList, type Guard } from '../domain'
+import { CLONE, sameList, type Guard } from '../domain'
 import { account, context, documentAt, hostRows, inspectSafety } from './dom'
-import { FRESH } from '../filters'
+import { FRESH, quotable } from '../filters'
 
 const warnings =
-  '[role=dialog],[role=alert],[role=alertdialog],dialog,[aria-modal=true],.el-overlay,.el-message-box,.el-message,.el-notification,input[type=password],iframe,[id*=captcha i],[class*=captcha i]'
+  '[aria-live=assertive],[role=dialog],[role=alert],[role=alertdialog],dialog,[aria-modal=true],.el-overlay,.el-message-box,.el-message,.el-notification,input[type=password],iframe,[id*=captcha i],[class*=captcha i]'
 const relevantNode = '.machine-table,.filter-item,.user-info,.create-wrap .card > .value,' + warnings
 
 // 只在后台已绑定的克隆页上运行。每次信号只唤醒一次，后台重新检查后才重新布防。
 export function observeInventory(
-  baseline: string,
+  guard: Guard & { diskGB?: number },
   wake: () => void,
-  deadline?: { due: number; run: () => void },
-  guard?: Guard
+  deadline?: { due: number; run: () => void }
 ) {
   let stopped = false
   const url = location.href
@@ -39,17 +38,21 @@ export function observeInventory(
       if (
         change.type === 'attributes' &&
         (change.attributeName === 'class' || change.attributeName === 'style') &&
-        !el?.matches(warnings)
+        !el?.matches(warnings + ',label[role=radio],input[type=radio],.is-disabled') &&
+        !el?.closest('.machine-table label[role=radio],.machine-table .price-slot') &&
+        !change.oldValue?.includes('is-disabled')
       )
         continue
-      if (
-        el?.closest('.user-info,.instanceID') ||
-        (Date.now() <= expires &&
-          value &&
-          /^\s*\d+\s*\/\s*\d+\s*$/.test(value) &&
-          el?.closest('.machine-table tbody td'))
-      )
+      if (el?.closest('.user-info,.instanceID')) return signal()
+      const stock = value && /^\s*(\d+)\s*\/\s*(\d+)\s*$/.exec(value)
+      if (stock && el?.closest('.machine-table tbody td')) {
+        if (Date.now() > expires) continue
+        const free = Number(stock[1]),
+          total = Number(stock[2])
+        // 已确认本轮不存在可选主机。单纯的不足量变化不可能产生新候选。
+        if (total > 0 && total <= 64 && free <= total && free < guard.plan.count) continue
         return signal()
+      }
       if (el?.closest(relevantNode)) relevant = true
       if (relevant || change.type !== 'childList') continue
       relevant = [...change.addedNodes, ...change.removedNodes].some((node) => {
@@ -66,7 +69,8 @@ export function observeInventory(
     wake()
   }
   function filterChanged(event: Event) {
-    if (event.target instanceof window.Element && event.target.closest('.select-server .filter-item')) signal()
+    if (event.target instanceof window.Element && event.target.closest('.select-server .filter-item'))
+      signal()
   }
   function stop() {
     stopped = true
@@ -83,14 +87,26 @@ export function observeInventory(
     try {
       if (location.pathname === CLONE && location.href === url) {
         inspectSafety()
-        const c = context(guard?.account ?? '', guard)
-        if (guard && (c.count !== guard.plan.count || !sameList(c.models, guard.plan.models))) return signal()
-        if (guard)
-          void account().then((key) => {
-            if (key !== guard.account) signal()
-          }, signal)
-        // 过期后监听安全事件，保留原截止时间，不再把旧行当作新库存。
-        if (Date.now() > expires || inventoryKey(hostRows(c).map((x) => x.host)) === baseline) return
+        const c = context(guard.account, guard)
+        if (
+          c.count !== guard.plan.count ||
+          !c.counts?.includes(c.count) ||
+          !sameList(c.models, guard.plan.models)
+        )
+          return signal()
+        void account().then((key) => {
+          if (key !== guard.account) signal()
+        }, signal)
+        // 监听只在无可核价候选时启用。接管窗口和整表替换只查是否变得可选，无需回传整表基线。
+        const now = Date.now()
+        if (now > expires) return
+        const rows = hostRows(c, { minFree: c.count })
+        if (
+          !rows.some(
+            ({ host }) => !c.models.includes(host.gpu) || quotable(host, guard.plan, now, guard.diskGB)
+          )
+        )
+          return
       }
     } catch {
       // 空表、弹窗及异步切页交给正常读表链路检查，不把异常当成有库存。
@@ -103,11 +119,16 @@ export function observeInventory(
     characterData: true,
     characterDataOldValue: true,
     attributes: true,
+    attributeOldValue: true,
     attributeFilter: [
       'aria-disabled',
       'disabled',
       'aria-checked',
       'aria-busy',
+      'aria-live',
+      'aria-modal',
+      'role',
+      'inert',
       'hidden',
       'aria-hidden',
       'class',

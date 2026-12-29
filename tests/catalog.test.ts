@@ -155,7 +155,9 @@ test('主机编号更新但型号仍为旧行时禁止交给选机流程', async
 test('主机表先于型号列表挂载时等待真实选项，不误暂停、不点击', async () => {
   const w = install()
   try {
-    const labels = [...document.querySelectorAll('.filter-item input[type=checkbox]')].map((x) => x.parentElement!)
+    const labels = [...document.querySelectorAll('.filter-item input[type=checkbox]')].map(
+      (x) => x.parentElement!
+    )
     const group = labels[0].parentElement!
     for (const label of labels) label.remove()
     let clicks = 0
@@ -304,7 +306,8 @@ test('实例页先展示零条占位，核对命令等到真实行，空表也�
 test('自动同步阶段的空表和旧型号行只显示型号，任务等待延迟返回的首批主机', async (t) => {
   const w = install()
   t.after(() => w.close())
-  if (document.readyState !== 'complete') await new Promise((r) => w.addEventListener('load', r, { once: true }))
+  if (document.readyState !== 'complete')
+    await new Promise((r) => w.addEventListener('load', r, { once: true }))
   const row = document.querySelector('tbody tr')!
   document.querySelector<HTMLInputElement>('.filter-item input[type=checkbox]')!.checked = false
   const signal = new AbortController().signal
@@ -359,7 +362,8 @@ test('实例总数已归零但旧行未卸载时，不继续把旧行作为可�
 test('加载遮罩消失前的等待时长不能充当空表已稳定的依据', async (t) => {
   const w = install()
   t.after(() => w.close())
-  if (document.readyState !== 'complete') await new Promise((r) => w.addEventListener('load', r, { once: true }))
+  if (document.readyState !== 'complete')
+    await new Promise((r) => w.addEventListener('load', r, { once: true }))
   const row = document.querySelector('tbody tr')!
   row.remove()
   const table = document.querySelector('.machine-table')!
@@ -372,4 +376,65 @@ test('加载遮罩消失前的等待时长不能充当空表已稳定的依据',
   setTimeout(() => table.querySelector('tbody')!.append(row), 3020)
   const result = await execute({ ...guard, op: 'configure' }, new AbortController().signal)
   assert.ok(result.kind === 'clone' && result.hosts[0]?.id === 'T1机')
+})
+
+test('已选旧型号换到八个目标时按先加后减逐项等待，每项只点击一次', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  if (document.readyState !== 'complete')
+    await new Promise((resolve) => w.addEventListener('load', resolve, { once: true }))
+  const [old, next] = document.querySelectorAll<HTMLInputElement>('.filter-item input[type=checkbox]')
+  const models = Array.from({ length: 8 }, (_, i) => 'M' + i)
+  next.parentElement!.remove()
+  const labels = old.parentElement!.parentElement!
+  for (const value of models)
+    labels.insertAdjacentHTML(
+      'beforeend',
+      '<label><input type="checkbox" value="' + value + '">' + value + ' (0/4)</label>'
+    )
+  const changed: string[] = []
+  for (const input of labels.querySelectorAll('input'))
+    input.onchange = () => {
+      changed.push(input.value)
+      const mask = document.createElement('div')
+      mask.className = 'el-loading-mask'
+      mask.getBoundingClientRect = () => new w.DOMRect(0, 0, 320, 50)
+      document.querySelector('.machine-table')!.append(mask)
+      setTimeout(() => {
+        document.querySelector('tbody tr')!.children[2].textContent = models[0] + '\n16GB'
+        mask.remove()
+      }, 10)
+    }
+  const result = await execute(
+    {
+      op: 'configure',
+      plan: { ...plan, models },
+      account: await account(),
+      sourceId: source.id,
+      until: Date.now() + 25000
+    },
+    new AbortController().signal
+  )
+  assert.ok(result.kind === 'clone')
+  assert.deepEqual(changed, [...models, old.value])
+  assert.deepEqual(result.models, models)
+})
+
+test('首批已有可用型号，稍后才挂载目标型号时不误判为不支持', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  if (document.readyState !== 'complete')
+    await new Promise((resolve) => w.addEventListener('load', resolve, { once: true }))
+  const second = document.querySelectorAll('.filter-item input[type=checkbox]')[1].parentElement!
+  const group = second.parentElement!
+  second.remove()
+  let clicks = 0
+  document.addEventListener('click', () => clicks++)
+  setTimeout(() => group.append(second), 150)
+  const result = await execute(
+    { op: 'configure', account: await account(), plan, sourceId: source.id, until: Date.now() + 15000 },
+    new AbortController().signal
+  )
+  assert.ok(result.kind === 'clone' && result.models.length === 2)
+  assert.equal(clicks, 0)
 })

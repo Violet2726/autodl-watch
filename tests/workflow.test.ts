@@ -103,7 +103,7 @@ test('模拟从实例列表进入并复核，无提交，无第二轮', async ()
   const { env, start, resume } = mock()
   await start('simulate')
   const n = env.calls.length
-  assert.deepEqual(env.calls, ['scan', 'enter', 'configure', 'scan', 'select'])
+  assert.deepEqual(env.calls, ['scan', 'enter', 'configure', 'scan', 'select', 'scan'])
   assert.equal(env.job?.phase, 'READY')
   await resume()
   assert.equal(env.calls.length, n)
@@ -526,4 +526,62 @@ test('提交前允许明确无关的增删，以最后一次完整列表为基�
       assert.ok(!env.calls.includes('confirmOnce'))
     }
   }
+})
+
+test('首行库存合格但单卡价缺失、为零或整机溢出时，选择其后首个可核价行，不按价格排序', async () => {
+  for (const cents of [null, 0, Number.MAX_SAFE_INTEGER]) {
+    const { env, start } = mock()
+    env.clone.hosts = [
+      { ...host, id: 'P1机', cents, selected: false },
+      { ...host, id: 'P2机', cents: 9999 },
+      { ...host, id: 'P3机', cents: 1, selected: false }
+    ]
+    await start('once', true, true)
+    assert.equal(env.job?.picked?.id, 'P2机')
+    assert.equal(env.job?.phase, 'VERIFYING')
+    assert.equal(env.calls.filter((x) => x === 'select').length, 1)
+    assert.equal(env.calls.filter((x) => x === 'confirmOnce').length, 1)
+  }
+})
+
+test('只有未报价行时单轮解释原因，持续模式等报价更新，不点选或误报费用异常', async () => {
+  for (const mode of ['watch', 'simulate', 'once'] as const) {
+    const { env, start, resume } = mock()
+    env.clone.hosts[0].cents = null
+    await start(mode, true, true)
+    assert.equal(env.job?.phase, mode === 'simulate' ? 'READY' : 'MONITORING')
+    assert.match(env.job!.reason, /报价|核价/)
+    assert.equal(env.notes.length, 0)
+    assert.ok(!env.calls.includes('select'))
+    if (mode === 'simulate') continue
+    env.clone.hosts[0].cents = 1000
+    await resume('change')
+    assert.equal(env.job?.picked?.cents, 1000)
+    assert.equal(env.job?.phase, mode === 'watch' ? 'READY' : 'VERIFYING')
+  }
+})
+
+test('提醒命中前源盘容量改变不再按旧容量宣告可迁移', async () => {
+  const { env, start, resume } = mock()
+  env.clone.hosts[0].free = 0
+  await start('watch', true, true)
+  env.list.sources[0].diskGB = 60
+  env.clone.hosts[0].free = 2
+  await resume('change')
+  assert.equal(env.job?.phase, 'PAUSED')
+  assert.equal(env.job?.picked, undefined)
+  assert.match(env.job!.reason, /源盘|容量/)
+  assert.ok(!env.notes.includes('发现符合条件的主机'))
+})
+
+test('库存监听先到期而只有未报价的主机时，仍按期刷新，不消耗异常次数', async () => {
+  const { env, start, resume } = mock()
+  env.clone.hosts[0].free = 0
+  await start('watch', true, true)
+  env.now = env.job!.next
+  Object.assign(env.clone.hosts[0], { free: 2, cents: null })
+  await resume()
+  assert.equal(env.job?.phase, 'MONITORING')
+  assert.equal(env.calls.filter((x) => x === 'reload').length, 1)
+  assert.equal(env.job?.errors, 0)
 })

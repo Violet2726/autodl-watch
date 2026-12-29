@@ -14,7 +14,7 @@
       <button id="repo" class="link" title="在后台新标签页打开 GitHub 仓库" aria-label="打开 GitHub 项目仓库">
         <img src="github.svg" width="20" height="20" alt="" />
       </button>
-      <button class="light" id="scan" title="重新读取当前 AutoDL 页面" aria-labelledby="scanLabel">
+      <button class="light" id="scan" title="刷新当前 AutoDL 网页，加载完成后自动读取" aria-labelledby="scanLabel">
         <svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6" /></svg>
         <span id="scanLabel">读取当前页</span>
       </button>
@@ -57,7 +57,7 @@
                 <b id="checks">0</b>
               </span>
               <span>
-                候选
+                库存匹配
                 <b id="hits">0</b>
               </span>
             </div>
@@ -112,7 +112,7 @@
             <div class="gpuFields">
               <label>
                 GPU 型号
-                <em>可多选</em>
+                <em>最多 8 种</em>
                 <textarea
                   id="models"
                   rows="1"
@@ -212,7 +212,7 @@
             关闭、标签休眠或电脑睡眠时无法检查。停止任务不会撤销订单或停止官网计费。
           </p>
           <p>
-            按网页顺序选首台符合条件的主机。单次抢卡最多尝试创建并开机 1
+            按网页顺序选首台满足条件且有明确单卡报价的主机。单次抢卡最多尝试创建并开机 1
             台。请先确认镜像兼容。未识别的弹窗请在官网处理，扩展不会重试提交。模拟和监控提醒不会付款。
           </p>
           <div class="row">
@@ -226,7 +226,7 @@
           <strong>已加载主机</strong>
           <label class="check">
             <input id="only" type="checkbox" />
-            仅候选
+            仅库存匹配
           </label>
         </div>
         <p id="snapshot"></p>

@@ -18,12 +18,9 @@ export const documentAt = () => Math.floor(window.performance.timeOrigin)
 
 export const txt = (e: Element) => (e as HTMLElement).innerText.trim()
 export const compact = (e: Element) => txt(e).replace(/\s/g, '')
+const visibility = { checkVisibilityCSS: true }
 export function visible(e: Element) {
-  return (
-    e.getClientRects().length > 0 &&
-    getComputedStyle(e).visibility === 'visible' &&
-    !e.closest('[hidden],[inert],[aria-hidden="true"]')
-  )
+  return e.checkVisibility(visibility) && !e.closest('[hidden],[inert],[aria-hidden="true"]')
 }
 export const all = (root: ParentNode, selector: string) =>
   Array.from(root.querySelectorAll<HTMLElement>(selector)).filter(visible)
@@ -39,12 +36,14 @@ export function exact(root: ParentNode, selector: string, name: string) {
   )
 }
 export const enabled = (e: Element) =>
-  !e.matches(':disabled,.is-disabled,[aria-disabled="true"]') && !e.closest('.is-disabled,[aria-disabled="true"]')
+  !e.matches(':disabled,.is-disabled,[aria-disabled="true"]') &&
+  !e.closest('.is-disabled,[aria-disabled="true"]')
 export const loading = (scope?: '.machine-table') =>
-  all(document, '.el-loading-mask,[aria-busy=true]').some(
-    (e) =>
-      (!scope || e.closest(scope)) && e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0
-  )
+  all(document, '.el-loading-mask,[aria-busy=true]').some((e) => {
+    if (scope && !e.closest(scope)) return false
+    const rect = e.getBoundingClientRect()
+    return rect.width > 0 && rect.height > 0
+  })
 export const visibleDialogs = () =>
   all(document, '[role="dialog"],[role="alertdialog"],dialog,.el-message-box,[aria-modal=true]')
 export function inspectSafety(dialogAllowed: boolean | HTMLElement = false, allowLoading = false) {
@@ -54,7 +53,9 @@ export function inspectSafety(dialogAllowed: boolean | HTMLElement = false, allo
     throw new Fault('登录', '请在官网手动登录')
   check(location.pathname === LIST || location.pathname === CLONE, '请打开容器实例列表或克隆选机页')
   if (
-    all(document, 'iframe').some((x) => /captcha|验证/i.test([x.title, x.id, x.getAttribute('src')].join(' '))) ||
+    all(document, 'iframe').some((x) =>
+      /captcha|验证/i.test([x.title, x.id, x.getAttribute('src')].join(' '))
+    ) ||
     all(document, '[id*=captcha i],[class*=captcha i]').length
   )
     throw new Fault('权限', '网页要求验证，请在官网手动完成后继续')
@@ -102,7 +103,7 @@ export async function account() {
   }
   return lastKey
 }
-function table(root: Element, names: string[]) {
+function table(root: Element, names: string[], partial = false) {
   const heads = all(one(root, 'table.el-table__header', '表头'), 'th').map(compact)
   const positions = names.map((n) =>
     unique(
@@ -112,15 +113,15 @@ function table(root: Element, names: string[]) {
   )
   const body = one(root, 'table.el-table__body', '数据表')
   check(body.querySelectorAll('tbody').length === 1, '数据表尚未就绪', '加载')
-  const rows = Array.from(body.querySelectorAll<HTMLElement>('tbody > tr'))
-  check(rows.every(visible), '表格含未显示行，请等待页面稳定', '加载')
-  return rows.map((row) => {
-    const cells = Array.from(row.children) as HTMLElement[]
-    check(
-      cells.length === heads.length && positions.every((i) => visible(cells[i])),
-      '表格列数或可见列发生变化，请核对官网'
-    )
-    return { row, cells: positions.map((i) => cells[i]) }
+  const rows = body.querySelectorAll<HTMLElement>('tbody > tr')
+  check(rows.length <= 2000, '表格行数超过可核实范围')
+  return Array.from(rows, (row) => {
+    check(visible(row), '表格含未显示行，请等待页面稳定', '加载')
+    const cells = row.children
+    check(cells.length === heads.length, '表格列数发生变化，请核对官网')
+    const values = positions.map((i) => cells[i] as HTMLElement)
+    if (!partial) check(values.every(visible), '表格可见列发生变化，请核对官网')
+    return { row, cells: values }
   })
 }
 export function sourceRows() {
@@ -178,7 +179,8 @@ function rowsConsistent(rows: number, total: number | undefined) {
 export function listReady() {
   const body = all(document, '.el-table.instance-table table.el-table__body')
   return body.some(
-    (t) => t.querySelector('tbody') && rowsConsistent(t.querySelectorAll('tbody > tr').length, instanceTotal())
+    (t) =>
+      t.querySelector('tbody') && rowsConsistent(t.querySelectorAll('tbody > tr').length, instanceTotal())
   )
 }
 export function readList(account: string, rows = sourceRows()): InstancePage {
@@ -208,11 +210,14 @@ export function sourceDisk(button: HTMLElement) {
   if (!popover?.matches('.el-popover[role=tooltip]') || !visible(popover)) return
   const label = exact(popover, '.config .harDisk > div > span.label', '数据盘:')
   const value = one(label.parentElement!, ':scope > span:not(.label)', '源数据盘容量')
-  const sizes = /^免费:(\d+)GB付费:(\d+)GB$/.exec(compact(value))
-  check(sizes, '无法核实源数据盘容量，请在官网查看详情', '配置')
+  const text = txt(value)
+  if (!text) return
+  // 同一行可带 SSD 标记，官网首次悬停时也可能先渲染免费和付费均为零的占位。
+  const sizes = /^免费:\s*(\d+)\s*GB(?:\s*SSD)?\s*付费:\s*(\d+)\s*GB(?:\s*SSD)?$/.exec(text)
+  check(sizes, '无法核实源数据盘的免费与付费容量，请核对「查看详情」', '配置')
   const diskGB = Number(sizes[1]) + Number(sizes[2])
-  check(Number.isSafeInteger(diskGB) && diskGB > 0, '源数据盘容量无效', '配置')
-  return diskGB
+  check(Number.isSafeInteger(diskGB), '源数据盘容量无效', '配置')
+  return diskGB || undefined
 }
 function filterGroups() {
   const wrap = one(document, '.create-wrap .select-server', '选机区')
@@ -331,7 +336,8 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
 }
 export function price(cell: HTMLElement) {
   const prices = all(cell, '.price-slot .price')
-  if (prices.length !== 1 || getComputedStyle(prices[0]).textDecorationLine.includes('line-through')) return null
+  if (prices.length !== 1 || getComputedStyle(prices[0]).textDecorationLine.includes('line-through'))
+    return null
   const lines = txt(prices[0])
     .split('\n')
     .map((s) => s.trim())
@@ -349,34 +355,74 @@ export function tableMatches(models: string[]) {
 }
 function stockOf(cell: HTMLElement) {
   const qty = /^(\d+)\s*\/\s*(\d+)$/.exec(txt(cell))
-  check(qty && Number(qty[2]) > 0 && Number(qty[2]) <= 64 && Number(qty[1]) <= Number(qty[2]), '主机库存结构变化')
+  check(
+    qty && Number(qty[2]) > 0 && Number(qty[2]) <= 64 && Number(qty[1]) <= Number(qty[2]),
+    '主机库存结构变化'
+  )
   return { free: Number(qty[1]), total: Number(qty[2]) }
 }
-export function hostRows(c: Pick<ClonePage, 'billing' | 'region'>, { minFree = 0, target = '' } = {}) {
+export function hostRows(
+  c: Pick<ClonePage, 'billing' | 'region' | 'models'>,
+  { minFree = 0, target = '' } = {}
+) {
   const root = one(document, '.machine-table', '主机表')
-  const columns = ['主机ID', '算力型号/显存', '空闲GPU', '每GPU分配', 'CPU型号', '硬盘', '驱动/CUDA', '价格(单卡)']
-  const rows = table(root, columns)
-  // 刷新边界只需确认是否值得保留这一页。发现任何可能的候选时仍要完整解析全表。
-  if (minFree && rows.every(({ cells }) => stockOf(cells[2]).free < minFree)) return []
+  const columns = [
+    '主机ID',
+    '算力型号/显存',
+    '空闲GPU',
+    '每GPU分配',
+    'CPU型号',
+    '硬盘',
+    '驱动/CUDA',
+    '价格(单卡)'
+  ]
+  const partial = !!(target || minFree)
+  const rows = table(root, columns, partial)
+  if (
+    minFree &&
+    rows.every(({ cells }) => {
+      check(visible(cells[2]), '库存列不可见', '加载')
+      return stockOf(cells[2]).free < minFree
+    })
+  )
+    return []
   const at = documentAt()
-  const ids = rows.map(({ cells }) => txt(one(cells[0], '.machineId', '主机编号')))
-  check(new Set(ids).size === ids.length, '同一主机编号出现多次')
-  // 点选前只复核唯一的目标行，点选后和两次可能付费的点击前均核对完整页面。
-  return rows.flatMap(({ row, cells: [, gpu, stock, alloc, cpuModel, disk, versions, cost] }, index) => {
-    const id = ids[index]
-    if (target && target !== id) return []
+  const ids = new Set<string>()
+  const result: { host: Host; label: HTMLElement }[] = []
+  // 局部核价仍遍历全表的主机身份、型号及选中状态，只跳过无关主机的详细规格和价格。
+  if (partial) {
+    const inputs = root.querySelectorAll('tbody input[type=radio]:checked')
+    const labels = root.querySelectorAll('tbody label[role=radio][aria-checked=true]')
+    check(
+      inputs.length <= 1 &&
+        inputs.length === labels.length &&
+        (!inputs.length || labels[0].contains(inputs[0])),
+      '主机选中状态不唯一或尚未同步',
+      '加载'
+    )
+  }
+  for (const { row, cells } of rows) {
+    const [identity, gpu, stock, alloc, cpuModel, disk, versions, cost] = cells
+    if (partial) check(visible(identity) && visible(gpu), '主机编号或型号列不可见', '加载')
+    const id = txt(one(identity, '.machineId', '主机编号'))
+    check(/^[A-Za-z0-9-]+机$/.test(id) && !ids.has(id), '主机编号异常或同一主机编号出现多次')
+    ids.add(id)
+    if (minFree) check(visible(stock), '库存列不可见', '加载')
+    const quantity = minFree ? stockOf(stock) : undefined
+    if ((target && target !== id) || (quantity && quantity.free < minFree)) {
+      check(c.models.includes(txt(gpu).split('\n', 1)[0].trim()), '主机表与当前型号不符', '加载')
+      continue
+    }
+    if (partial) check(cells.every(visible), '表格可见列发生变化，请核对官网')
     const label = one(row, 'label[role=radio]', '主机单选框')
     const radio = unique([...label.querySelectorAll<HTMLInputElement>('input[type=radio]')], '主机控件')
     const [model, ram, ...rest] = txt(gpu)
       .split(/\n+/)
       .map((x) => x.trim())
-    check(/^[A-Za-z0-9-]+机$/.test(id) && validModel(model) && ram && rest.length === 0, '主机编号或型号结构变化')
-    const value = (s: string, re: RegExp) => {
-      const m = re.exec(s)
-      return m ? Number(m[1]) : null
-    }
+    check(validModel(model) && ram && rest.length === 0, '主机编号或型号结构变化')
+    const vram = /^(\d+(?:\.\d+)?)GB$/.exec(ram)
     const hardware = /^CPU：\s*(\d+)\s*核\s*内存：\s*(\d+)\s*GB$/.exec(txt(alloc))
-    const capacity = /^数据盘：\s*(\d+)\s*GB\s*可扩容：\s*(\d+)\s*GB$/.exec(txt(disk))
+    const capacity = /^数据盘：\s*(\d+)\s*GB(?:\s*SSD)?\s*可扩容：\s*(\d+)\s*GB$/.exec(txt(disk))
     const capabilities = /^驱动：\s*(\d{1,4}(?:\.\d{1,4}){0,3})\s*CUDA：\s*(\d{1,4}(?:\.\d{1,4}){0,3})$/.exec(
       txt(versions)
     )
@@ -384,8 +430,8 @@ export function hostRows(c: Pick<ClonePage, 'billing' | 'region'>, { minFree = 0
     const host: Host = {
       id,
       gpu: model,
-      vram: value(ram, /^(\d+(?:\.\d+)?)GB$/),
-      ...stockOf(stock),
+      vram: vram ? Number(vram[1]) : null,
+      ...(quantity ?? stockOf(stock)),
       enabled: enabled(label) && !radio.disabled,
       selected: radio.checked && label.getAttribute('aria-checked') === 'true',
       region: c.region,
@@ -400,13 +446,18 @@ export function hostRows(c: Pick<ClonePage, 'billing' | 'region'>, { minFree = 0
       cents: price(cost),
       at
     }
-    return { host, label }
-  })
+    result.push({ host, label })
+  }
+  return result
 }
-export function readClone(account: string, g?: Guard, minFree = 0): ClonePage {
+export function readClone(
+  account: string,
+  g?: Guard,
+  options: { minFree?: number; target?: string } = {}
+): ClonePage {
   const c = context(account, g)
   check(c.billing === '按量计费', '当前仅支持按量计费，不会自动切换', '费用')
-  const hosts = hostRows(c, { minFree }).map((x) => x.host)
+  const hosts = hostRows(c, options).map((x) => x.host)
   const picked = hosts.filter((x) => x.selected)
   check(picked.length <= 1, '出现多个已选主机')
   return { ...c, hosts, at: Date.now() }
@@ -433,12 +484,32 @@ export function summary() {
   )
   const fee = (name: string, unit: string) => {
     const box = exact(sum, '.pay-mode', name).parentElement!
-    if (txt(one(box, '.unit', '价格单位')) !== unit || !/^元$|^[￥¥]$/.test(txt(one(box, '.rmb', '币种'))))
-      return null
+    const currency = txt(one(box, '.rmb', '币种'))
     const number = one(box, '.num', '价格')
-    if (getComputedStyle(number).textDecorationLine.includes('line-through')) return null
-    return money(txt(number))
+    const value = txt(number)
+    const line = compact(box)
+    check(
+      txt(one(box, '.unit', '价格单位')) === unit &&
+        /^[元￥¥]$/.test(currency) &&
+        (line === name + currency + value + unit || line === name + value + currency + unit),
+      '费用项目或计费单位不明，请在官网核对',
+      '费用'
+    )
+    check(
+      !getComputedStyle(number).textDecorationLine.includes('line-through'),
+      '摘要价格已划线，请在官网核对',
+      '费用'
+    )
+    return { line, cents: money(value) }
   }
+  const hour = fee('配置费用：', '/时'),
+    day = fee('日常费用：', '/日')
+  const total = compact(sum)
+  check(
+    total === hour.line + day.line || total === day.line + hour.line,
+    '费用项目含未知说明，请在官网核对',
+    '费用'
+  )
   const section = one(document, '.data-disk', '数据盘设置')
   const inputs = all(section, 'input:not([type=hidden])') as HTMLInputElement[]
   const toggle = unique(
@@ -467,8 +538,8 @@ export function summary() {
     '费用'
   )
   return {
-    hour: fee('配置费用：', '/时'),
-    day: fee('日常费用：', '/日'),
+    hour: hour.cents,
+    day: day.cents,
     gpu: get('GPU型号'),
     cpu: get('CPU'),
     memory: get('内存'),

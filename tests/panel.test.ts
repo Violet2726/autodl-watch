@@ -856,3 +856,124 @@ test('数据盘默认随系统盘复制。主动取消、页面接管、保存�
   show(list)
   assert.ok(node('copy').checked)
 })
+
+test('当前克隆页仅展示库存匹配，单行变化不重建其他卡片；筛选后顺序、历史状态与报价一致', async (t) => {
+  const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), {
+    runScripts: 'outside-only',
+    pretendToBeVisual: true
+  }).window
+  t.after(() => w.close())
+  let change!: (event: object, area: string) => void
+  const now = Date.now()
+  const page = {
+    ...clone,
+    at: now,
+    hosts: [
+      { ...host, at: now },
+      { ...host, id: 'T2机', at: now, selected: false, cents: null },
+      { ...host, id: 'T3机', at: now, selected: false }
+    ]
+  }
+  const state = { revision: 1, logs: [], presets: [], bind: { tab: 2, at: now, page } }
+  const emit = () =>
+    change({ state: { newValue: structuredClone({ ...state, revision: ++state.revision }) } }, 'local')
+  Object.assign(w, {
+    chrome: {
+      runtime: { getManifest: () => manifest },
+      storage: {
+        local: { get: async () => ({ state: structuredClone(state) }) },
+        onChanged: { addListener: (fn: typeof change) => (change = fn) }
+      }
+    }
+  })
+  w.eval(readFileSync('dist/panel.js', 'utf8'))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  w.document.querySelector<HTMLButtonElement>('[data-view=hosts]')!.click()
+  const rows = w.document.getElementById('rows')!
+  const [a, b, c] = Array.from(rows.children)
+  assert.match(a.textContent!, /待核源盘/)
+  assert.match(b.textContent!, /单卡报价待核实/)
+  page.hosts[1].free = 0
+  emit()
+  assert.equal(rows.children[0], a)
+  assert.notEqual(rows.children[1], b)
+  assert.match(rows.children[1].textContent!, /空闲不足/)
+  assert.equal(rows.children[2], c)
+  w.document.getElementById('only')!.click()
+  assert.equal(rows.children.length, 2)
+  page.hosts.reverse()
+  emit()
+  assert.match(rows.children[0].textContent!, /T3机/)
+  assert.match(rows.children[1].textContent!, /T1机/)
+  page.hosts.forEach((h) => (h.at = now - 26000))
+  emit()
+  assert.match(rows.children[0].textContent!, /当时匹配/)
+})
+
+test('面板隐藏时连续监控只接收最新状态，恢复可见时更新，暂停不被延迟', async (t) => {
+  const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), {
+    runScripts: 'outside-only',
+    pretendToBeVisual: true
+  }).window
+  t.after(() => w.close())
+  const now = Date.now()
+  const job: Job = {
+    id: 'running',
+    mode: 'watch',
+    phase: 'MONITORING',
+    account: list.account,
+    tab: 2,
+    listTab: 1,
+    plan,
+    sourceId: source.id,
+    source,
+    started: now - 100,
+    last: now,
+    next: now + 1000,
+    until: now + 60000,
+    checks: 1,
+    errors: 0,
+    reason: '正在等卡',
+    lastError: '',
+    hosts: [{ ...host, at: now, free: 0, selected: false }],
+    baseline: [source.id],
+    baselineComplete: true,
+    waitForStock: false
+  }
+  const state: State = { job, presets: [], logs: [], revision: 1 }
+  let change!: (event: object, area: string) => void
+  const emit = () =>
+    change({ state: { newValue: structuredClone({ ...state, revision: ++state.revision }) } }, 'local')
+  Object.assign(w, {
+    chrome: {
+      runtime: { getManifest: () => manifest },
+      storage: {
+        local: { get: async () => ({ state: structuredClone(state) }) },
+        onChanged: { addListener: (fn: typeof change) => (change = fn) }
+      }
+    }
+  })
+  const visibility = (v: string) => {
+    Object.defineProperty(w.document, 'visibilityState', { value: v, configurable: true })
+    Object.defineProperty(w.document, 'hidden', { value: v === 'hidden', configurable: true })
+    w.document.dispatchEvent(new w.Event('visibilitychange'))
+  }
+  w.eval(readFileSync('dist/panel.js', 'utf8'))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  const id = (name: string) => w.document.getElementById(name)!
+  assert.equal(id('checks').textContent, '1')
+  visibility('hidden')
+  for (let i = 2; i <= 101; i++) {
+    job.checks = i
+    emit()
+  }
+  assert.equal(id('checks').textContent, '1')
+  assert.equal(id('rows').childElementCount, 0)
+  visibility('visible')
+  assert.equal(id('checks').textContent, '101')
+  visibility('hidden')
+  job.phase = 'PAUSED'
+  emit()
+  assert.equal(id('phase').textContent, '已暂停')
+  assert.equal(id('start').hidden, false)
+})

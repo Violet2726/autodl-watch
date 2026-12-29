@@ -54,8 +54,8 @@ $include = [ordered]@{
     'src\content' = 'actions.ts catalog.ts confirmation.ts dom.ts index.ts watch.ts'
     'src\panel' = 'index.ts panel.css panel.html sync.ts'
     'tests' = 'catalog.test.ts confirmation.test.ts fixture.ts navigation.test.ts panel.test.ts safety.test.ts watch.test.ts worker.test.ts workflow.test.ts'
-    'scripts' = 'build.mjs edge-check.mjs edge-smoke.mjs release.ps1 verify.mjs'
-    'docs' = 'architecture.md audit.md maintenance.md preview.png research.md test-report.md user-guide.md'
+    'scripts' = 'build.mjs edge-check.mjs edge-smoke.mjs measure.mjs release.ps1 report.mjs sample.py verify.mjs'
+    'docs' = 'architecture.md audit.md maintenance.md metrics.md preview.png research.md samples.json.gz test-report.md user-guide.md'
 }
 foreach ($dir in $include.Keys) {
     $expected = $include[$dir].Split(' ')
@@ -76,7 +76,9 @@ try {
     Write-VerifiedArchive $root $files 'source'
     node.exe scripts/edge-smoke.mjs $stage
     if ($LASTEXITCODE -ne 0) { throw 'Edge smoke test failed' }
-    node.exe --import tsx scripts/edge-check.mjs (Join-Path $stage 'edge') 3 --order
+    node.exe --import tsx scripts/edge-check.mjs (Join-Path $stage 'edge') --refresh
+    if ($LASTEXITCODE -ne 0) { throw 'Edge refresh test failed' }
+    node.exe --import tsx scripts/edge-check.mjs (Join-Path $stage 'edge') 3 --order 10 --tail
     if ($LASTEXITCODE -ne 0) { throw 'Edge workflow test failed' }
     foreach ($file in Get-ChildItem -LiteralPath $stage -File -Filter '*.zip') {
         Copy-Item -LiteralPath $file.FullName -Destination $release.FullName -Force

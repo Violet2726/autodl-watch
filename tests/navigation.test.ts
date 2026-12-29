@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { install, listMarkup, plan, source } from './fixture'
 import { execute } from '../src/content/actions'
-import { account } from '../src/content/dom'
+import { account, sourceDisk } from '../src/content/dom'
 
 function mockMenu(quota: number, sparse = false) {
   const html = listMarkup.replace(
@@ -137,7 +137,13 @@ test('旧选机文档即使一直加载也能安全预检，验证或来源变�
   mask.getBoundingClientRect = () => new w.DOMRect(0, 0, 100, 80)
   document.body.append(mask)
   const ctrl = new AbortController()
-  const check = { op: 'reloadCheck' as const, account: key, sourceId: source.id, plan, until: Date.now() + 80000 }
+  const check = {
+    op: 'reloadCheck' as const,
+    account: key,
+    sourceId: source.id,
+    plan,
+    until: Date.now() + 80000
+  }
   await assert.rejects(execute(check, ctrl.signal), /未加载完成/)
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 30000 })
   const next = await execute(check, ctrl.signal)
@@ -145,4 +151,81 @@ test('旧选机文档即使一直加载也能安全预检，验证或来源变�
   await assert.rejects(execute({ ...check, sourceId: 'wrong' }, ctrl.signal), /变化/)
   document.body.insertAdjacentHTML('beforeend', '<div role="alert">需要验证</div>')
   await assert.rejects(execute(check, ctrl.signal), /验证/)
+})
+
+test('官网源数据盘的 SSD 标记与异步零占位均可核实，免费与付费容量相加', async (t) => {
+  for (const [value, total, delayed] of [
+    ['免费:50GB SSD\u00a0\u00a0付费:0GB', 50, false],
+    ['免费:50GB \u00a0\u00a0付费:0GB', 50, true],
+    ['免费:50GB SSD\u00a0\u00a0付费:12GB', 62, true]
+  ] as const) {
+    const w = install(listMarkup, '/console/instance/list')
+    t.after(() => w.close())
+    const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
+    const details = document.getElementById(button.getAttribute('ariadescribedby')!)!
+    const field = details.querySelector('.harDisk div:last-child span:not(.label)')!
+    let opens = 0
+    button.onmouseenter = () => {
+      opens++
+      details.hidden = false
+      field.textContent = delayed ? '免费:0GB  付费:0GB' : value
+      if (delayed)
+        setTimeout(() => {
+          field.textContent = value
+        }, 130)
+    }
+    button.onmouseleave = () => (details.hidden = true)
+    const p = await execute({ op: 'scan', diskFor: source.id }, new AbortController().signal)
+    assert.ok(p.kind === 'list' && p.sources[0].diskGB === total)
+    assert.equal(opens, 1)
+    assert.equal(details.hidden, true)
+  }
+})
+
+test('占位和不完整的容量不能授权复制，拒绝多余字段、畸形数字和无关的浮层', (t) => {
+  const w = install(listMarkup, '/console/instance/list')
+  t.after(() => w.close())
+  const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
+  const details = document.getElementById(button.getAttribute('ariadescribedby')!)!
+  const field = details.querySelector('.harDisk div:last-child span:not(.label)')!
+  assert.equal(sourceDisk(button), undefined)
+  details.hidden = false
+  for (const placeholder of ['', '免费:0GB  付费:0GB']) {
+    field.textContent = placeholder
+    assert.equal(sourceDisk(button), undefined)
+  }
+  for (const invalid of [
+    '免费:50GB SSD',
+    '免费:5 0GB SSD 付费:0GB',
+    '免费:50GB SSD 付费:0GB 付费:1GB',
+    '免费:50GB SSD 付费:0GB/日',
+    '免费:50GB SSD 付费:-1GB',
+    '免费:9007199254740991GB 付费:1GB',
+    '数据盘可扩容：1313 GB'
+  ]) {
+    field.textContent = invalid
+    assert.throws(() => sourceDisk(button), /源数据盘/)
+  }
+})
+
+test('源盘占位不消失时超时退出，不能把零当真或点击其他控件', async (t) => {
+  const w = install(listMarkup, '/console/instance/list')
+  t.after(() => w.close())
+  const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
+  const popup = document.getElementById(button.getAttribute('ariadescribedby')!)!
+  popup.querySelector('.harDisk div:last-child span:not(.label)')!.textContent = '免费:0GB 付费:0GB'
+  let clicks = 0
+  button.onmouseenter = () => {
+    popup.hidden = false
+  }
+  button.onmouseleave = () => {
+    popup.hidden = true
+  }
+  document.addEventListener('click', () => clicks++)
+  await assert.rejects(
+    execute({ op: 'scan', diskFor: source.id }, new AbortController().signal),
+    /未返回有效容量/
+  )
+  assert.equal(clicks, 0)
+  assert.ok(popup.hidden)
 })

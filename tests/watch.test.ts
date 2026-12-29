@@ -1,18 +1,31 @@
 import test from 'node:test'
+import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 import { account, readClone } from '../src/content/dom'
 import { observeInventory } from '../src/content/watch'
-import { inventoryKey } from '../src/domain'
+import { sameRow } from '../src/filters'
 import { install, source, plan } from './fixture'
 import { defaults } from '../src/domain'
-const current = () => inventoryKey(readClone('fixture').hosts)
+function guard() {
+  return {
+    account: createHash('sha256').update('fixture').digest('hex'),
+    sourceId: source.id,
+    plan,
+    diskGB: 20,
+    until: Date.now() + 60000
+  }
+}
+function noStock() {
+  document.querySelector('.machine-table tbody tr')!.children[3].textContent = '0 / 4'
+  return guard()
+}
 const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve))
 
 test('小数秒按毫秒调度，0.3 秒在第 300 毫秒到期', (t) => {
   const w = install()
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 })
   let due = 0
-  const stop = observeInventory(current(), () => assert.fail(), {
+  const stop = observeInventory(noStock(), () => assert.fail(), {
     due: Date.now() + 0.3 * 1000,
     run: () => due++
   })
@@ -30,7 +43,7 @@ test('默认间隔 1 秒，仅发送一次到期信号，延迟唤醒也不补�
   const w = install()
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 })
   let due = 0
-  const stop = observeInventory(current(), () => assert.fail('表格未变化'), {
+  const stop = observeInventory(noStock(), () => assert.fail('表格未变化'), {
     due: Date.now() + defaults.interval * 1000,
     run: () => due++
   })
@@ -48,10 +61,10 @@ test('库存变化和停止都会取消当前计时，不重复触发', async (t
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 })
   let due = 0,
     changed = 0
-  const arm = () => observeInventory(current(), () => changed++, { due: Date.now() + 1000, run: () => due++ })
+  const arm = () => observeInventory(noStock(), () => changed++, { due: Date.now() + 1000, run: () => due++ })
   const stop = arm()
   t.mock.timers.tick(500)
-  document.querySelector('.machine-table tbody tr')!.children[3].textContent = '1 / 4'
+  document.querySelector('.machine-table tbody tr')!.children[3].textContent = '2 / 4'
   await flush()
   assert.equal(changed, 1)
   stop()
@@ -65,13 +78,15 @@ test('库存变化和停止都会取消当前计时，不重复触发', async (t
 test('库存变化在下一轮微任务唤醒，不轮询，不受同批多次更新影响', async () => {
   const w = install()
   let wakes = 0
-  const stop = observeInventory(current(), () => wakes++)
+  const stop = observeInventory(noStock(), () => wakes++)
   const cell = document.querySelector('.machine-table tbody tr')!.children[3]
-  cell.textContent = '2 / 4'
+  cell.textContent = '0 / 4'
   await flush()
   assert.equal(wakes, 0)
-  cell.textContent = '0 / 4'
   cell.textContent = '1 / 4'
+  await flush()
+  assert.equal(wakes, 0)
+  cell.textContent = '2 / 4'
   await flush()
   assert.equal(wakes, 1)
   cell.textContent = '2 / 4'
@@ -83,8 +98,8 @@ test('库存变化在下一轮微任务唤醒，不轮询，不受同批多次�
 test('并发更新早于注册，监听启动时仍可捕获', () => {
   const w = install()
   let signals = 0
-  const before = current()
-  document.querySelector<HTMLInputElement>('.machine-table input')!.disabled = true
+  const before = noStock()
+  document.querySelector('.machine-table tbody tr')!.children[3].textContent = '2 / 4'
   observeInventory(before, () => signals++)()
   assert.equal(signals, 1)
   w.close()
@@ -92,17 +107,17 @@ test('并发更新早于注册，监听启动时仍可捕获', () => {
 test('重建表格后能检测新行，停止后无动作', async () => {
   const w = install()
   let signals = 0
-  const stop = observeInventory(current(), () => signals++)
+  const stop = observeInventory(noStock(), () => signals++)
   const row = document.querySelector('.machine-table tbody tr')!
   const copy = row.cloneNode(true) as HTMLElement
   row.replaceWith(copy)
   await flush()
   assert.equal(signals, 0)
-  copy.children[3].textContent = '1 / 4'
+  copy.children[3].textContent = '2 / 4'
   await flush()
   assert.equal(signals, 1)
   stop()
-  const cancel = observeInventory(current(), () => signals++)
+  const cancel = observeInventory(noStock(), () => signals++)
   cancel()
   copy.children[3].textContent = '3 / 4'
   await flush()
@@ -112,7 +127,7 @@ test('重建表格后能检测新行，停止后无动作', async () => {
 test('仅样式或不相关区域变化不唤醒，未知弹窗触发复核', async () => {
   const w = install()
   let signals = 0
-  const stop = observeInventory(current(), () => signals++)
+  const stop = observeInventory(noStock(), () => signals++)
   document.querySelector('.machine-table tbody tr')!.className = 'hover'
   document.body.append(document.createElement('aside'))
   await flush()
@@ -127,8 +142,8 @@ test('存储重排字段及扫描时间变化不触发额外复查', () => {
   const w = install()
   const [h] = readClone('fixture').hosts
   const reordered = { ...Object.fromEntries(Object.entries(h).reverse()), at: h.at + 8000 } as typeof h
-  assert.equal(inventoryKey([h]), inventoryKey([reordered]))
-  assert.notEqual(inventoryKey([h]), inventoryKey([{ ...h, free: 0 }]))
+  assert.ok(sameRow(h, reordered))
+  assert.ok(!sameRow(h, { ...h, free: 0 }))
   w.close()
 })
 
@@ -144,9 +159,9 @@ test('库存直接变动仅唤醒后台重新读取，不在监听回调内反�
       return this.textContent
     }
   })
-  const stop = observeInventory(current(), () => wakes++)
+  const stop = observeInventory(noStock(), () => wakes++)
   const initial = reads
-  assert.ok(initial > 0)
+  assert.equal(initial, 0)
   document.querySelector('.machine-table tbody tr')!.children[3].textContent = '3 / 4'
   await flush()
   assert.equal(wakes, 1)
@@ -158,7 +173,7 @@ test('账号或路由改变即使库存未变也通知后台复查且不重复�
     const w = install()
     t.after(() => w.close())
     let calls = 0
-    const stop = observeInventory(current(), () => calls++)
+    const stop = observeInventory(noStock(), () => calls++)
     if (kind === 'account') document.querySelector('.user-info span')!.textContent = 'another'
     else w.dispatchEvent(new w.Event('popstate'))
     await flush()
@@ -172,7 +187,7 @@ test('手动切换筛选时即使表格还是旧行也要重新核对，停止�
   const w = install()
   t.after(() => w.close())
   let calls = 0
-  const stop = observeInventory(current(), () => calls++)
+  const stop = observeInventory(noStock(), () => calls++)
   const option = document.querySelector<HTMLInputElement>('.filter-item input[type=checkbox]')!
   option.click()
   await flush()
@@ -190,7 +205,7 @@ test('库存过期后仍检查账号、来源、弹窗和网络，终止监听�
     t.after(() => w.close())
     const guard = { account: await account(), sourceId: source.id, plan, until: Date.now() + 60000 }
     let signals = 0
-    const stop = observeInventory('[]', () => signals++, undefined, guard)
+    const stop = observeInventory(guard, () => signals++)
     await flush()
     assert.equal(signals, 0)
     document.querySelector('tbody tr')!.children[3].textContent = '3 / 4'
@@ -207,4 +222,61 @@ test('库存过期后仍检查账号、来源、弹窗和网络，终止监听�
     w.dispatchEvent(new w.Event('offline'))
     assert.equal(signals, 1)
   }
+})
+
+test('40 批不足量变化不唤醒，不推迟首次有效库存；同一批中的安全提示仍优先', async (t) => {
+  for (const alert of [false, true]) {
+    const w = install()
+    t.after(() => w.close())
+    let wakes = 0
+    const stop = observeInventory(noStock(), () => wakes++)
+    const cell = document.querySelector('tbody tr')!.children[3]
+    for (let i = 0; i < 40; i++) {
+      cell.textContent = (i % 2) + ' / 4'
+      await flush()
+    }
+    assert.equal(wakes, 0)
+    cell.textContent = alert ? '0 / 4' : '2 / 4'
+    if (alert) document.body.insertAdjacentHTML('beforeend', '<div aria-live="assertive">访问频繁</div>')
+    await flush()
+    assert.equal(wakes, 1)
+    stop()
+  }
+})
+
+test('仅控件解禁、报价补齐或整表替换也能发现可核价主机', async (t) => {
+  for (const change of ['disabled', 'price', 'replace']) {
+    const w = install()
+    t.after(() => w.close())
+    const label = document.querySelector('tbody label')!
+    const price = document.querySelector('.price span')!
+    const table = document.querySelector('tbody')!
+    const copy = table.cloneNode(true)
+    if (change === 'disabled') label.className = 'is-disabled'
+    else if (change === 'price') price.textContent = '--'
+    else table.replaceChildren()
+    let wakes = 0
+    const stop = observeInventory(guard(), () => wakes++)
+    assert.equal(wakes, 0)
+    if (change === 'disabled') label.className = ''
+    else if (change === 'price') price.textContent = '￥999.98'
+    else table.replaceWith(copy)
+    await flush()
+    assert.equal(wakes, 1, change)
+    stop()
+  }
+})
+
+test('仅划线样式解除也要重新检查单价', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  const price = document.querySelector<HTMLElement>('.price')!
+  price.style.textDecorationLine = 'line-through'
+  let wakes = 0
+  const stop = observeInventory(guard(), () => wakes++)
+  assert.equal(wakes, 0)
+  price.style.textDecorationLine = 'none'
+  await flush()
+  assert.equal(wakes, 1)
+  stop()
 })

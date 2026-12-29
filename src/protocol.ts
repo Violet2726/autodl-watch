@@ -64,7 +64,87 @@ function host(v: unknown): v is Host {
   )
 }
 function rows<T extends { id: string }>(v: unknown, isRow: (r: unknown) => r is T): v is T[] {
-  return Array.isArray(v) && v.length <= 2000 && v.every(isRow) && new Set(v.map((x) => x.id)).size === v.length
+  return (
+    Array.isArray(v) && v.length <= 2000 && v.every(isRow) && new Set(v.map((x) => x.id)).size === v.length
+  )
+}
+// 批量传输和保存监控快照时只写值，单行交易证据保留具名字段。
+// 每行保留原时间、地区和计费信息；解码后仍走同一套完整类型和跨字段检查。
+export function batch<T extends { hosts: Host[] }>(value: T) {
+  if (value.hosts.length < 2) return value
+  return {
+    ...value,
+    hosts: value.hosts.map((h) => [
+      h.id,
+      h.gpu,
+      h.vram,
+      h.free,
+      h.total,
+      h.enabled,
+      h.selected,
+      h.region,
+      h.billing,
+      h.cpu,
+      h.memory,
+      h.cpuModel,
+      h.disk,
+      h.expand,
+      h.driver,
+      h.cuda,
+      h.cents,
+      h.at
+    ])
+  }
+}
+function hostList(value: unknown): value is Host[] {
+  if (!Array.isArray(value) || value.length > 2000) return false
+  if (Array.isArray(value[0])) {
+    for (let i = 0; i < value.length; i++) {
+      const row: unknown = value[i]
+      if (!Array.isArray(row) || row.length !== 18) return false
+      const [
+        id,
+        gpu,
+        vram,
+        free,
+        total,
+        enabled,
+        selected,
+        region,
+        billing,
+        cpu,
+        memory,
+        cpuModel,
+        disk,
+        expand,
+        driver,
+        cuda,
+        cents,
+        at
+      ] = row
+      value[i] = {
+        id,
+        gpu,
+        vram,
+        free,
+        total,
+        enabled,
+        selected,
+        region,
+        billing,
+        cpu,
+        memory,
+        cpuModel,
+        disk,
+        expand,
+        driver,
+        cuda,
+        cents,
+        at
+      } satisfies Host
+    }
+  }
+  return rows(value, host)
 }
 export function catalog(v: unknown): v is Catalog {
   return (
@@ -100,14 +180,15 @@ export function page(v: unknown): v is Page {
         v.counts.every((n) => int(n, 1, 64)))) &&
     names(v.models) &&
     v.models.every((x) => v.choices.includes(x)) &&
-    rows(v.hosts, host) &&
+    hostList(v.hosts) &&
     v.hosts.every((h) => h.billing === v.billing && h.region === v.region && h.at <= v.at) &&
     v.hosts.filter((h) => h.selected).length <= 1
   )
 }
 // 任务记录以这些字段为准。授权凭据原样留作订单证据，不从它反推任务参数。
 function jobFields(v: unknown): v is Job {
-  if (!object(v) || !int(v.started, 1) || !int(v.until, v.started + 1) || !Array.isArray(v.baseline)) return false
+  if (!object(v) || !int(v.started, 1) || !int(v.until, v.started + 1) || !Array.isArray(v.baseline))
+    return false
   const a = v.authorization,
     result = v.result
   const fields = {
@@ -137,7 +218,7 @@ function jobFields(v: unknown): v is Job {
       v.baseline.every(id) &&
       new Set(v.baseline).size === v.baseline.length,
     baselineComplete: typeof v.baselineComplete === 'boolean',
-    hosts: rows(v.hosts, host),
+    hosts: hostList(v.hosts),
     picked: v.picked === undefined || host(v.picked),
     attempted: v.attempted === undefined || int(v.attempted, v.started, v.until - 1),
     result:
@@ -163,7 +244,8 @@ function storedJob(j: unknown): j is Job {
   const { phase, source, plan, picked, attempted, mode, authorization } = j
   const paid = mode === 'once'
   const recorded = phase === 'RECORDED'
-  const transaction = phase === 'CONFIRMING' || phase === 'VERIFYING' || phase === 'REJECTED' || (paid && recorded)
+  const transaction =
+    phase === 'CONFIRMING' || phase === 'VERIFYING' || phase === 'REJECTED' || (paid && recorded)
   if (
     source.region !== plan.region ||
     source.status !== '已关机' ||
@@ -185,7 +267,9 @@ function storedJob(j: unknown): j is Job {
         j.until !== authorization.issued + plan.minutes * 60000 ||
         j.started - authorization.issued > 30000)) ||
     j.hosts.filter((x) => x.selected).length > 1 ||
-    !j.hosts.every((h) => h.billing === plan.billing && h.region === plan.region && plan.models.includes(h.gpu))
+    !j.hosts.every(
+      (h) => h.billing === plan.billing && h.region === plan.region && plan.models.includes(h.gpu)
+    )
   )
     return false
   // 存档是核对证据。可执行授权仅由工作流在启动、恢复与提交时核实。
@@ -201,7 +285,10 @@ function storedJob(j: unknown): j is Job {
       !j.checks
     )
       return false
-    if (hourly(picked, plan.count) === null || reasons(picked, plan, attempted ?? picked.at, source.diskGB).length)
+    if (
+      hourly(picked, plan.count) === null ||
+      reasons(picked, plan, attempted ?? picked.at, source.diskGB).length
+    )
       return false
   }
   return !attempted || attempted >= j.last
@@ -270,22 +357,30 @@ export function command(v: unknown): asserts v is Command {
   const error = '网页指令不完整，已拒绝'
   check(object(v), error)
   if (v.op === 'scan') {
-    check(v.diskFor === undefined || id(v.diskFor), error)
+    check(
+      (v.diskFor === undefined || id(v.diskFor)) &&
+        (v.contextOnly === undefined || (v.contextOnly === true && v.diskFor === undefined)),
+      error
+    )
     return
   }
   if (v.op === 'scanReady') return
   check(account(v.account) && id(v.sourceId) && int(v.until, 1) && v.plan, error)
   validate(v.plan)
-  if (v.op === 'configure') {
+  if (v.op === 'configure' || v.op === 'inspect' || v.op === 'reloadCheck') {
     check(v.diskGB === undefined || int(v.diskGB, 1), error)
     return
   }
-  if (v.op === 'enter' || v.op === 'inspect' || v.op === 'reloadCheck') return
+  if (v.op === 'enter') return
   check(
     nonempty(v.documentKey, 64) &&
       host(v.expected) &&
       ((v.op === 'select' && (v.taskId === undefined || nonempty(v.taskId))) ||
-        (v.op === 'confirmOnce' && nonempty(v.taskId) && v.expected.selected && v.prompt === CREATE_PROMPT)),
+        (v.op === 'confirmOnce' &&
+          int(v.sourceUntil, 1) &&
+          nonempty(v.taskId) &&
+          v.expected.selected &&
+          v.prompt === CREATE_PROMPT)),
     error
   )
 }

@@ -50,6 +50,13 @@ export function hourly(h: Host, count: number) {
 }
 export const validModel = (x: unknown): x is string =>
   typeof x === 'string' && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>,，、]/u.test(x)
+export const MAX_MODELS = 8
+// 限制目标数和需取消的旧选项，替换一个型号可能要两次点击。
+export function modelChanges(current: string[], target: string[]) {
+  const remove = current.filter((x) => !target.includes(x))
+  check(remove.length <= MAX_MODELS, '请先在网页缩小型号范围，最多自动取消 8 个旧型号', '配置')
+  return [...target.filter((x) => !current.includes(x)), ...remove]
+}
 export function validate(input: unknown): Plan {
   check(input && typeof input === 'object' && !Array.isArray(input), '配置格式不正确', '配置')
   const p = input as Plan
@@ -67,12 +74,17 @@ export function validate(input: unknown): Plan {
   }
   valid(p.billing === '按量计费' && typeof p.copy === 'boolean' && typeof p.extraPage === 'boolean')
   valid(
-    typeof p.region === 'string' && p.region.trim() === p.region && /^[\p{L}\d][\p{L}\d -]{0,31}$/u.test(p.region),
+    typeof p.region === 'string' &&
+      p.region.trim() === p.region &&
+      /^[\p{L}\d][\p{L}\d -]{0,31}$/u.test(p.region),
     '请读取源实例所在地区'
   )
   for (const v of [p.cuda, p.driver])
     valid(typeof v === 'string' && (!v || /^\d{1,4}(\.\d{1,4}){0,3}$/.test(v)), '版本号格式有误')
-  valid(Array.isArray(p.models) && p.models.length >= 1 && p.models.length <= 8, '请填写 1 至 8 种 GPU 型号')
+  valid(
+    Array.isArray(p.models) && p.models.length >= 1 && p.models.length <= MAX_MODELS,
+    '请填写 1 至 8 种 GPU 型号'
+  )
   valid(p.models.every(validModel), '请按网页型号填写，多个型号用逗号分隔')
   valid(new Set(p.models).size === p.models.length, '请去掉重复型号')
   return p
@@ -141,6 +153,13 @@ export function reasons(h: Host, p: Plan, now: number, sourceDiskGB?: number): s
   if (!/^[A-Za-z0-9-]+机$/.test(h.id)) r.push('主机编号未知')
   return r
 }
+// 热路径先排除空闲不足和禁用行。详细诊断只在需要显示或可能命中时计算。
+export function matches(h: Host, p: Plan, now: number, diskGB?: number) {
+  return h.enabled && h.free >= p.count && !reasons(h, p, now, diskGB).length
+}
+export function quotable(h: Host, p: Plan, now: number, diskGB?: number) {
+  return matches(h, p, now, diskGB) && hourly(h, p.count) !== null
+}
 export function sameMachine(a: Host, b: Host) {
   return (
     a.id === b.id &&
@@ -159,6 +178,9 @@ export function sameMachine(a: Host, b: Host) {
   )
 }
 export const sameOffer = (a: Host, b: Host) => sameMachine(a, b) && a.cents === b.cents
+// 仅用于展示去重，不参与时效、库存或交易核实。
+export const sameRow = (a: Host, b: Host) =>
+  a.free === b.free && a.enabled === b.enabled && a.selected === b.selected && sameOffer(a, b)
 export function verifyQuote(
   h: Host,
   p: Plan,

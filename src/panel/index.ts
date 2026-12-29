@@ -10,7 +10,7 @@ import {
   defaults,
   formatMoney,
   formatTime,
-  inventoryKey,
+  type Host,
   type RunSettings,
   type State,
   type Mode,
@@ -18,7 +18,18 @@ import {
   type Plan,
   type Job
 } from '../domain'
-import { reasons, presets, validate, FRESH, runSettings, hourly } from '../filters'
+import {
+  matches,
+  sameRow,
+  modelChanges,
+  MAX_MODELS,
+  reasons,
+  presets,
+  validate,
+  FRESH,
+  runSettings,
+  hourly
+} from '../filters'
 import { scope } from '../authorization'
 import { reviewEvidence } from '../workflow'
 import { modelSuggestions } from '../catalog'
@@ -78,7 +89,8 @@ let modelEdits = false,
   lastAccount = '',
   lastSource = ''
 function notice(message = '') {
-  if (storageInvalid) message = '本地记录无法核实，已禁止启动。请保留扩展数据，核对官网订单，检查存储后重开侧栏。'
+  if (storageInvalid)
+    message = '本地记录无法核实，已禁止启动。请保留扩展数据，核对官网订单，检查存储后重开侧栏。'
   const id = $<HTMLDialogElement>('plans').open ? 'planError' : 'notice'
   write(id, message)
   visible(id, !!message)
@@ -94,7 +106,7 @@ async function send(op: string, data?: unknown, job = s.job?.id) {
       revision: s.revision
     })
     if (!r?.ok) throw new Error(r?.message || '后台未响应')
-    return true
+    return r as { retry?: boolean }
   } catch (e) {
     notice(
       e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
@@ -147,7 +159,10 @@ function updateSource(reset = false) {
   const region = pick?.region || clone?.region
   write('region', region || '')
   $('region').title = '跟随源实例，仅支持同地区克隆'
-  write('sourceState', pick?.status || (clone ? '克隆页' : !page ? '未连接' : hasSources ? '待选择' : '列表为空'))
+  write(
+    'sourceState',
+    pick?.status || (clone ? '克隆页' : !page ? '未连接' : hasSources ? '待选择' : '列表为空')
+  )
   $('sourceState').classList.toggle('ok', off || !!clone)
   write(
     'identity',
@@ -190,7 +205,7 @@ function drawModels() {
         b.onclick = () => {
           const values = split(val('models'))
           const selected = values.includes(name)
-          if (!selected && values.length >= 8) return notice('最多选择 8 种型号，请先取消一个')
+          if (!selected && values.length >= MAX_MODELS) return notice('最多选择 8 种型号，请先取消一个')
           input('models').value = (selected ? values.filter((x) => x !== name) : [...values, name]).join(', ')
           input('models').dispatchEvent(new Event('input', { bubbles: true }))
         }
@@ -213,7 +228,10 @@ function binding() {
     box.add(new Option('请选择源实例（' + page.sources.length + '）', ''))
     for (const item of page.sources)
       box.add(
-        new Option((item.name || item.gpu) + ' · ' + item.machine + ' · ' + item.status + ' · ' + item.id, item.id)
+        new Option(
+          (item.name || item.gpu) + ' · ' + item.machine + ' · ' + item.status + ' · ' + item.id,
+          item.id
+        )
       )
     if (page.sources.some((x) => x.id === before)) box.value = before
     else if (!before && (!lastAccount || page.account === lastAccount)) {
@@ -269,10 +287,12 @@ function draft(): Plan | string {
   try {
     const plan = fromForm()
     if (p.kind === 'clone') {
+      modelChanges(p.models, plan.models)
       const missing = plan.models.filter((x) => !p.choices.includes(x))
       if (missing.length) return '本页未提供 ' + missing.join('、') + '，请使用页面型号'
       if (p.counts && !p.counts.length) return '官网暂无可选卡数，请检查网页并重新读取'
-      if (p.counts && !p.counts.includes(plan.count)) return '单机可选卡数为 ' + p.counts.join('、') + '，请调整'
+      if (p.counts && !p.counts.includes(plan.count))
+        return '单机可选卡数为 ' + p.counts.join('、') + '，请调整'
     }
     return plan
   } catch (error) {
@@ -376,7 +396,8 @@ function drawControls() {
   )
   for (const b of document.querySelectorAll<HTMLButtonElement>('[data-mode]')) {
     b.classList.toggle('active', b.dataset.mode === mode)
-    b.setAttribute('aria-pressed', String(b.dataset.mode === mode))
+    const pressed = String(b.dataset.mode === mode)
+    if (b.getAttribute('aria-pressed') !== pressed) b.setAttribute('aria-pressed', pressed)
   }
   const job = s.job
   const shown = job?.mode ?? mode
@@ -396,7 +417,9 @@ function drawControls() {
 }
 function elapsed(ms: number) {
   const n = Math.max(0, Math.floor(ms / 1000))
-  return [Math.floor(n / 3600), Math.floor(n / 60) % 60, n % 60].map((x) => String(x).padStart(2, '0')).join(':')
+  return [Math.floor(n / 3600), Math.floor(n / 60) % 60, n % 60]
+    .map((x) => String(x).padStart(2, '0'))
+    .join(':')
 }
 let clock: ReturnType<typeof setTimeout> | undefined
 function timing() {
@@ -421,11 +444,14 @@ function timing() {
       '最近读取 ' +
         formatTime(j.last) +
         (busy(j) && j.next ? (due ? ' · ' + due + ' 秒后' + next : ' · 正在' + next) : '') +
-        (j.last && (!busy(j) || now < j.last || now - (j.hosts[0]?.at ?? j.last) > FRESH) ? ' · 历史快照' : '')
+        (j.last && (!busy(j) || now < j.last || now - (j.hosts[0]?.at ?? j.last) > FRESH)
+          ? ' · 历史快照'
+          : '')
     )
   }
 }
 let displayedRows = ''
+let rendered = new Map<string, { host: Host; card: HTMLElement }>()
 let snapshotExpiry: ReturnType<typeof setTimeout> | undefined
 function renderRows() {
   clearTimeout(snapshotExpiry)
@@ -483,13 +509,18 @@ function renderRows() {
         ? '本轮未读到主机行。'
         : '读取克隆选机页后，这里会显示已加载的主机。'
   const diskGB = useJob ? j.source.diskGB : undefined
-  const key = JSON.stringify([inventoryKey(rows), plan, diskGB, input('only').checked, historical, empty])
-  if (displayedRows === key) return
-  displayedRows = key
-  box.replaceChildren()
-  const list = rows.map((h) => ({ h, r: plan ? reasons(h, plan, h.at, diskGB) : ['未设置条件'] }))
-  for (const { h, r } of list) {
-    if (r.length && input('only').checked) continue
+  const only = input('only').checked
+  const key = JSON.stringify([plan, diskGB, historical, only, empty])
+  const next: typeof rendered = new Map()
+  for (const h of rows) {
+    const previous = displayedRows === key && rendered.get(h.id)
+    if (previous && sameRow(previous.host, h)) {
+      next.set(h.id, previous)
+      continue
+    }
+    if (only && (!plan || !matches(h, plan, h.at, diskGB))) continue
+    const r = only ? [] : plan ? reasons(h, plan, h.at, diskGB) : ['未设置条件']
+    const diskUnknown = plan?.copy && diskGB === undefined
     const unpriced = hourly(h, plan?.count ?? 1) === null
     const div = element('div', '', 'card'),
       head = element('div', '', 'row')
@@ -497,8 +528,16 @@ function renderRows() {
       element('b', h.id + ' · ' + h.gpu),
       element(
         'span',
-        r.length ? '未匹配' : historical ? '当时匹配' : unpriced ? '待核价' : '候选',
-        'tag ' + (r.length || historical || unpriced ? '' : 'ok')
+        r.length
+          ? '未匹配'
+          : historical
+            ? '当时匹配'
+            : diskUnknown
+              ? '待核源盘'
+              : unpriced
+                ? '待核价'
+                : '库存匹配',
+        'tag ' + (r.length || historical || unpriced || diskUnknown ? '' : 'ok')
       )
     )
     div.append(
@@ -523,9 +562,35 @@ function renderRows() {
       element('p', h.cpuModel + ' · 驱动 ' + (h.driver || '—') + ' · CUDA ' + (h.cuda || '—'))
     )
     if (r.length) div.append(element('div', r.join(' · '), 'bad'))
-    box.append(div)
+    if (!r.length && (diskUnknown || unpriced))
+      div.append(
+        element(
+          'div',
+          [diskUnknown ? '尚未核实源盘容量' : '', unpriced ? '单卡报价待核实' : '']
+            .filter(Boolean)
+            .join(' · '),
+          'bad'
+        )
+      )
+    next.set(h.id, { host: h, card: div })
   }
-  if (!box.children.length) box.append(element('div', empty, 'empty'))
+  // 仅主机顺序或显示条件变化时整批挂载；原位置只替换有变化的卡片。
+  if (
+    displayedRows !== key ||
+    rendered.size !== next.size ||
+    !Array.from(next.keys()).every((id, i) => rendered.get(id)?.card === box.children[i])
+  ) {
+    box.replaceChildren(
+      ...(next.size ? Array.from(next.values(), (x) => x.card) : [element('div', empty, 'empty')])
+    )
+  } else {
+    for (const [id, { card }] of next) {
+      const old = rendered.get(id)!.card
+      if (old !== card) old.replaceWith(card)
+    }
+  }
+  displayedRows = key
+  rendered = next
 }
 function logEntries() {
   const level = val('level')
@@ -553,7 +618,13 @@ function logText() {
   return logEntries()
     .map(
       (e) =>
-        new Date(e.time).toLocaleString('zh-CN') + ' [' + e.level + '/' + e.kind + '] ' + diagnostic(e.message)
+        new Date(e.time).toLocaleString('zh-CN') +
+        ' [' +
+        e.level +
+        '/' +
+        e.kind +
+        '] ' +
+        diagnostic(e.message)
     )
     .join('\n')
 }
@@ -583,7 +654,7 @@ function picked(j?: Job) {
       j.plan.count +
       ' · ' +
       j.plan.region +
-      '\n网页整机报价 ' +
+      (order ? '\n上次核实的整机报价 ' : '\n网页整机报价 ') +
       formatMoney(total) +
       '/时 · 无额外日费'
   )
@@ -625,6 +696,17 @@ function picked(j?: Job) {
 function render(state: State) {
   if (closed || storageInvalid || state.revision < s.revision) return
   const previous = s.job
+  // 同一监控任务的静默轮次仅接收最新状态。仍立即处理暂停、结束和订单等转换。
+  if (
+    document.visibilityState === 'hidden' &&
+    !pending &&
+    previous?.phase === 'MONITORING' &&
+    state.job?.phase === 'MONITORING' &&
+    previous.id === state.job.id
+  ) {
+    s = state
+    return
+  }
   const prev = val('presets')
   const previousPreset = prev && s.presets.find((x) => x.name === prev)
   s = state
@@ -707,14 +789,21 @@ function render(state: State) {
   visible('controls', j?.phase !== 'CONFIRMING' && (!editable || !$('task').hidden))
   disable('forget', lock || !!s.pendingOrder)
   $('forget').title = lock || s.pendingOrder ? '请先结束当前任务并核对所有订单' : '保留方案和运行设置'
-  $('task').dataset.status = history
+  const status = history
     ? 'history'
     : unresolved(j) || j?.phase === 'PAUSED' || j?.phase === 'BACKOFF' || j?.phase === 'LOGIN_REQUIRED'
       ? 'warning'
       : 'live'
+  if ($('task').dataset.status !== status) $('task').dataset.status = status
   const tab = !editable && j ? j.tab : s.bind?.tab
   const connected = editable ? !!page : j?.phase !== 'LOGIN_REQUIRED' && j!.tab >= 0 && j!.listTab >= 0
-  const label = editable ? (page?.kind === 'list' ? '实例列表' : '克隆选机') : j?.checks ? '受控选机页' : '任务页'
+  const label = editable
+    ? page?.kind === 'list'
+      ? '实例列表'
+      : '克隆选机'
+    : j?.checks
+      ? '受控选机页'
+      : '任务页'
   write(
     'connected',
     connected
@@ -731,12 +820,15 @@ function render(state: State) {
   visible('focus', !editable && !!j && j.tab >= 0)
   const refreshing =
     j && continuous(j) && j.checks && (j.phase === 'PRECHECK' || (j.phase === 'MONITORING' && !j.next))
+  const hits = j?.hosts.filter((h) => matches(h, j.plan, h.at, j.source.diskGB)).length ?? 0
   const title =
     j?.phase === 'READY'
       ? !j.picked
-        ? j.hosts.length
-          ? '本轮未匹配'
-          : '本轮未读到主机行'
+        ? hits
+          ? '有库存，待核价'
+          : j.hosts.length
+            ? '本轮未匹配'
+            : '本轮未读到主机行'
         : j.mode === 'watch'
           ? '已发现主机'
           : '模拟命中'
@@ -757,13 +849,14 @@ function render(state: State) {
         : '')
   write('brief', history ? [result, formatTime(j.ended || j.last)].filter(Boolean).join(' · ') : '')
   write('checks', j?.checks ?? 0)
-  write('hits', j?.hosts.filter((h) => !reasons(h, j.plan, h.at, j.source.diskGB).length).length ?? 0)
+  write('hits', hits)
   disable('settings', !editable || pending)
   disable('pause', !busy(j))
   disable('stop', !lock || unresolved(j))
   visible('scan', editable)
   disable('scan', scanning || !editable || pending)
-  for (const b of document.querySelectorAll<HTMLButtonElement>('[data-mode]')) b.disabled = !editable || pending
+  for (const b of document.querySelectorAll<HTMLButtonElement>('[data-mode]'))
+    b.disabled = !editable || pending
   drawControls()
   visible('diagnosis', !editable && !unresolved(j))
   write('jobHeading', '当前任务')
@@ -773,9 +866,11 @@ function render(state: State) {
     write(
       'jobInfo',
       [
-        [j.sourceId, p.region, j.mode === 'once' ? '授权 1 台，按开机时平台价计费至关机' : '不会自动付费'].join(
-          ' · '
-        ),
+        [
+          j.sourceId,
+          p.region,
+          j.mode === 'once' ? '授权 1 台，按开机时平台价计费至关机' : '不会自动付费'
+        ].join(' · '),
         p.models.join('、') + ' × ' + p.count + ' · ' + disk,
         preferences(p),
         continuous(j)
@@ -792,7 +887,7 @@ function render(state: State) {
   picked(editable && s.pendingOrder ? s.pendingOrder : j)
   timing()
   renderRows()
-  if (!$('logs').hidden) renderLogs()
+  if (!$('logs').hidden && document.visibilityState !== 'hidden') renderLogs()
 }
 for (const b of document.querySelectorAll<HTMLButtonElement>('[data-view]'))
   b.onclick = () => {
@@ -1024,16 +1119,18 @@ on('test', async () => {
   if (await send('test')) notice('已发送测试提醒。若未收到，请查看日志和系统通知设置。')
 })
 on('scan', async () => {
-  if (scanning) return
+  if (scanning || pending || !canEdit(s.job)) return
   scanning = true
-  drawAuthorization()
+  resetConsent()
   disable('scan', true)
-  write('scanLabel', '读取中…')
+  write('scanLabel', '刷新中…')
   try {
-    if (await send('scan')) {
+    const result = await send('scan')
+    if (result) {
+      // 刷新本身会产生多次标签更新事件。已有完整结果时取消重复读表，空表只补读 DOM。
+      pageSync?.cancel()
+      if (result.retry) pageSync?.schedule()
       notice()
-      const p = s.bind?.page
-      if (p && (p.kind === 'list' ? !p.sources.length : !p.hosts.length)) pageSync?.schedule()
     }
   } finally {
     scanning = false
@@ -1121,7 +1218,12 @@ void chrome.storage.local
           try {
             const r = await chrome.runtime.sendMessage({ channel: 'watch-panel', op: 'autoScan' })
             if (last && !r?.ok && !s.bind && canEdit(s.job)) {
-              write('identity', (r?.message || '自动读取未完成') + '。处理后点「读取当前页」。')
+              write(
+                'identity',
+                r?.message?.includes('读取当前页')
+                  ? r.message
+                  : (r?.message || '自动读取未完成') + '。处理后点「读取当前页」。'
+              )
             }
             return !!r?.ok && !r.retry
           } finally {
@@ -1135,8 +1237,11 @@ void chrome.storage.local
   })
   .catch(() => acceptState(undefined))
 function refreshVisible() {
-  timing()
-  renderRows()
+  if (document.visibilityState === 'visible') render(s)
+  else {
+    clearTimeout(clock)
+    clearTimeout(snapshotExpiry)
+  }
 }
 document.addEventListener('visibilitychange', refreshVisible)
 window.addEventListener(

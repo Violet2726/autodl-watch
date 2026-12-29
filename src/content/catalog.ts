@@ -59,7 +59,7 @@ export function observeCatalog(announce: (item: Catalog) => void) {
     attributes: true,
     attributeFilter: ['aria-checked']
   })
-  schedule()
+  if (location.pathname === CLONE) schedule()
   return () => {
     ++generation
     clearTimeout(timer)

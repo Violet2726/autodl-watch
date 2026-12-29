@@ -12,14 +12,16 @@ import { adaMarkup, listMarkup, markup, plan, source } from '../tests/fixture.ts
 
 const dist = resolve(process.argv[2] || 'dist')
 const recovery = process.argv[3] === '--recovery'
+const refresh = process.argv[3] === '--refresh'
 const order = !recovery && process.argv[4] === '--order'
+const tail = process.argv[6] === '--tail'
 const target = 'testtarget-87654321'
 const rowCount = Number(process.argv[5] || 10)
 assert.ok(Number.isInteger(rowCount) && rowCount > 0 && rowCount <= 2000)
 const orderPlan = { ...plan, models: ['RTX 4090'] }
 const scopeKey = scope(createHash('sha256').update('fixture').digest('hex'), source.id, orderPlan, false)
-const rounds = recovery ? 0 : Number(process.argv[3] || 7)
-assert.ok(recovery || (Number.isInteger(rounds) && rounds >= 3 && rounds <= 1000))
+const rounds = recovery || refresh ? 0 : Number(process.argv[3] || 7)
+assert.ok(recovery || refresh || (Number.isInteger(rounds) && rounds >= 3 && rounds <= 1000))
 const edge = ['ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA']
   .map((k) => join(process.env[k] ?? '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'))
   .find(existsSync)
@@ -35,7 +37,7 @@ const shell =
   '<!doctype html><meta charset="utf-8"><style>body,td{white-space:pre-line}label,span{display:inline-block}</style><body>'
 
 // 第一种型号默认选中。每次切换后异步返回主机，加载途中的库存不算最终结果。
-function website(round, last, prompt, rowCount, stall) {
+function website(round, last, prompt, rowCount, stall, tail) {
   const table = document.querySelector('.machine-table')
   const row = table.querySelector('tbody tr')
   const controls = document.querySelectorAll('.filter-item input[type=checkbox]')
@@ -58,6 +60,15 @@ function website(round, last, prompt, rowCount, stall) {
     const copy = row.cloneNode(true)
     copy.querySelector('.machineId').textContent = 'F' + i + '机'
     row.parentElement.append(copy)
+  }
+  if (tail && round === last && rowCount > 1) {
+    // 命中页第一行库存足够但缺少单价，真正的候选在末行。监控和付费都要越过首行。
+    const first = row.nextElementSibling
+    first.cells[3].textContent = '2 / 4'
+    first.querySelector('.price span').textContent = '待报价'
+    first.querySelector('input').onchange = () => mark('unexpected')
+    row.parentElement.append(row)
+    mark('unpriced')
   }
   for (const input of controls)
     input.onchange = () => {
@@ -114,7 +125,16 @@ function website(round, last, prompt, rowCount, stall) {
 function sourceMenu(sourceId) {
   const details = document.querySelector('button[ariadescribedby]')
   const popup = document.getElementById(details.getAttribute('ariadescribedby'))
-  details.onmouseenter = () => (popup.hidden = false)
+  const disk = popup.querySelector('.harDisk div:last-child span:not(.label)')
+  disk.textContent = '免费:0GB  付费:0GB'
+  details.onmouseenter = () => {
+    popup.hidden = false
+    if (disk.textContent.startsWith('免费:0GB')) {
+      setTimeout(() => {
+        disk.textContent = '免费:20GB SSD\u00a0\u00a0付费:0GB'
+      }, 130)
+    }
+  }
   details.onmouseleave = () => (popup.hidden = true)
   const menu = document.getElementById('dropdown-menu-1')
   const dialog = document.querySelector('.copy-dialog')
@@ -128,7 +148,7 @@ function sourceMenu(sourceId) {
       location.assign('/cloneInstance?id=' + sourceId + '&copy_data_disk=1&expand_size=0&ft_sparse=')
   }
 }
-async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target, recovery) {
+async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target, recovery, refresh) {
   const out = document.getElementById('bench')
   let writes = 0,
     bytes = 0,
@@ -195,6 +215,30 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
       for (const type of ['input', 'change']) field.dispatchEvent(new Event(type, { bubbles: true }))
     }
     await until((s) => s?.bind?.tab === tab.id && s.bind.page.hosts?.length, '自动绑定异常')
+    if (refresh) {
+      const button = document.getElementById('scan')
+      const read = async (id, ready) => {
+        const old = (await until((s) => s?.bind?.tab === id && !button.disabled, '未绑定待刷页面')).bind.page
+        button.click()
+        button.click()
+        const result = await until(
+          (s) =>
+            s?.bind?.tab === id &&
+            s.bind.page.documentKey !== old.documentKey &&
+            ready(s.bind.page) &&
+            !button.disabled,
+          '按钮未取得新文档数据'
+        )
+        if (result.job || document.getElementById('scanLabel').textContent !== '读取当前页')
+          throw Error('意外启动或按钮未恢复')
+        return result.bind.page
+      }
+      const clone = await read(tab.id, (p) => p.hosts?.[0]?.id === 'R2机')
+      await chrome.tabs.update(list.id, { active: true })
+      const instance = await read(list.id, (p) => p.sources?.[0]?.name === '刷新后')
+      out.textContent = JSON.stringify({ clone: clone.hosts[0].id, list: instance.sources[0].name })
+      return
+    }
     document.querySelector('[data-mode=watch]').click()
 
     if (recovery) {
@@ -231,8 +275,9 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
       click('pause')
       await until((s) => s.job.phase === 'PAUSED' && !start.disabled, '列表卸载后无法暂停')
       start.click()
-      const awake = (await until((s) => s.job.phase === 'MONITORING' && s.job.checks === 3, '无法重新核对原列表'))
-        .job
+      const awake = (
+        await until((s) => s.job.phase === 'MONITORING' && s.job.checks === 3, '无法重新核对原列表')
+      ).job
       if (
         awake.id !== first.id ||
         awake.errors ||
@@ -247,8 +292,10 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
       const broken = (await until((s) => s.job.phase === 'BACKOFF', '未进入断线退避')).job
       await network('up')
       await chrome.tabs.reload(tab.id)
-      const after = (await until((s) => s.job.phase === 'MONITORING' && s.job.checks >= 2, '重载后未恢复')).job
-      if (broken.errors !== 1 || after.errors || after.id !== before.id) throw Error('退避后任务或错误计数异常')
+      const after = (await until((s) => s.job.phase === 'MONITORING' && s.job.checks >= 2, '重载后未恢复'))
+        .job
+      if (broken.errors !== 1 || after.errors || after.id !== before.id)
+        throw Error('退避后任务或错误计数异常')
       await stop()
 
       const last = await watch(4)
@@ -264,8 +311,9 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
         return t.active && !t.discarded && t.status === 'complete' && !start.disabled
       }, '无法定位并唤醒受控标签')
       start.click()
-      const resumed = (await until((s) => s.job.phase === 'MONITORING' && s.job.checks >= 2, '标签激活后无法继续'))
-        .job
+      const resumed = (
+        await until((s) => s.job.phase === 'MONITORING' && s.job.checks >= 2, '标签激活后无法继续')
+      ).job
       if (resumed.id !== last.id || resumed.errors || resumed.attempted) throw Error('恢复后任务异常')
       await stop()
       // 保留一次真实加载超时的遮罩，等待文档自然过期；由模拟任务的继续操作恢复。
@@ -339,7 +387,8 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
       await pause(120)
       const j = (await chrome.storage.local.get('state')).state?.job
       if (!j) continue
-      if (!['READY', 'PAUSED', 'BACKOFF', 'STOPPED', 'LOGIN_REQUIRED', 'VERIFYING'].includes(j.phase)) continue
+      if (!['READY', 'PAUSED', 'BACKOFF', 'STOPPED', 'LOGIN_REQUIRED', 'VERIFYING'].includes(j.phase))
+        continue
       const result = {
         phase: j.phase,
         reason: j.reason,
@@ -364,7 +413,11 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
           await pause(100)
           bound = await state()
           if (Date.now() > end) throw Error('命中后未同步最新选机页')
-        } while (bound.bind?.tab !== tab.id || bound.bind.at < j.last || !bound.bind.page.hosts[0]?.selected)
+        } while (
+          bound.bind?.tab !== tab.id ||
+          bound.bind.at < j.last ||
+          !bound.bind.page.hosts.some((h) => h.selected && h.id === j.picked.id)
+        )
         if (!document.getElementById('stop').hidden || document.getElementById('settings').hidden)
           throw Error('提醒命中后应允许直接配置下一轮')
         const request = {
@@ -493,7 +546,7 @@ const server = createServer((req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8')
   if (u.pathname === '/console/instance/list') {
     if (!events.some((e) => e.key === 'selected')) listLoads++
-    let rows = listMarkup
+    let rows = refresh && listLoads === 2 ? listMarkup.replace('测试来源', '刷新后') : listMarkup
     if (order && events.some((e) => e.key === 'continue')) {
       const row = listMarkup.match(/<tbody>([\s\S]+)<\/tbody>/)[1]
       const added = row
@@ -535,7 +588,8 @@ const server = createServer((req, res) => {
     round++
     const delayTable = stall
     stall = false
-    if (rounds >= 100 && round % 100 === 0) console.log('本机加载选机页', round, '次，实例列表', listLoads, '次')
+    if (rounds >= 100 && round % 100 === 0)
+      console.log('本机加载选机页', round, '次，实例列表', listLoads, '次')
     return res.end(
       shell +
         rows +
@@ -551,7 +605,19 @@ const server = createServer((req, res) => {
         rowCount +
         ',' +
         JSON.stringify(delayTable) +
+        ',' +
+        JSON.stringify(tail) +
         ')</script>' +
+        (refresh && round === 2
+          ? `<script>
+          const table=document.querySelector('.machine-table'), parent=table.parentElement
+          table.remove()
+          addEventListener('load',()=>setTimeout(()=>{
+            table.querySelector('.machineId').textContent='R2机'
+            parent.append(table)
+          },220))
+        </script>`
+          : '') +
         (round > 1 && round % 2 === 0 ? '<img src="/slow">' : '')
     )
   }
@@ -561,7 +627,7 @@ const server = createServer((req, res) => {
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 const site = 'http://127.0.0.1:' + server.address().port
-const timeout = recovery ? 210000 : rounds * 4200 + (order ? 45000 : 14000)
+const timeout = recovery ? 210000 : refresh ? 30000 : rounds * 4200 + (order ? 45000 : 14000)
 try {
   cpSync(dist, dir, { recursive: true })
   const read = (f) => readFileSync(join(dir, f), 'utf8')
@@ -578,12 +644,12 @@ try {
         'let pricesRead=0;\n' +
         code
           .replace(
-            'disconnect = observeInventory(',
+            /disconnect\s*=\s*observeInventory\(/,
             'queueMicrotask(()=>document.dispatchEvent(new Event("bench-armed"))); disconnect = observeInventory('
           )
-          .replace(/function price\([^)]*\) \{/, '$& pricesRead++;')
+          .replace(/function price\([^)]*\)\s*\{/, '$& pricesRead++;')
           .replace(
-            'const page = await execute(request, controller.signal);',
+            /(?:let|const) page\s*=\s*await execute\(request,\s*controller.signal\);/,
             '$& if(["reloadCheck","select"].includes(request.op))chrome.runtime.sendMessage({profile:pricesRead});'
           )
       assert.ok(
@@ -592,16 +658,18 @@ try {
     } else if (recovery) {
       code = 'chrome.storage.session.set({boot:crypto.randomUUID()});\n' + code
     } else {
-      code = code.replace(/async function notify\([^)]*\) \{/, '$& return [];')
-      assert.match(code, /function notify\([^)]*\) \{ return \[\]/)
+      code = code.replace(/async function notify\([^)]*\)\s*\{/, '$& return [];')
+      assert.match(code, /function notify\([^)]*\)\s*\{ return \[\]/)
     }
     write(name, code)
   }
   write(
     'panel.html',
     read('panel.html').replace(
-      '</body>',
-      '<pre id="bench"></pre><img src="' + site + '/hold"><script src="test.js"></script></body>'
+      '<script src="panel.js"></script>',
+      '<pre id="bench"></pre><img src="' +
+        site +
+        '/hold"><script src="test.js"></script><script src="panel.js"></script>'
     )
   )
   write(
@@ -609,7 +677,17 @@ try {
     '(' +
       panel +
       ')(' +
-      [site, source.id, orderPlan.models[0], timeout, order ? orderPlan : null, scopeKey, target, recovery]
+      [
+        site,
+        source.id,
+        orderPlan.models[0],
+        timeout,
+        order ? orderPlan : null,
+        scopeKey,
+        target,
+        recovery,
+        refresh
+      ]
         .map((v) => JSON.stringify(v))
         .join(',') +
       ')'
@@ -638,7 +716,13 @@ try {
   const raw = output.match(/<pre id="bench">([^<]+)<\/pre>/)?.[1]
   assert.ok(raw?.startsWith('{'), raw || '未取得测试结果')
   const r = JSON.parse(raw)
-  if (recovery) {
+  if (refresh) {
+    assert.equal(round, 2)
+    assert.equal(listLoads, 2)
+    assert.deepEqual(r, { clone: 'R2机', list: '刷新后' })
+    assert.equal(events.length, 0)
+    console.log(JSON.stringify({ version: man.version, round, listLoads, ...r }))
+  } else if (recovery) {
     assert.equal(events.filter((e) => e.key === 'stalled').length, 1)
     assert.deepEqual(r.single, ['PAUSED', 'READY', 1])
     assert.ok(r.cleanup && !events.some((e) => ['create', 'continue', 'unexpected'].includes(e.key)))
@@ -668,15 +752,16 @@ try {
     assert.equal(r.match, 'Z2机')
     assert.equal(r.attempted, false)
     assert.equal(r.counts.length, rounds)
-    // 正常空轮只在新表读取和首次布置监听时解析价格。刷新前的库存检查无需再读每行报价。
+    // 空轮只在读取新表时解析价格。首次监听与到期检查均先查库存。
     assert.ok(
-      r.counts.slice(1, -1).every((count) => count <= 2 * rowCount),
+      r.counts.slice(1, -1).every((count) => count <= rowCount),
       '无库存页面重复解析报价'
     )
     assert.equal(r.times.length, rounds + 1)
     assert.equal(events.filter((e) => e.key === 'selected').length, 1)
     assert.ok(delta('available', 'selected') >= 0)
     assert.ok(!events.some((e) => e.key === 'unexpected'))
+    assert.equal(events.filter((e) => e.key === 'unpriced').length, tail && rowCount > 1 ? 1 : 0)
     if (order) assert.equal(r.hiddenRows, 0, '隐藏的主机页发生渲染')
     if (order) assert.equal(r.writes, rounds + r.listReplacements, '常规等卡与列表换号各只应保存一次')
     assert.deepEqual(

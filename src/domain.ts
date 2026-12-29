@@ -4,7 +4,18 @@ export const LIST = '/console/instance/list',
 export const MIN_REFRESH_SECONDS = 0.1
 export const CREATE_PROMPT = '仅对本单已核实的 GPU 兼容提示自动继续一次'
 export const instancePattern = /^[a-z0-9]{10}-[a-z0-9]{8}$/
-export const issues = ['登录', '权限', '网页', '网络', '加载', '配置', '库存', '费用', '身份', '任务'] as const
+export const issues = [
+  '登录',
+  '权限',
+  '网页',
+  '网络',
+  '加载',
+  '配置',
+  '库存',
+  '费用',
+  '身份',
+  '任务'
+] as const
 export type Issue = (typeof issues)[number]
 export class Fault extends Error {
   constructor(
@@ -112,13 +123,15 @@ export interface Guard {
   until: number
 }
 export type Command =
-  | { op: 'scan'; diskFor?: string }
+  | { op: 'scan'; diskFor?: string; contextOnly?: true }
   | { op: 'scanReady' }
-  | ({ op: 'enter' | 'inspect' | 'reloadCheck' } & Guard)
+  | ({ op: 'enter' } & Guard)
   | ({ op: 'configure'; diskGB?: number } & Guard)
+  | ({ op: 'inspect' | 'reloadCheck'; diskGB?: number } & Guard)
   | ({ op: 'select'; expected: Host; taskId?: string; documentKey: string } & Guard)
   | ({
       op: 'confirmOnce'
+      sourceUntil: number
       expected: Host
       taskId: string
       documentKey: string
@@ -213,29 +226,6 @@ export function reviewTarget({ pendingOrder, job }: State) {
 export const continuous = (j: Job) => j.mode === 'watch' || (j.mode === 'once' && j.waitForStock === true)
 export const listening = (j: Job) =>
   continuous(j) && j.phase === 'MONITORING' && j.next > 0 && j.attempted === undefined && !j.picked
-// 扩展消息和本地存储均可能重排对象属性，固定字段顺序避免自触发。
-export const inventoryKey = (hosts: Host[]) =>
-  JSON.stringify(
-    hosts.map((h) => [
-      h.id,
-      h.gpu,
-      h.vram,
-      h.free,
-      h.total,
-      h.enabled,
-      h.selected,
-      h.region,
-      h.billing,
-      h.cpu,
-      h.memory,
-      h.cpuModel,
-      h.disk,
-      h.expand,
-      h.driver,
-      h.cuda,
-      h.cents
-    ])
-  )
 export const formatMoney = (c: number | null) => (c === null ? '未知' : '¥' + (c / 100).toFixed(2))
 export const diagnostic = (message: string) =>
   message
@@ -243,7 +233,12 @@ export const diagnostic = (message: string) =>
     .replace(/[a-z0-9]{10}-[a-z0-9]{8}/gi, '[实例]')
     .replace(/[0-9a-f]{64}/gi, '[账号摘要]')
     .replace(/[\r\n\t]+/g, ' ')
-export const formatTime = (v: number) => (v ? new Date(v).toLocaleTimeString('zh-CN', { hour12: false }) : '—')
+let timeFormat: Intl.DateTimeFormat | undefined
+export function formatTime(v: number) {
+  if (!v) return '—'
+  timeFormat ??= new Intl.DateTimeFormat('zh-CN', { timeStyle: 'medium', hour12: false })
+  return timeFormat.format(v)
+}
 export function sameList(a: string[], b: string[]) {
   if (a.length !== b.length) return false
   const remaining = new Set(a)

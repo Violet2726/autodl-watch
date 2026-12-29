@@ -12,6 +12,9 @@ const result = await build({
     content: 'src/content/index.ts'
   },
   bundle: true,
+  // 压缩语法与空白，保留函数名用于堆栈定位和独立发行验收。
+  minifySyntax: true,
+  minifyWhitespace: true,
   platform: 'browser',
   format: 'iife',
   target: 'chrome120',

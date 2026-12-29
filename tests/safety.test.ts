@@ -1,11 +1,11 @@
 import test from 'node:test'
 import { diagnostic, CREATE_PROMPT, type Command } from '../src/domain'
 import assert from 'node:assert/strict'
-import { savedState } from '../src/protocol'
+import { batch, reply, savedState } from '../src/protocol'
 import { money, presets, reasons, validate, verifyQuote } from '../src/filters'
 import { account, inspectSafety, readClone, readList, summary } from '../src/content/dom'
 import { execute } from '../src/content/actions'
-import { list, host, install, paidCard, listMarkup, markup, plan, source, adaMarkup } from './fixture'
+import { clone, list, host, install, paidCard, listMarkup, markup, plan, source, adaMarkup } from './fixture'
 
 test('价格按分解析，拒绝不明单位、指数与额外精度', () => {
   assert.deepEqual(['0.29', '3', '5.4', '5.123', '1e2', '10/月', '-3', ''].map(money), [
@@ -21,7 +21,8 @@ test('价格按分解析，拒绝不明单位、指数与额外精度', () => {
 })
 test('配置与导入校验，不能注入权限或绕开间隔', () => {
   assert.deepEqual(validate(plan), plan)
-  for (const interval of [0.1, 0.5, 0.9, 1, 1.5]) assert.equal(validate({ ...plan, interval }).interval, interval)
+  for (const interval of [0.1, 0.5, 0.9, 1, 1.5])
+    assert.equal(validate({ ...plan, interval }).interval, interval)
   for (const patch of [
     { interval: 0 },
     { interval: 0.01 },
@@ -80,7 +81,8 @@ test('CUDA 门槛仅在填写后生效，逐段比较且包含边界', () => {
   assert.ok(reasons({ ...host, driver: '', cuda: '99' }, plan, 10000).includes('CUDA 99 无法核实'))
   assert.equal(plan.cuda, '')
   assert.deepEqual(reasons({ ...host, cuda: '12.6' }, plan, 10000), [])
-  const accepts = (cuda: string, min = '13.0') => !reasons({ ...host, cuda }, { ...plan, cuda: min }, 10000).length
+  const accepts = (cuda: string, min = '13.0') =>
+    !reasons({ ...host, cuda }, { ...plan, cuda: min }, 10000).length
   for (const cuda of ['13.0', '13.0.1', '13.2', '13.10', '14.0']) assert.ok(accepts(cuda), cuda)
   for (const cuda of ['12.9', '12.99', '', '未知']) assert.ok(!accepts(cuda), cuda)
   assert.ok(accepts('13.10', '13.2'))
@@ -144,7 +146,10 @@ test('DOM 选中并复核模拟主机，创建按钮从未点击', async () => {
   const result = await execute({ ...g, op: 'select', documentKey: 'fixture', expected: fresh }, ctrl.signal)
   assert.equal(result.kind, 'clone')
   assert.equal(submitted, 0)
-  await execute({ ...g, op: 'select', documentKey: 'fixture', expected: { ...fresh, cents: 301 } }, ctrl.signal)
+  await execute(
+    { ...g, op: 'select', documentKey: 'fixture', expected: { ...fresh, cents: 301 } },
+    ctrl.signal
+  )
   assert.equal(submitted, 0)
 })
 test('仅针对本次授权的前台选中行，重复、变价或过期均阻断', async () => {
@@ -162,6 +167,7 @@ test('仅针对本次授权的前台选中行，重复、变价或过期均阻�
   }
   const signal = new AbortController().signal
   const cmd: Command = {
+    sourceUntil: Date.now() + 25000,
     op: 'confirmOnce' as const,
     prompt: CREATE_PROMPT,
     taskId: 'test',
@@ -210,7 +216,9 @@ test('型号和表体都未加载时也能立即停止在验证码、权限或�
 test('报价摘要额外出现收费项时不接受已知两项价格', (t) => {
   for (const html of [
     '<span class="pay-mode">其他费用</span><span class="num">9</span>',
-    '<span>附加服务 ¥1.00/时</span>'
+    '<span>附加服务 ¥1.00/时</span>',
+    '<span>附加服务费 3.00/时</span>',
+    '<span>磁盘另计</span>'
   ]) {
     const w = install()
     t.after(() => w.close())
@@ -320,7 +328,8 @@ test('接管克隆页逐项核实数据盘、稀疏与扩容参数，参数缺�
   t.after(() => w.close())
   assert.equal(readClone(list.account).copy, false)
   assert.throws(
-    () => readClone(list.account, { account: list.account, plan, sourceId: source.id, until: Date.now() + 5000 }),
+    () =>
+      readClone(list.account, { account: list.account, plan, sourceId: source.id, until: Date.now() + 5000 }),
     /磁盘/
   )
 })
@@ -349,7 +358,9 @@ test('即使网页保留报价和可用创建按钮，选中行掉到零库存�
   r.querySelector('input')!.disabled = true
   const chosen = readClone(list.account).hosts[0]
   assert.ok(
-    chosen.selected && !chosen.enabled && !document.querySelector<HTMLButtonElement>('.operation button')!.disabled
+    chosen.selected &&
+      !chosen.enabled &&
+      !document.querySelector<HTMLButtonElement>('.operation button')!.disabled
   )
   assert.throws(() => verifyQuote(chosen, plan, chosen.at, summary()), /变化/)
 })
@@ -389,4 +400,184 @@ test('报价延迟同步期间只探测目标行，其他行只在前后两次�
   )
   assert.equal(extraReads, 2)
   assert.ok(result.kind === 'clone' && result.hosts[0].cents === 290 && result.hosts.length === 2)
+})
+
+test('批量主机回复保留所有字段和时间，损坏、混用、重复和跨区行全部拒绝', () => {
+  const page = {
+    ...clone,
+    documentKey: 'fixture',
+    documentAt: 10000,
+    hosts: [host, { ...host, id: 'T2机', enabled: false, selected: false, at: 9999, free: 1, cents: null }]
+  }
+  const packed = batch(page)
+  assert.ok(Array.isArray(packed.hosts[0]))
+  const wire = () => JSON.parse(JSON.stringify({ ok: true, page: packed }))
+  const decoded = wire()
+  assert.ok(reply(decoded) && decoded.ok)
+  assert.deepEqual(decoded.page, page)
+  for (const modify of [
+    (x: unknown[][]) => x[0].pop(),
+    (x: unknown[][]) => x[1].push(null),
+    (x: unknown[][]) => (x[1][0] = host.id),
+    (x: unknown[][]) => (x[1][7] = '其他地区'),
+    (x: unknown[][]) => (x[1][4] = 0),
+    (x: unknown[][]) => (x[1][6] = true),
+    (x: unknown[][]) => (x[1][17] = 10001),
+    (x: unknown[][]) => Object.assign(x, { 1: host })
+  ]) {
+    const msg = wire()
+    modify(msg.page.hosts)
+    assert.equal(reply(msg), false)
+  }
+})
+test('付费局部核价仍验证全表 ID、选中控件、可见性和实际型号', async (t) => {
+  for (const issue of ['duplicate', 'radio', 'hidden', 'model', 'ok']) {
+    const w = install()
+    t.after(() => w.close())
+    const row = document.querySelector('tbody tr')!.cloneNode(true) as HTMLElement
+    if (issue !== 'duplicate') row.querySelector('.machineId')!.textContent = 'Other机'
+    if (issue !== 'radio') {
+      row.querySelector('input')!.checked = false
+      row.querySelector('label')!.setAttribute('aria-checked', 'false')
+    }
+    if (issue === 'model') row.children[2].textContent = 'Different\n16GB'
+    if (issue === 'hidden') row.hidden = true
+    let reads = 0
+    Object.defineProperty(row.querySelector('.price')!, 'innerText', {
+      get() {
+        reads++
+        return this.textContent
+      }
+    })
+    document.querySelector('tbody')!.append(row)
+    const result = execute(
+      {
+        op: 'select',
+        expected: { ...host, at: Date.now() },
+        plan,
+        sourceId: source.id,
+        taskId: 'single',
+        documentKey: 'fixture',
+        account: await account(),
+        until: Date.now() + 10000
+      },
+      new AbortController().signal
+    )
+    if (issue === 'ok') {
+      const p = await result
+      assert.ok(p.kind === 'clone' && p.hosts.length === 1 && p.hosts[0].id === host.id)
+      assert.equal(reads, 0)
+    } else await assert.rejects(result)
+  }
+})
+
+test('点选初期保留旧摘要时，拦截异步出现的日费、零库存及账号变更', async (t) => {
+  for (const issue of ['fee', 'stock', 'account']) {
+    const w = install()
+    t.after(() => w.close())
+    const radio = document.querySelector<HTMLInputElement>('.machine-table input')!
+    const label = radio.closest('label')!
+    radio.checked = false
+    label.setAttribute('aria-checked', 'false')
+    radio.onchange = () => {
+      label.setAttribute('aria-checked', 'true')
+      setTimeout(() => {
+        if (issue === 'fee') document.querySelectorAll('.sum .num')[1].textContent = '0.01'
+        if (issue === 'stock') document.querySelector('tbody tr')!.children[3].textContent = '1 / 4'
+        if (issue === 'account') document.querySelector('.user-info span')!.textContent = 'other'
+      }, 30)
+    }
+    let clicks = 0
+    document.querySelector('button')!.onclick = () => clicks++
+    await assert.rejects(
+      execute(
+        {
+          op: 'select',
+          account: await account(),
+          plan,
+          expected: { ...host, at: Date.now() },
+          documentKey: 'test',
+          sourceId: source.id,
+          taskId: 'test',
+          until: Date.now() + 20000
+        },
+        new AbortController().signal
+      ),
+      /日费|库存|账号/
+    )
+    assert.equal(clicks, 0)
+  }
+})
+
+test('来源凭据到期后，即使行和整机报价均正确也不点击创建', async (t) => {
+  const card = paidCard()
+  const w = install(card.html)
+  t.after(() => w.close())
+  let clicks = 0
+  document.querySelector('button')!.onclick = () => clicks++
+  await assert.rejects(
+    execute(
+      {
+        op: 'confirmOnce',
+        account: await account(),
+        plan: card.plan,
+        expected: card.expected,
+        documentKey: 'test',
+        sourceId: source.id,
+        taskId: 'test',
+        until: Date.now() + 20000,
+        sourceUntil: Date.now() - 1,
+        prompt: CREATE_PROMPT
+      },
+      new AbortController().signal
+    )
+  )
+  assert.equal(clicks, 0)
+})
+
+test('点击之前最后一项控件检查耗尽时限，不得在过期后发出创建', async (t) => {
+  const card = paidCard()
+  const w = install(card.html)
+  t.after(() => w.close())
+  if (document.readyState !== 'complete')
+    await new Promise((r) => w.addEventListener('load', r, { once: true }))
+  const button = document.querySelector('button')!
+  const accountKey = await account()
+  let clicks = 0,
+    probes = 0
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  button.onclick = () => clicks++
+  button.checkVisibility = () => {
+    if (++probes === 2) t.mock.timers.tick(100)
+    return true
+  }
+  await assert.rejects(
+    execute(
+      {
+        op: 'confirmOnce',
+        account: accountKey,
+        plan: card.plan,
+        expected: card.expected,
+        documentKey: 'fixture',
+        sourceId: source.id,
+        taskId: 'deadline',
+        until: Date.now() + 25000,
+        sourceUntil: Date.now() + 50,
+        prompt: CREATE_PROMPT
+      },
+      new AbortController().signal
+    )
+  )
+  assert.equal(probes, 2)
+  assert.equal(clicks, 0)
+})
+
+test('主机硬盘栏标注 SSD 不改变免费容量，也不能计入额外可扩容空间', (t) => {
+  const w = install(markup.replace('数据盘：20GB', '数据盘：20GB SSD'))
+  t.after(() => w.close())
+  const row = readClone(list.account).hosts[0]
+  assert.equal(row.disk, 20)
+  assert.equal(row.expand, 80)
+  assert.ok(reasons(row, plan, row.at, 21).some((r) => r.includes('免费盘')))
+  verifyQuote(row, plan, row.at, summary())
 })

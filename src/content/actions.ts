@@ -10,7 +10,16 @@ import {
   type Host,
   type Page
 } from '../domain'
-import { FRESH, hourly, reasons, verifyQuote, sameOffer, sameMachine } from '../filters'
+import {
+  FRESH,
+  hourly,
+  modelChanges,
+  quotable,
+  reasons,
+  verifyQuote,
+  sameOffer,
+  sameMachine
+} from '../filters'
 import { continueButton, waitForPrompt } from './confirmation'
 import {
   account,
@@ -51,7 +60,8 @@ export function until(
   timeout = 9000,
   quiet: number | (() => number) = 100,
   scope: Node = document.body,
-  label = '页面'
+  label: string | Fault = '页面',
+  onMutation?: number
 ) {
   active(signal)
   const page = scope === document.body
@@ -63,9 +73,12 @@ export function until(
     // 网页就绪由 DOM 变化唤醒，定时器只补查没有 DOM 事件的变化。
     // 选机区内的连续变化仍要等最后一次更新稳定后再读取。
     const observer = new MutationObserver(() => {
-      if (!urgent) changed(page)
+      if (!urgent) changed(page || onMutation !== undefined)
     })
-    const limit = setTimeout(() => finish(new Fault('加载', label + '响应超时，未继续操作')), timeout)
+    const limit = setTimeout(
+      () => finish(label instanceof Fault ? label : new Fault('加载', label + '响应超时，未继续操作')),
+      timeout
+    )
     const cancel = () => finish(new Fault('任务', '操作已取消'))
     function finish(error?: unknown) {
       if (done) return
@@ -80,18 +93,21 @@ export function until(
     function changed(early = false) {
       clearTimeout(timer)
       urgent = early
-      timer = setTimeout(
-        () => {
-          try {
-            active(signal)
-            if (test()) finish()
-            else changed()
-          } catch (e) {
-            finish(e)
-          }
-        },
-        early ? 40 : typeof quiet === 'number' ? quiet : quiet()
-      )
+      let delay: number
+      try {
+        delay = early ? (onMutation ?? 40) : typeof quiet === 'number' ? quiet : quiet()
+      } catch (error) {
+        return finish(error)
+      }
+      timer = setTimeout(() => {
+        try {
+          active(signal)
+          if (test()) finish()
+          else changed()
+        } catch (e) {
+          finish(e)
+        }
+      }, delay)
     }
     observer.observe(scope, {
       subtree: true,
@@ -104,7 +120,12 @@ export function until(
     changed()
   })
 }
-function safeClick(node: HTMLElement, signal: AbortSignal, dialog: boolean | HTMLElement = false) {
+function safeClick(
+  node: HTMLElement,
+  signal: AbortSignal,
+  dialog: boolean | HTMLElement = false,
+  deadline?: number
+) {
   active(signal)
   inspectSafety(dialog)
   check(
@@ -115,6 +136,9 @@ function safeClick(node: HTMLElement, signal: AbortSignal, dialog: boolean | HTM
       !node.matches('button:not([type=button])'),
     '控件不可用或类型已变'
   )
+  // DOM 与样式核实本身可能耗尽最后的有效期。两个付费按钮都在调用前最后检查。
+  if (deadline !== undefined) check(Date.now() < deadline, '已过确认时限，未继续点击', '任务')
+  active(signal)
   node.click()
 }
 async function scanList(key: string, diskFor: string, signal: AbortSignal) {
@@ -130,8 +154,9 @@ async function scanList(key: string, diskFor: string, signal: AbortSignal) {
       button.dispatchEvent(new MouseEvent(type, { view: window, bubbles: type === 'mouseover' }))
     await until(
       () => {
-        inspectSafety()
+        inspectSafety(false, true)
         check(button.isConnected && accountLabel() === owner, '来源行或账号已切换，请重新读取', '身份')
+        if (loading()) return false
         diskGB = sourceDisk(button)
         return diskGB !== undefined
       },
@@ -139,7 +164,7 @@ async function scanList(key: string, diskFor: string, signal: AbortSignal) {
       3500,
       120,
       document.body,
-      '源数据盘详情'
+      new Fault('加载', '源数据盘详情未返回有效容量，请悬停官网「查看详情」核对后重试')
     )
     active(signal)
     const checked = sourceRows()
@@ -198,7 +223,10 @@ async function enter(g: Guard, signal: AbortSignal) {
   check(exact(find().actions, 'button[aria-controls]', '更多') === button, '源实例行已变化')
   const menu = one(document, 'ul.el-dropdown-menu#' + CSS.escape(id), '源实例菜单')
   const item = exact(menu, 'li > span', '克隆实例').parentElement!
-  check(item.getAttribute('aria-disabled') === 'false' && /^克隆实例新?$/.test(compact(item)), '克隆入口不可用')
+  check(
+    item.getAttribute('aria-disabled') === 'false' && /^克隆实例新?$/.test(compact(item)),
+    '克隆入口不可用'
+  )
   safeClick(item, signal)
   await until(
     () => all(document, '[role=dialog].copy-dialog').length === 1,
@@ -243,7 +271,8 @@ async function enter(g: Guard, signal: AbortSignal) {
       '磁盘选项发生变化'
     )
     check(
-      all(root, '.el-dialog__footer button').length === 2 && !!exact(root, '.el-dialog__footer button', '取消'),
+      all(root, '.el-dialog__footer button').length === 2 &&
+        !!exact(root, '.el-dialog__footer button', '取消'),
       '按钮结构已变'
     )
     return { root, data }
@@ -285,11 +314,25 @@ async function configure(g: Extract<Command, { op: 'configure' }>, signal: Abort
   const { plan } = g
   const owner = accountLabel()
   let c = context(g.account, g)
-  check(
-    plan.models.every((x) => c.choices.includes(x)),
-    '该地区页面未提供所填型号，请按网页原文填写',
-    '配置'
-  )
+  const offered = () => plan.models.every((x) => c.choices.includes(x))
+  if (!offered()) {
+    // 选项可能分批挂载。只在缺少目标时等 DOM 信号，不能将合法的首批标签当成全部。
+    await until(
+      () => {
+        inspectSafety(false, true)
+        check(accountLabel() === owner, '等待型号期间账号变化', '身份')
+        if (loading() || !gpuLabelsReady()) return false
+        c = context(g.account, g)
+        return offered()
+      },
+      signal,
+      2500,
+      2500,
+      document.body,
+      new Fault('配置', '未等到该地区的目标型号，请核对网页选项')
+    )
+    active(signal)
+  }
   check(c.counts?.includes(plan.count), '该卡数在官网不可选，请停止并调整卡数', '配置')
   if (!plan.extraPage && c.count === plan.count && sameList(c.models, plan.models)) return
   const amount = unique(
@@ -303,11 +346,7 @@ async function configure(g: Extract<Command, { op: 'configure' }>, signal: Abort
     check(c.count === plan.count, '网页未应用卡数', '配置')
   }
   // 先加后减，防止短暂清空全部型号。
-  const changes = [
-    ...plan.models.filter((x) => !c.models.includes(x)),
-    ...c.models.filter((x) => !plan.models.includes(x))
-  ]
-  check(changes.length <= 8, '请先在网页缩小型号范围，单次最多变更 8 项', '配置')
+  const changes = modelChanges(c.models, plan.models)
   for (const [index, name] of changes.entries()) {
     check(accountLabel() === owner, '切换型号期间账号变化，已停止操作', '身份')
     const cur = context(g.account, g)
@@ -328,20 +367,26 @@ async function configure(g: Extract<Command, { op: 'configure' }>, signal: Abort
         return 950
       }
       const ids = machineIds()
-      return previous.size > 0 &&
-        ids.length >= previous.size &&
+      return ids.length > 0 &&
         ids.every((id) => /^[A-Za-z0-9-]+机$/.test(id)) &&
-        (tableLoading || ids.some((id) => !previous.has(id)))
+        (tableLoading ||
+          (previous.size > 0 && ids.length >= previous.size && ids.some((id) => !previous.has(id))))
         ? tableLoading && index < changes.length - 1
           ? 40
           : 100
         : 950
     })
-    check(context(g.account, g).models.includes(name) === plan.models.includes(name), '网页未应用型号', '配置')
+    check(
+      context(g.account, g).models.includes(name) === plan.models.includes(name),
+      '网页未应用型号',
+      '配置'
+    )
   }
   if (
     plan.extraPage &&
-    !hostRows(assertCriteria(g)).some((x) => !reasons(x.host, plan, Date.now(), g.diskGB).length)
+    !hostRows(assertCriteria(g), { minFree: plan.count }).some((x) =>
+      quotable(x.host, plan, Date.now(), g.diskGB)
+    )
   ) {
     const body = one(document, '.machine-table .el-table__body-wrapper', '主机滚动区域')
     if (body.scrollHeight > body.clientHeight && body.scrollTop + body.clientHeight < body.scrollHeight - 2) {
@@ -369,9 +414,27 @@ async function selectHost(g: Guard, h: Host, signal: AbortSignal) {
     '库存'
   )
   if (!target.host.selected) {
+    // 等到本机原生控件与 ARIA 选中一致。费用区仍是旧内容时保留稳定窗口，
+    // 有新的整机报价时直接转入完整核价。不能根据勾选本身推断费用已就绪。
+    const display = () => all(document, '.pay-wrap .sum').map(compact).join()
+    const previous = display()
+    const scope = one(document, '.create-wrap', '创建区域')
     safeClick(target.label, signal)
-    await settled(signal, 120)
-    await until(() => !!selectedRow(h.id), signal, 3000, 70, document.body, '主机选中')
+    const selected = () => !loading() && !!selectedRow(h.id)
+    await until(
+      () => {
+        inspectSafety(false, true)
+        return selected()
+      },
+      signal,
+      10000,
+      () => {
+        const current = display()
+        return current && current !== previous && selected() ? 0 : 120
+      },
+      scope,
+      '主机选中'
+    )
   }
   check((await account()) === g.account, '账号显示发生变化', '身份')
   const { page: final } = await checkedSelection(g, h, signal)
@@ -439,7 +502,8 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
         inspectSafety(false, true)
         return false
       }
-      if (location.pathname !== LIST || document.querySelector('.el-table.instance-table tbody tr')) return true
+      if (location.pathname !== LIST || document.querySelector('.el-table.instance-table tbody tr'))
+        return true
       inspectSafety()
       emptySince ??= performance.now()
       return performance.now() - emptySince >= 1500
@@ -453,6 +517,7 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
   const key = await account()
   active(signal)
   inspectSafety()
+  if (cmd.op === 'scan' && cmd.contextOnly) return { ...context(key), hosts: [], at: Date.now() }
   if (cmd.op === 'scan')
     return cmd.diskFor && location.pathname === LIST ? scanList(key, cmd.diskFor, signal) : preview(key)
   check(key === cmd.account && Date.now() < cmd.until, '账号发生变化或已超时', '身份')
@@ -473,7 +538,16 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
     if (document.readyState !== 'complete')
       return { ...assertCriteria(cmd), hosts: [], at: Date.now(), loading: true }
   }
-  if (cmd.op === 'reloadCheck') return readClone(key, cmd, cmd.plan.count)
+  if (cmd.op === 'reloadCheck' || cmd.op === 'inspect') {
+    const probe = readClone(key, cmd, { minFree: cmd.plan.count })
+    const first = probe.hosts.find((h) => quotable(h, cmd.plan, probe.at, cmd.diskGB))
+    // 到期检查只决定是否重载。变更信号若落空，仍读完整表供诊断，不能将探测结果当空表。
+    if (first && probe.hosts.every((h) => cmd.plan.models.includes(h.gpu))) {
+      assertCriteria(cmd, probe)
+      return { ...probe, hosts: [first] }
+    }
+    if (cmd.op === 'reloadCheck') return probe
+  }
   const page = readClone(key, cmd)
   assertCriteria(cmd, page)
   if (page.hosts.length && page.hosts.every((h) => cmd.plan.models.includes(h.gpu))) return page
@@ -522,7 +596,7 @@ async function checkedSelection(g: Guard, expected: Host, signal: AbortSignal, m
     active(signal)
     inspectSafety(modal)
     check(owner === accountLabel(), '核价时账号已变化', '身份')
-    const page = readClone(g.account, g)
+    const page = readClone(g.account, g, 'taskId' in g && g.taskId ? { target: expected.id } : {})
     assertCriteria(g, page)
     const selected = unique(
       page.hosts.filter((x) => x.selected),
@@ -567,7 +641,8 @@ async function checkedSelection(g: Guard, expected: Host, signal: AbortSignal, m
       1600,
       80,
       one(document, '.pay-wrap', '费用区域'),
-      '网页报价同步'
+      '网页报价同步',
+      0
     )
     current = read()
     check(current.selected.cents === seen, '网页报价仍在变化，请重新核价', '库存')
@@ -596,10 +671,16 @@ async function confirmOnce(cmd: ConfirmCommand, signal: AbortSignal) {
       Date.now() < cmd.until,
     '提交按钮不可用或已过期'
   )
-  const deadline = Math.min(Date.now() + 8000, cmd.until, cmd.expected.at + FRESH, documentAt() + FRESH)
+  const deadline = Math.min(
+    Date.now() + 8000,
+    cmd.until,
+    cmd.sourceUntil,
+    cmd.expected.at + FRESH,
+    documentAt() + FRESH
+  )
   used.add(document)
   const here = location.href
-  const box = await waitForPrompt(signal, deadline, () => safeClick(button, signal))
+  const box = await waitForPrompt(signal, deadline, () => safeClick(button, signal, false, deadline))
   check(accountLabel() === owner && location.href === here, '账号或页面发生变化，未自动继续', '身份')
   const { page } = await checkedSelection(cmd, selected, signal, box)
   const confirm = continueButton(box, { ...cmd, expected: selected })
@@ -614,6 +695,6 @@ async function confirmOnce(cmd: ConfirmCommand, signal: AbortSignal) {
     '创建操作已变化，未自动确认',
     '任务'
   )
-  safeClick(confirm, signal, box)
+  safeClick(confirm, signal, box, deadline)
   return page
 }

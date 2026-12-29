@@ -72,6 +72,7 @@ for (const file of [
   'docs/architecture.md',
   'docs/audit.md',
   'docs/maintenance.md',
+  'docs/metrics.md',
   'docs/research.md',
   'docs/test-report.md',
   'docs/user-guide.md'
@@ -109,7 +110,7 @@ for (const name of names.filter((n) => n.endsWith('.js'))) {
   new Script(code)
   assert.doesNotMatch(
     code,
-    /127\.0\.0\.1|localhost|testtarget-|pricesRead|bench-armed/,
+    /127\.0\.0\.1|localhost|testtarget-|pricesRead|bench-armed|measure-armed|candidateTime|traceSend|showState|measureRows|lockTime/,
     '发行版不得含本地测试代码'
   )
   assert.doesNotMatch(

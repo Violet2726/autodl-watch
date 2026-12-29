@@ -29,13 +29,16 @@ export function followActivePage(canRead: () => boolean, scan: (last: boolean) =
   chrome.tabs.onUpdated.addListener(updated)
   chrome.windows?.onFocusChanged?.addListener(schedule)
   schedule()
-  function stop() {
-    stopped = true
+  function cancel() {
     ++token
     clearTimeout(timer)
+  }
+  function stop() {
+    stopped = true
+    cancel()
     chrome.tabs.onActivated.removeListener(schedule)
     chrome.tabs.onUpdated.removeListener(updated)
     chrome.windows?.onFocusChanged?.removeListener(schedule)
   }
-  return { schedule, stop }
+  return { schedule, cancel, stop }
 }

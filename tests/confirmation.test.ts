@@ -15,6 +15,7 @@ async function simulate(html: string, mutate?: () => void, card = paidCard()) {
   const original = document.querySelector('button')!
   const ctrl = new AbortController()
   const cmd: Command = {
+    sourceUntil: Date.now() + 25000,
     op: 'confirmOnce' as const,
     prompt: CREATE_PROMPT,
     taskId: 'test',
@@ -219,6 +220,7 @@ test('打包网页脚本要求同一文档内完成本次付费选机，取消�
     assert.ok(documentKey)
     const common = {
       channel: 'watch-page',
+      sourceUntil: Date.now() + 25000,
       account: await account(),
       plan: card.plan,
       documentKey,
@@ -286,6 +288,7 @@ test('兼容提示必须与当前卡型及网页可核实的 CUDA 能力一致',
     document.body.insertAdjacentHTML('beforeend', adaMarkup.replace(adaText, message))
     const box = document.querySelector<HTMLElement>('.el-message-box')!
     const cmd: Command = {
+      sourceUntil: Date.now() + 25000,
       op: 'confirmOnce',
       prompt: CREATE_PROMPT,
       taskId: 'quoted',
