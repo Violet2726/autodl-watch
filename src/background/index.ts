@@ -1,6 +1,7 @@
 import {
   busy,
   continuous,
+  diagnostic,
   check,
   Fault,
   locked,
@@ -20,7 +21,18 @@ import {
 } from '../domain'
 import { presets, runSettings } from '../filters'
 import { Workflow, reviewEvidence, type Ports } from '../workflow'
-import { acceptDocument, ask, cancel, sleepingList, limit, openList, reload, waitTab, tabInfo } from './browser'
+import {
+  acceptDocument,
+  ask,
+  cancel,
+  sleepingList,
+  foreground,
+  limit,
+  openList,
+  reload,
+  waitTab,
+  tabInfo
+} from './browser'
 import { notify } from './notify'
 import { addCatalog, pagePath } from '../catalog'
 import { catalog, object, savedState, startRequest } from '../protocol'
@@ -32,10 +44,12 @@ let listenerKey = '',
   badgeText: string | undefined
 let epoch = 0,
   current = -1,
-  working = ''
+  working: Job | undefined
 const stopping = new Set<string>()
 let chain = Promise.resolve(),
   initialized = false
+let lastRevision = 0
+let pauseOnRecovery = false
 // 只有此队列写入本地状态。停止信号可立即中断正在等待的页面操作。
 function queue<T>(run: () => Promise<T>) {
   const task = chain
@@ -48,7 +62,7 @@ function queue<T>(run: () => Promise<T>) {
       return run()
     })
     .finally(() => {
-      working = ''
+      working = undefined
       current = -1
     })
   chain = task.then(
@@ -59,16 +73,18 @@ function queue<T>(run: () => Promise<T>) {
 }
 async function load(): Promise<State> {
   const { state } = await chrome.storage.local.get('state')
-  if (state === undefined) return { presets: [], logs: [], revision: 0 }
+  if (state === undefined && !lastRevision) return { presets: [], logs: [], revision: 0 }
   savedState(state)
+  check(state.revision >= lastRevision, '本地记录回退，请先核对官网订单，勿重复启动', '任务')
+  lastRevision = state.revision
   return state
 }
 function log(s: State, message: string, kind: Issue = '任务', level: Entry['level'] = '信息') {
-  s.logs.unshift({ time: Date.now(), message: message.slice(0, 220), kind, level })
+  s.logs.unshift({ time: Date.now(), message: diagnostic(message).slice(0, 220), kind, level })
   s.logs.length = Math.min(300, s.logs.length)
 }
 async function observe(j: Job) {
-  if (j.tab < 0 || (!listening(j) && busy(j) && j.phase !== 'BACKOFF' && j.phase !== 'PRECHECK')) return
+  if (j.tab < 0 || (!listenerKey && !listening(j))) return
   listenerKey = listening(j) ? crypto.randomUUID() : ''
   const cmd = listenerKey
     ? {
@@ -77,6 +93,10 @@ async function observe(j: Job) {
         job: j.id,
         turn: j.checks,
         baseline: inventoryKey(j.hosts),
+        account: j.account,
+        sourceId: j.sourceId,
+        plan: j.plan,
+        until: j.until,
         due: Math.min(j.until, j.next)
       }
     : { op: 'unlisten' }
@@ -124,9 +144,17 @@ async function store(s: State, change?: 'job' | 'settings') {
   if (j && !locked(j)) j.ended ??= Date.now()
   // 任务与设置的写入需要互斥。页面身份另外验证，日志和型号缓存不撤销操作。
   if (change) s.revision++
+  savedState(s)
   try {
     await chrome.storage.local.set({ state: s })
+    lastRevision = s.revision
   } catch {
+    // 暂停或停止落盘失败后，不允许下一次唤醒按旧时间表继续。
+    if (change === 'job' && j && !busy(j) && !unresolved(j)) {
+      pauseOnRecovery = true
+      initialized = false
+      await chrome.storage.session.set({ active: false }).catch(() => {})
+    }
     throw new Fault('任务', '本地状态未保存，请检查扩展存储并核对官网订单')
   }
   if (change !== 'job') return
@@ -141,13 +169,18 @@ async function store(s: State, change?: 'job' | 'settings') {
   await Promise.all([j && schedule(j), Promise.allSettled([badge(), j && observe(j)])])
 }
 function ports(s: State, token: number, previousDocument?: string, documentId?: string): Ports {
-  working = s.job && !editable(s.job) ? s.job.id : ''
-  const cancelled = () => token !== epoch || stopping.has(working)
+  working = s.job && !editable(s.job) ? s.job : undefined
+  const cancelled = () => token !== epoch || (!!working && stopping.has(working.id))
+  let unreadable = false
   return {
     now: Date.now,
     openList: (active) => openList(active, cancelled),
     waitTab: (tab, kind) => waitTab(tab, kind, cancelled),
-    async reload(tab) {
+    async reload(tab, list) {
+      if (list) {
+        await reload(tab, undefined, cancelled, LIST, true)
+        return
+      }
       documentId = await reload(tab, previousDocument, cancelled)
       previousDocument = undefined
     },
@@ -158,10 +191,15 @@ function ports(s: State, token: number, previousDocument?: string, documentId?: 
     },
     async activeClone(id) {
       const { path, tab } = await tabInfo(id)
-      return tab.active && path === CLONE && tab.status === 'complete' && (await activeTab())?.id === id
+      return path === CLONE && (await foreground(tab))
     },
     async readJob() {
-      return (await load()).job
+      // 读回失效时不得用本轮内存副本覆盖存储。交给独立恢复流程核对。
+      unreadable = true
+      const saved = await load()
+      check(saved.job?.id === s.job?.id, '提交记录已变化，请核对官网', '任务')
+      unreadable = false
+      return saved.job
     },
     async ask(tab, c) {
       check(!cancelled(), '已取消', '任务')
@@ -185,7 +223,8 @@ function ports(s: State, token: number, previousDocument?: string, documentId?: 
       }
     },
     async save(job, level = '信息', kind = '任务') {
-      working = job.id
+      check(!unreadable, '无法回读提交保护，请核对官网，勿重复下单', '任务')
+      working = job
       // 启动后由任务持有库存。结束再读取当前活动页，避免每轮写两份主机表。
       if (job.id !== s.job?.id) {
         check(
@@ -343,18 +382,7 @@ async function review(s: State, j: Job, outcome: unknown) {
     j.phase = 'RECORDED'
     j.result = { status: '本人已确认创建成功，未关联新 ID' }
     j.reason = '已人工确认抢到，本次任务已结束'
-    log(
-      s,
-      '本人已确认 ' +
-        j.sourceId +
-        ' → ' +
-        j.picked.id +
-        ' ' +
-        j.picked.gpu +
-        ' × ' +
-        j.plan.count +
-        ' 已创建，未关联新 ID'
-    )
+    log(s, '本人已确认创建，未关联新 ID')
     await store(s, 'job')
     return
   }
@@ -384,9 +412,14 @@ async function review(s: State, j: Job, outcome: unknown) {
       '身份'
     )
     // 失败不能仅凭停留在提交之前的标签判断。重新导航，由官网加载独立的完整清单。
+    const opened = Date.now()
     const fresh = await ask(await openList(true), { op: 'scan' })
     check(
       fresh.kind === 'list' &&
+        fresh.documentKey !== page.documentKey &&
+        fresh.documentAt &&
+        fresh.documentAt >= opened - 1000 &&
+        fresh.documentAt <= Date.now() + 1000 &&
         reviewEvidence(j, fresh).canReject &&
         sameList(
           b.page.sources.map((x) => x.id),
@@ -408,8 +441,8 @@ async function review(s: State, j: Job, outcome: unknown) {
     check(target && target.id === outcome, '新 ID 或主机规格发生变化，请核对官网', '身份')
     j.result = { id: target.id, status: target.status }
     j.phase = 'RECORDED'
-    j.reason = '已确认抢到，本次任务已结束'
-    log(s, '已核对新实例 ' + target.id)
+    j.reason = '本人已核对新实例 ID，可用性和复制进度请在官网查看'
+    log(s, '本人已核对新实例 ID')
   }
   await store(s, 'job')
   if (j.result) await ports(s, epoch).notify('新实例 ID 已记录', j.result.id + ' · ' + j.result.status)
@@ -476,17 +509,7 @@ async function run(msg: Message, token: number) {
       case 'settings':
         check(editable(j) && s.revision === msg.revision, '请先核对当前设置', '配置')
         if (input === null) delete s.settings
-        else {
-          check(
-            object(input) &&
-              typeof input.interval === 'number' &&
-              typeof input.minutes === 'number' &&
-              typeof input.failures === 'number',
-            '设置无效',
-            '配置'
-          )
-          s.settings = runSettings({ interval: input.interval, minutes: input.minutes, failures: input.failures })
-        }
+        else s.settings = runSettings(input)
         break
       case 'test':
         await notify('AutoDL Watch', '这是本机提醒测试')
@@ -554,10 +577,19 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
       return
     }
     const signal = m.op === 'changed' || m.op === 'due'
-    if (signal && listenerKey && m.key !== listenerKey) return
+    if (!signal && m.op !== 'loaded' && m.op !== 'catalog') return
+    if (
+      signal &&
+      ((listenerKey && m.key !== listenerKey) ||
+        !Number.isSafeInteger(m.turn) ||
+        typeof m.job !== 'string' ||
+        (m.op === 'due' && !Number.isSafeInteger(m.due)))
+    )
+      return
     const token = epoch,
       keyAtLoad = listenerKey
     void queue(async () => {
+      if (token !== epoch || (signal && m.key !== listenerKey)) return
       const s = await load(),
         j = s.job
       if (m.op === 'catalog' && catalog(m.item)) {
@@ -593,7 +625,7 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
   const stop = (m.op === 'pause' || m.op === 'stop') && typeof m.job === 'string' ? m.job : ''
   if (stop) {
     stopping.add(stop)
-    if (working === stop) {
+    if (working?.id === stop) {
       epoch++
       cancel(current)
     }
@@ -610,6 +642,14 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
   return true
 })
 function detached(id: number, replacement = -1) {
+  if (
+    working &&
+    (working.tab === id || working.listTab === id) &&
+    (working.phase === 'VALIDATING' || working.phase === 'CONFIRMING')
+  ) {
+    epoch++
+    cancel(current)
+  }
   void queue(async () => {
     const s = await load(),
       j = s.job
@@ -657,10 +697,10 @@ async function initialize() {
     j = s.job
   const { active } = await chrome.storage.session.get('active')
   if (!(await recoverOrder(s)) && j && busy(j)) {
-    if (!active) {
+    if (active !== true || pauseOnRecovery) {
       j.phase = 'PAUSED'
       j.next = 0
-      j.reason = '浏览器或扩展已重启，请核对原页面后继续'
+      j.reason = '浏览器、扩展或存储操作中断，请核对原页面后继续'
       log(s, j.reason, '任务', '警告')
       await store(s, 'job')
     } else {
@@ -668,7 +708,8 @@ async function initialize() {
       await tick()
     }
   }
-  if (!active) await chrome.storage.session.set({ active: true })
+  if (active !== true) await chrome.storage.session.set({ active: true })
+  pauseOnRecovery = false
 }
 chrome.runtime.onStartup.addListener(() => {
   void queue(tick)

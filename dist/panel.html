@@ -197,11 +197,17 @@
             </label>
           </div>
           <div id="scope" aria-live="polite"></div>
+          <label class="limit">
+            整机报价上限 · 元/时
+            <input id="hourLimit" type="text" inputmode="decimal" maxlength="9" autocomplete="off"
+              placeholder="本次必填" aria-describedby="limitHint" />
+          </label>
+          <p id="limitHint"></p>
           <label class="check">
             <input id="payConsent" type="checkbox" autocomplete="off" />
             <span>
               <span id="grantText"></span>
-              允许自动通过本单已识别的兼容提示或一致的费用明细。按开机时平台价付费至关机，不设价格上限。
+              已核实镜像兼容，允许自动通过本单已识别的 GPU 兼容提示一次。费用弹窗由我核对。
             </span>
           </label>
         </section>

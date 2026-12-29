@@ -4,7 +4,7 @@
 
 **[下载 Edge 扩展](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-edge.zip)**　[下载源码](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-source.zip)　[使用指南](docs/user-guide.md)　[测试报告](docs/test-report.md)
 
-v1.0.11 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
+v1.1.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 
 ## 适合谁
 
@@ -20,7 +20,7 @@ v1.0.11 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项�
 
 <img src="docs/preview.png" width="760" alt="AutoDL Watch 侧栏。左侧多选 RTX 5090 和 4090，右侧显示空闲不足、符合条件和 CUDA 版本不符的主机。">
 
-*隔离 Edge 中的实际扩展界面。实例、库存和报价均为本机测试数据。*
+*使用隔离 Edge 渲染本版侧栏，实例、库存和报价均为本机测试数据。*
 
 ## 选择运行模式
 
@@ -28,7 +28,7 @@ v1.0.11 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项�
 | --- | --- | --- |
 | 模拟检查（默认） | 一轮结束 | 选机并核价，不提交 |
 | 监控提醒 | 在设定时限内继续等待 | 停止刷新，尝试发送桌面通知和提示音，由本人决定是否创建 |
-| 单次抢卡（付费） | 默认持续等待，可选只查一轮 | 按本次授权最多尝试创建并开机 1 台 |
+| 单次抢卡（付费） | 默认持续等待，可选只查一轮 | 网页整机报价在本次授权上限内时，最多尝试创建并开机 1 台 |
 
 扩展只读网页已加载的主机行，按网页顺序选第一台合格主机。多种型号满足其一即可，卡数须在同一台主机上满足。默认最低 CUDA 为 13.0，13.2 符合。网页标注的是驱动支持能力，镜像兼容性请自行核对。
 
@@ -38,9 +38,10 @@ v1.0.11 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项�
 ## 费用和订单
 
 > [!WARNING]
-> **单次抢卡以开机时平台价计费，不设价格上限。** 停止等卡、关闭侧栏或达到时限都不会关机。请在官网管理实例，并核对[计费规则](https://www.autodl.com/docs/price/)。
+> **单次抢卡须填写整机每小时报价上限。** 扩展只能核对当时的网页报价，无法锁定开机价或限制账单总额。按开机时平台价计费，停止扩展不会关机。用完请到官网关机并核对[计费规则](https://www.autodl.com/docs/price/)。
 
-- 提交前核对来源、账号显示、配置、库存、整机报价、零日费及零扩容。只有本次已识别的兼容提示或与本单完全匹配的费用明细，才可自动继续一次。
+- 上限按整机计算，单卡现价乘卡数不得超过上限，且须与页面配置费用一致。日费必须为零，不允许扩容。提交时请让选机页保持前台。
+- 仅自动通过一次[已识别的 GPU 兼容提示](docs/research.md#创建确认与结果)。费用弹窗和未知提示请在官网核对。点击创建本身就可能产生费用。
 - 结果不明时保留记录，阻止本安装再次付费。请先[核对官网订单和新实例](docs/user-guide.md#核对结果)。创建、可用和复制完成需分别确认。重要数据请独立备份。
 - **更新前先核完订单，停止监控。** 在原目录更新文件，在扩展页点「重新加载」，再刷新 AutoDL 页面。不要清除数据、卸载或用其他副本重复尝试。
 
@@ -52,13 +53,15 @@ v1.0.11 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项�
 
 ## 开发和许可
 
-使用 Node.js 24、npm、Windows PowerShell 和 Edge。运行 `install.cmd` 安装锁定依赖。普通使用者只需扩展包。
+推荐 Node.js 24.15 或更高的 24.x、npm、Windows PowerShell 和 Edge。运行 `install.cmd` 安装锁定依赖。普通使用者只需扩展包。
 
 | 命令 | 用途 |
 | --- | --- |
 | `build.cmd` | 类型检查并构建可加载的 `dist` |
 | `test.cmd` | 构建、自动化测试与静态检查 |
 | `release.cmd` | 完整校验、打包、解压比对及隔离 Edge 模拟验收 |
+
+`main` 和拉取请求的 Windows 检查还会运行依赖审计，并核对 `dist/` 和 `release/` 与当前提交是否一致。[发行复核](docs/maintenance.md#发行复核)
 
 [架构](docs/architecture.md) · [网页适配](docs/research.md) · [维护指南](docs/maintenance.md#网页适配)
 

@@ -35,6 +35,11 @@ export function sleepingList(tab: chrome.tabs.Tab) {
     (tab.discarded ? tab.status === 'unloaded' : !!tab.frozen && tab.status === 'complete')
   )
 }
+export async function foreground(tab: chrome.tabs.Tab) {
+  if (!tab.active || tab.pendingUrl || tab.status !== 'complete') return false
+  const window = await chrome.windows.get(tab.windowId)
+  return window.focused && window.state !== 'minimized'
+}
 export async function ask(
   tab: number,
   command: Command,
@@ -49,12 +54,7 @@ export async function ask(
   }
   if (command.op === 'reloadCheck' && info.status === 'loading') await waitTab(tab, 'clone', cancelled)
   if (command.op === 'confirmOnce') {
-    const [front] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
-    check(
-      info.active && info.status === 'complete' && path === CLONE && front?.id === tab,
-      '选机页已切换，未发送创建，请核对官网',
-      '任务'
-    )
+    check(path === CLONE && (await foreground(info)), '选机页已切换，未发送创建，请核对官网', '任务')
   }
   check(!cancelled?.(), '操作已取消', '任务')
   check(path === LIST || path === CLONE, '请打开容器实例列表或克隆选机页')
@@ -63,7 +63,8 @@ export async function ask(
   function changed(id: number, update: chrome.tabs.OnUpdatedInfo) {
     if (id === tab && (update.status === 'loading' || update.url)) replaced = true
   }
-  if (scanning) chrome.tabs.onUpdated.addListener(changed)
+  const bound = scanning || command.op === 'select' || command.op === 'confirmOnce'
+  if (bound) chrome.tabs.onUpdated.addListener(changed)
   let result: unknown
   try {
     result = await limit(
@@ -80,12 +81,11 @@ export async function ask(
     if (e instanceof Fault) throw e
     throw new Fault('加载', '网页脚本未连接，请刷新 AutoDL 标签页后重试')
   } finally {
-    if (scanning) chrome.tabs.onUpdated.removeListener(changed)
+    if (bound) chrome.tabs.onUpdated.removeListener(changed)
   }
   check(!replaced, '页面发生切换或刷新，请等待读取新页面', '加载')
   check(reply(result), '网页回复格式异常，请刷新 AutoDL 页面')
   if (!result.ok) throw new Fault(result.kind, result.message)
-  if (scanning) check(result.page.documentKey, '网页脚本尚未更新，请刷新 AutoDL 页面后重试', '网页')
   return result.page
 }
 export async function waitTab(tab: number, kind: 'list' | 'clone', cancelled?: () => boolean) {
@@ -132,10 +132,21 @@ let waiting: ((sender: chrome.runtime.MessageSender) => boolean) | undefined
 export function acceptDocument(sender: chrome.runtime.MessageSender) {
   return waiting?.(sender) === true
 }
-export async function reload(id: number, previousDocument?: string, cancelled?: () => boolean, expected = CLONE) {
+export async function reload(
+  id: number,
+  previousDocument?: string,
+  cancelled?: () => boolean,
+  expected = CLONE,
+  refreshList = false
+) {
   const { path, tab } = await tabInfo(id, expected === LIST)
   check(path === expected, '待刷新标签已切换，请先核对网页')
-  if (expected === LIST) check(sleepingList(tab), '原实例列表状态已变化，请激活列表后继续')
+  check(!tab.pendingUrl, '受控页面正在跳转，请核对网页')
+  if (expected === LIST)
+    check(
+      sleepingList(tab) || (refreshList && !tab.active && tab.status === 'complete'),
+      '原实例列表状态已变化，请激活列表后继续'
+    )
   check(!cancelled?.(), '已取消', '任务')
   let finish!: (documentId?: string) => void
   const loaded = new Promise<string | undefined>((resolve) => {

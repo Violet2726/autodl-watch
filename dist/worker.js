@@ -5,7 +5,7 @@
   var LIST = "/console/instance/list";
   var CLONE = "/cloneInstance";
   var MIN_REFRESH_SECONDS = 0.1;
-  var CREATE_PROMPT = "仅在本单兼容提示或一致的创建费用明细中自动继续一次";
+  var CREATE_PROMPT = "仅对本单已核实的 GPU 兼容提示自动继续一次";
   var instancePattern = /^[a-z0-9]{10}-[a-z0-9]{8}$/;
   var issues = ["登录", "权限", "网页", "网络", "加载", "配置", "库存", "费用", "身份", "任务"];
   var Fault = class extends Error {
@@ -42,9 +42,9 @@
     STOPPED: "已停止",
     BACKOFF: "等待重试",
     LOGIN_REQUIRED: "请重新登录",
-    CONFIRMING: "等待官网二次确认",
+    CONFIRMING: "已锁定提交",
     VERIFYING: "待人工核对",
-    RECORDED: "已确认抢到",
+    RECORDED: "已记录核对结果",
     REJECTED: "已确认创建失败"
   };
   var busy = (j) => !!j && ["PRECHECK", "NAVIGATING", "MONITORING", "VALIDATING", "BACKOFF"].includes(j.phase);
@@ -79,24 +79,46 @@
       h.cents
     ])
   );
-  var sameList = (a, b) => a.length === b.length && new Set(a).size === a.length && a.every((x) => b.includes(x));
+  var diagnostic = (message) => message.replace(/https?:\/\/\S+/gi, "[网址]").replace(/[a-z0-9]{10}-[a-z0-9]{8}/gi, "[实例]").replace(/[0-9a-f]{64}/gi, "[账号摘要]").replace(/[\r\n\t]+/g, " ");
+  function sameList(a, b) {
+    if (a.length !== b.length) return false;
+    const remaining = new Set(a);
+    return remaining.size === a.length && b.every((item) => remaining.delete(item));
+  }
 
   // src/filters.ts
   function runSettings(input) {
+    check(
+      input && typeof input === "object" && "interval" in input && "minutes" in input && "failures" in input,
+      "运行设置不完整",
+      "配置"
+    );
     const { interval, minutes, failures } = input;
     check(
-      Number.isFinite(interval) && Number.isInteger(interval * 10) && interval >= MIN_REFRESH_SECONDS && interval <= 86400,
+      typeof interval === "number" && Number.isInteger(interval * 10) && interval >= MIN_REFRESH_SECONDS && interval <= 86400,
       "刷新间隔须为 0.1 至 86400 秒，最多一位小数",
       "配置"
     );
     check(
-      Number.isInteger(minutes) && minutes >= 1 && minutes <= 10080,
+      typeof minutes === "number" && Number.isInteger(minutes) && minutes >= 1 && minutes <= 10080,
       "最长时长须为 1 至 10080 分钟的整数",
       "配置"
     );
-    check(Number.isInteger(failures) && failures >= 1 && failures <= 100, "连续异常次数须为 1 至 100 的整数", "配置");
+    check(
+      typeof failures === "number" && Number.isInteger(failures) && failures >= 1 && failures <= 100,
+      "连续异常次数须为 1 至 100 的整数",
+      "配置"
+    );
     return { interval, minutes, failures };
   }
+  function checkLimit(cents) {
+    check(
+      typeof cents === "number" && Number.isSafeInteger(cents) && cents > 0 && cents <= 99999999,
+      "请填写整机每小时报价上限，范围 0.01 至 999999.99 元",
+      "费用"
+    );
+  }
+  var validModel = (x) => typeof x === "string" && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>,，、]/u.test(x);
   function validate(input) {
     check(input && typeof input === "object" && !Array.isArray(input), "配置格式不正确", "配置");
     const p = input;
@@ -112,15 +134,14 @@
       valid(Number.isSafeInteger(p[key]) && p[key] >= min && p[key] <= max, "请检查 GPU 数量及可扩容空间");
     }
     valid(p.billing === "按量计费" && typeof p.copy === "boolean" && typeof p.extraPage === "boolean");
-    valid(typeof p.region === "string" && /^[\p{L}\d -]{1,32}$/u.test(p.region), "请读取源实例所在地区");
+    valid(
+      typeof p.region === "string" && p.region.trim() === p.region && /^[\p{L}\d][\p{L}\d -]{0,31}$/u.test(p.region),
+      "请读取源实例所在地区"
+    );
     for (const v of [p.cuda, p.driver])
       valid(typeof v === "string" && (!v || /^\d{1,4}(\.\d{1,4}){0,3}$/.test(v)), "版本号格式有误");
     valid(Array.isArray(p.models) && p.models.length >= 1 && p.models.length <= 8, "请填写 1 至 8 种 GPU 型号");
-    valid(
-      p.models.every(
-        (x) => typeof x === "string" && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>]/u.test(x)
-      )
-    );
+    valid(p.models.every(validModel), "请按网页型号填写，多个型号用逗号分隔");
     valid(new Set(p.models).size === p.models.length, "请去掉重复型号");
     return p;
   }
@@ -138,36 +159,41 @@
     });
   }
   function versionOK(v, min) {
+    if (!/^[1-9]\d{0,3}(\.\d{1,4}){0,3}$/.test(v)) return false;
     if (!min) return true;
-    if (!/^\d+(\.\d+){0,3}$/.test(v)) return false;
     const a = v.split(".").map(Number), b = min.split(".").map(Number);
     for (let i = 0; i < Math.max(a.length, b.length); i++)
       if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
     return true;
   }
   var FRESH = 25e3;
-  function reasons(h, p, now) {
+  function reasons(h, p, now, hourLimit) {
     const r = [];
-    if (!Number.isFinite(h.at) || now < h.at || now - h.at > FRESH) r.push("快照已过期");
+    if (!Number.isSafeInteger(h.at) || h.at <= 0 || now < h.at || now - h.at > FRESH) r.push("快照已过期");
     if (!p.models.includes(h.gpu)) r.push("型号不符");
     if (!h.region || h.region !== p.region) r.push("地区不符");
     if (h.billing !== p.billing) r.push("计费不符");
-    if (!Number.isSafeInteger(h.free) || !Number.isSafeInteger(h.total) || h.free < 0 || h.free > h.total || h.total < 1)
+    if (!Number.isSafeInteger(h.free) || !Number.isSafeInteger(h.total) || h.free < 0 || h.free > h.total || h.total < 1 || h.total > 64)
       r.push("库存无效");
     else if (h.free < p.count) r.push("空闲不足");
     if (!h.enabled) r.push("页面不可选");
     if (!h.cents || h.cents > 99999999 || !Number.isSafeInteger(h.cents) || h.cents < 0) r.push("单价或单位未知");
-    for (const [v, name] of [
-      [h.cpu, "CPU"],
-      [h.memory, "内存"],
-      [h.disk, "数据盘"],
-      [h.expand, "可扩容"]
+    else if (hourLimit !== void 0 && h.cents * p.count > hourLimit) r.push("超过整机报价上限");
+    if (h.vram === null || !Number.isFinite(h.vram) || h.vram <= 0) r.push("显存未知");
+    if (!h.cpuModel.trim() || /^[-—]+$|^未知$/.test(h.cpuModel)) r.push("CPU 型号未知");
+    for (const [v, name, min] of [
+      [h.cpu, "CPU", 1],
+      [h.memory, "内存", 1],
+      [h.disk, "数据盘", 1],
+      [h.expand, "可扩容", 0]
     ])
-      if (v === null || !Number.isFinite(v) || v < 0) r.push(name + "未知");
+      if (v === null || !Number.isSafeInteger(v) || v < min || !Number.isSafeInteger(v * p.count))
+        r.push(name + "未知");
     if (h.expand !== null && h.expand < p.minExpand) r.push("可扩容不足");
-    if (p.cuda && !h.driver && h.cuda === "99") r.push("驱动缺失，CUDA 99 无法核实");
-    else if (!versionOK(h.cuda, p.cuda)) r.push(h.cuda ? "CUDA " + h.cuda + " 不满足 ≥ " + p.cuda : "CUDA 版本未知");
-    if (!versionOK(h.driver, p.driver)) r.push("驱动不符");
+    if (/^99(?:\.|$)/.test(h.cuda)) r.push("CUDA 99 无法核实");
+    else if (!versionOK(h.cuda, p.cuda))
+      r.push(h.cuda && p.cuda ? "CUDA " + h.cuda + " 不满足 ≥ " + p.cuda : "CUDA 版本未知");
+    if (!versionOK(h.driver, p.driver)) r.push(h.driver && p.driver ? "驱动不符" : "驱动版本未知");
     if (!/^[A-Za-z0-9-]+机$/.test(h.id)) r.push("主机编号未知");
     return r;
   }
@@ -176,8 +202,9 @@
   }
 
   // src/authorization.ts
-  function scope(account2, sourceId, p, wait) {
+  function scope(account2, sourceId, p, wait, hourLimit) {
     validate(p);
+    checkLimit(hourLimit);
     check(account2 && instancePattern.test(sourceId), "请先选择来源并核对完整 ID", "身份");
     return JSON.stringify([
       CREATE_PROMPT,
@@ -197,6 +224,7 @@
       p.failures,
       wait,
       1,
+      hourLimit,
       "开机时平台价",
       0
     ]);
@@ -211,7 +239,7 @@
   function assertAuthorized(job, now) {
     const a = job.authorization;
     check(
-      job.mode === "once" && a && a.task === job.id && a.platformAllowed === true && a.acceptPlatformRate === true && a.scope === scope(job.account, job.sourceId, job.plan, job.waitForStock === true) && job.until === a.issued + job.plan.minutes * 6e4 && now >= a.issued && now < job.until && job.source.id === job.sourceId && job.source.region === job.plan.region && job.source.status === "已关机" && job.baselineComplete === true && job.baseline.includes(job.sourceId) && job.baseline.every((id2) => instancePattern.test(id2)) && new Set(job.baseline).size === job.baseline.length && Number.isSafeInteger(a.issued) && a.issued <= job.started && job.started - a.issued <= 3e4,
+      job.mode === "once" && a && a.task === job.id && a.platformAllowed === true && a.acceptPlatformRate === true && job.hourLimit !== void 0 && a.scope === scope(job.account, job.sourceId, job.plan, job.waitForStock, job.hourLimit) && job.until === a.issued + job.plan.minutes * 6e4 && now >= job.started && now < job.until && job.source.id === job.sourceId && job.source.region === job.plan.region && job.source.status === "已关机" && job.baselineComplete === true && job.baseline.includes(job.sourceId) && job.baseline.every((id2) => instancePattern.test(id2)) && new Set(job.baseline).size === job.baseline.length && Number.isSafeInteger(a.issued) && a.issued <= job.started && job.started - a.issued <= 3e4,
       "本次任务缺少有效付费授权，请停止后重新开始",
       "权限"
     );
@@ -229,6 +257,7 @@
   function failure(job, err, now) {
     const fault = err instanceof Fault ? err : new Fault("网页", "出现未识别异常，已暂停");
     delete job.ended;
+    delete job.picked;
     job.lastError = fault.message;
     const temporary = ["网络", "加载", "库存"].includes(fault.kind);
     job.errors = temporary ? job.errors + 1 : 0;
@@ -245,13 +274,14 @@
     const h = job.picked;
     if (!h || !job.baselineComplete || !page2?.complete || page2.account !== job.account)
       return { target: void 0, canReject: false };
-    const added = page2.sources.filter(
-      (s) => !job.baseline.includes(s.id) && s.region === h.region && s.machine === h.id
-    );
+    const before = new Set(job.baseline);
+    const added = page2.sources.filter((s) => !before.has(s.id) && s.region === h.region && s.machine === h.id);
     const matches = added.filter((s) => s.gpu === h.gpu && s.count === job.plan.count);
     return {
       target: matches.length === 1 ? matches[0] : void 0,
-      canReject: job.phase === "VERIFYING" && !added.length && page2.sources.some((s) => s.id === job.sourceId)
+      canReject: job.phase === "VERIFYING" && !added.length && page2.sources.some(
+        (s) => s.id === job.sourceId && s.region === job.source.region && s.machine === job.source.machine && s.gpu === job.source.gpu && s.count === job.source.count
+      )
     };
   }
   function verifyPage(page2, j) {
@@ -282,6 +312,10 @@
     }
     async phase(j, p, s) {
       this.alive();
+      if (p === "STOPPED") {
+        j.next = 0;
+        delete j.picked;
+      }
       j.phase = p;
       j.reason = s;
       await this.io.save(j);
@@ -294,6 +328,13 @@
       check(cmd.op === "reloadCheck" || configured, "选机页筛选条件变化", "配置");
       this.alive(j);
       const received = this.io.now();
+      const { documentAt, documentKey } = page2;
+      check(
+        documentKey && documentAt && documentAt <= received + 1e3 && (!("documentKey" in cmd) || cmd.documentKey === documentKey),
+        "选机文档已更换或时间异常，请重新读取",
+        "身份"
+      );
+      const expired = received - documentAt > FRESH;
       check(received >= sent, "系统时间发生回拨，请校准后继续", "任务");
       check(received - sent <= FRESH, "读取主机耗时超过 25 秒，未使用本轮数据", "加载");
       check(
@@ -305,14 +346,12 @@
       for (const h of page2.hosts) {
         const age = received - h.at;
         check(Number.isSafeInteger(h.at) && age >= -1e3, "网页与后台时间不一致，请刷新选机页后继续", "任务");
-        check(age <= FRESH, "主机数据已超过 25 秒，未使用本轮数据", "加载");
-        if (age < 0) h.at = sent;
+        check(expired || age <= FRESH, "主机数据已超过 25 秒，未使用本轮数据", "加载");
+        h.at = Math.min(documentAt, age < 0 ? sent : h.at);
       }
-      return { hosts: page2.hosts, received, configured };
+      return { hosts: page2.hosts, received, configured, documentKey, expired };
     }
-    async verifyList(j) {
-      const list = await this.io.ask(j.listTab, { op: "scan" });
-      this.alive(j);
+    checkSource(j, list) {
       check(list.kind === "list" && list.account === j.account, "请核对原列表及登录账号", "身份");
       const source2 = getSource(list, j.sourceId, j.plan);
       check(
@@ -322,26 +361,51 @@
       );
       if (j.mode === "once") {
         check(list.complete, "原实例列表不完整，请清空筛选并在一页显示全部实例", "身份");
+        const before = new Set(j.baseline);
         check(
           !list.sources.some(
-            (s) => !j.baseline.includes(s.id) && s.region === j.plan.region && j.plan.models.includes(s.gpu) && s.count === j.plan.count
+            (s) => !before.has(s.id) && s.region === j.plan.region && j.plan.models.includes(s.gpu) && s.count === j.plan.count
           ),
           "已有新增实例符合本次目标，请先到官网核实，避免重复创建",
+          "身份"
+        );
+      }
+    }
+    async verifyList(j, beforePayment = false) {
+      const scan = async () => {
+        const page2 = await this.io.ask(j.listTab, { op: "scan" });
+        this.alive(j);
+        this.checkSource(j, page2);
+        return page2;
+      };
+      let list = await scan();
+      if (beforePayment) {
+        if (list.documentAt && this.io.now() - list.documentAt > FRESH) {
+          const previous = list.documentKey;
+          await this.io.reload(j.listTab, true);
+          this.alive(j);
+          list = await scan();
+          check(list.documentKey && list.documentKey !== previous, "原实例列表未完成刷新，请核对后继续", "身份");
+        }
+        const now = this.io.now();
+        check(
+          list.documentAt && list.documentAt <= now + 1e3 && now - list.documentAt <= FRESH,
+          "无法核实来源页面时间，请刷新原列表后继续",
           "身份"
         );
         j.baseline = list.sources.map((s) => s.id);
       }
       j.sourceCheckedAt = this.io.now();
     }
-    async submitOnce(j) {
+    async submitOnce(j, documentKey) {
       const io = this.io, h = j.picked;
       check(j.phase === "VALIDATING" && h?.selected && j.attempted === void 0, "没有可提交的单次任务", "任务");
-      await this.verifyList(j);
+      await this.verifyList(j, true);
       check(await io.activeClone(j.tab), "请先定位至当前选机页", "网页");
       this.alive(j);
       const now = io.now();
       assertAuthorized(j, now);
-      check(!reasons(h, j.plan, now).length, "报价已过期或主机不符，请重查", "费用");
+      check(!reasons(h, j.plan, now, j.hourLimit).length, "报价已过期、超限或主机不符，请重查", "费用");
       j.attempted = now;
       j.phase = "CONFIRMING";
       j.reason = "已锁定本次提交，正在核对官网确认流程";
@@ -357,12 +421,13 @@
       }
       const saved = await io.readJob();
       check(
-        saved?.id === j.id && saved.phase === "CONFIRMING" && saved.attempted === now && saved.tab === j.tab && saved.listTab === j.listTab && saved.authorization?.scope === j.authorization?.scope && sameList(saved.baseline, j.baseline) && saved.picked?.selected && saved.picked.at === h.at && sameOffer(saved.picked, h),
+        saved?.id === j.id && saved.phase === "CONFIRMING" && saved.attempted === now && saved.tab === j.tab && saved.listTab === j.listTab && saved.hourLimit === j.hourLimit && saved.started === j.started && saved.until === j.until && saved.authorization?.scope === j.authorization?.scope && sameList(saved.baseline, j.baseline) && saved.picked?.selected && saved.picked.at === h.at && sameOffer(saved.picked, h),
         "无法核实本次提交记录",
         "任务"
       );
-      if (io.cancelled() || io.now() >= j.until || reasons(h, j.plan, io.now()).length) {
+      if (io.cancelled() || io.now() >= j.until || reasons(h, j.plan, io.now(), j.hourLimit).length) {
         delete j.attempted;
+        delete j.picked;
         j.phase = io.now() >= j.until ? "STOPPED" : "PAUSED";
         j.reason = io.cancelled() ? "已在发送创建前取消，未下单" : "时限或报价已失效，未发送创建，请重新核对";
         await io.save(j, "警告");
@@ -373,6 +438,8 @@
       const submitted = verifyPage(
         await io.ask(j.tab, {
           op: "confirmOnce",
+          documentKey,
+          hourLimit: j.hourLimit,
           prompt: CREATE_PROMPT,
           taskId: j.id,
           account: j.account,
@@ -384,7 +451,7 @@
         j
       );
       check(
-        submitted.count === j.plan.count && sameList(submitted.models, j.plan.models) && submitted.hosts.some((x) => x.selected && sameOffer(h, x)),
+        submitted.documentKey === documentKey && submitted.count === j.plan.count && sameList(submitted.models, j.plan.models) && submitted.hosts.some((x) => x.selected && sameOffer(h, x)),
         "创建回执不符，结果未确认",
         "任务"
       );
@@ -400,15 +467,17 @@
       const at = this.io.now();
       check(typeof input.permission === "boolean", "请核对监控许可", "权限");
       const wait = input.permission;
-      if (input.mode === "once")
-        checkGrant(input.authorization, scope(bound.page.account, input.sourceId, plan, wait), at);
+      if (input.mode === "once") {
+        checkLimit(input.hourLimit);
+        checkGrant(input.authorization, scope(bound.page.account, input.sourceId, plan, wait, input.hourLimit), at);
+      }
       this.alive();
       const live = await this.io.ask(bound.tab, { op: "scan" });
       check(live.documentKey === bound.page.documentKey, "网页已经刷新，请等待读取新页面后再开始", "身份");
       check(live.account === bound.page.account && live.kind === bound.page.kind, "页面已切换，请重新读取", "身份");
       if (live.kind === "clone") {
         check(
-          live.sourceId === input.sourceId && live.copy === plan.copy && live.region === plan.region && live.billing === plan.billing,
+          bound.page.kind === "clone" && bound.page.sourceId === live.sourceId && bound.page.copy === live.copy && bound.page.region === live.region && live.sourceId === input.sourceId && live.copy === plan.copy && live.region === plan.region && live.billing === plan.billing,
           "克隆页源、地区、数据盘或计费与方案不符",
           "配置"
         );
@@ -427,6 +496,14 @@
       }
       check(list.kind === "list" && list.account === live.account, "未找到同账号的实例列表", "身份");
       const source2 = getSource(list, input.sourceId, plan);
+      if (bound.page.kind === "list") {
+        const prior = getSource(bound.page, input.sourceId, plan);
+        check(
+          prior.gpu === source2.gpu && prior.count === source2.count && prior.machine === source2.machine,
+          "来源规格与授权时不符，请重新读取",
+          "身份"
+        );
+      }
       if (input.mode === "once")
         check(list.complete, "单次抢卡要求无筛选且全部实例在同一页，请调整列表后重读", "身份");
       this.alive();
@@ -456,14 +533,16 @@
       };
       if (input.mode === "once") {
         check(input.authorization, "缺少本次授权", "权限");
-        job.authorization = { ...input.authorization, task: job.id };
+        const { scope: scope2, issued, acceptPlatformRate, platformAllowed } = input.authorization;
+        job.authorization = { scope: scope2, issued, acceptPlatformRate, platformAllowed, task: job.id };
+        job.hourLimit = input.hourLimit;
         job.until = job.authorization.issued + plan.minutes * 6e4;
         assertAuthorized(job, this.io.now());
       }
       await this.phase(job, "PRECHECK", "源实例已关机，已记录现有实例");
-      await this.cycle(job, "start");
+      await this.cycle(job, "start", live.kind === "clone" ? live : void 0);
     }
-    async cycle(j, why) {
+    async cycle(j, why, initial) {
       const io = this.io;
       const reloaded = why === "page";
       if (j.attempted !== void 0 || (why === "change" || reloaded) && !listening(j)) return;
@@ -472,8 +551,7 @@
       if (io.now() >= j.until) return this.phase(j, "STOPPED", "已达到最大监控时长");
       if (why === "alarm" && j.next > io.now() && io.now() >= j.last && io.now() >= j.started) return;
       const delayed = why === "change" && io.now() - j.last > FRESH;
-      if (delayed && io.now() < j.next) return;
-      const change = why === "change" && !delayed;
+      const change = why === "change" && (!delayed || io.now() < j.next);
       const local = reloaded || change;
       const routine = (why === "alarm" || delayed) && listening(j);
       const refreshAt = j.nextRefresh ?? j.next;
@@ -486,7 +564,13 @@
           check(j.tab >= 0 && j.tab !== j.listTab, "导航未完成，请停止后重新开始", "网页");
           if (!routine) await this.phase(j, "PRECHECK", "重新核对账号与源实例");
         }
-        const g = { account: j.account, sourceId: j.sourceId, plan: j.plan, until: j.until };
+        const g = {
+          account: j.account,
+          sourceId: j.sourceId,
+          plan: j.plan,
+          until: j.until,
+          hourLimit: j.hourLimit
+        };
         const sourceAge = io.now() - (j.sourceCheckedAt ?? 0);
         const required = reloaded || !local && !routine || !j.sourceCheckedAt || sourceAge < 0;
         if (why !== "start" && (required || sourceAge >= 3e4)) {
@@ -494,6 +578,7 @@
           else await this.verifyList(j);
         }
         let ready;
+        let replaced;
         if (j.tab < 0) {
           await this.phase(j, "NAVIGATING", "在独立标签页进入克隆设置");
           j.tab = await io.openList(true);
@@ -502,14 +587,19 @@
           this.alive(j);
           await io.ask(j.tab, { ...g, op: "enter" });
           await io.waitTab(j.tab, "clone");
+        } else if (initial?.documentAt && io.now() - initial.documentAt > FRESH) {
+          replaced = initial.documentKey;
+          await io.reload(j.tab);
         } else if (why !== "start" && !local) {
           const existing = await this.inventory(j, { ...g, op: "reloadCheck" });
-          if (routine && existing.configured && existing.received >= j.last && existing.received - j.last <= FRESH && existing.hosts.some((h2) => !reasons(h2, j.plan, existing.received).length)) {
+          check(!routine || existing.configured, "网页筛选条件已变化，请恢复原条件后继续", "配置");
+          if (routine && !existing.expired && existing.received >= j.last && existing.received - j.last <= FRESH && existing.hosts.some((h2) => !reasons(h2, j.plan, existing.received, j.hourLimit).length)) {
             ready = existing;
           } else if (continuous(j) && io.now() >= refreshAt) {
             this.alive(j);
+            replaced = existing.documentKey;
             await io.reload(j.tab);
-          } else if (continuous(j) && j.last && io.now() - j.last > FRESH) {
+          } else if (continuous(j) && j.last && (existing.expired || io.now() - j.last > FRESH)) {
             j.next = refreshAt;
             return await this.phase(j, "MONITORING", "上次库存已过期，等待原定时间刷新");
           }
@@ -517,10 +607,16 @@
         this.alive(j);
         if (!local && !routine) await this.phase(j, "MONITORING", "同步网页型号和卡数，读取主机");
         const page2 = ready ?? await this.inventory(j, { ...g, op: change ? "inspect" : "configure" });
+        check(!replaced || page2.documentKey !== replaced, "页面刷新尚未产生新文档，未采用原表", "加载");
+        if (change && (delayed || page2.expired)) {
+          j.next = refreshAt;
+          return await this.phase(j, "MONITORING", "库存已过期，等待原定时间刷新");
+        }
+        check(!page2.expired, "选机文档已过期，请刷新选机页", "加载");
         j.checks++;
         j.last = page2.received;
         j.hosts = page2.hosts;
-        const first = page2.hosts.find((h2) => !reasons(h2, j.plan, j.last).length);
+        const first = page2.hosts.find((h2) => !reasons(h2, j.plan, j.last, j.hourLimit).length);
         if (!first) {
           j.errors = 0;
           if (!continuous(j)) {
@@ -540,17 +636,24 @@
         const final = await this.inventory(j, {
           ...g,
           op: "select",
+          documentKey: page2.documentKey,
           expected: first,
           taskId: j.mode === "once" ? j.id : void 0
         });
-        const h = final.hosts.find((h2) => h2.selected && sameOffer(first, h2) && !reasons(h2, j.plan, io.now()).length);
-        check(h && !reasons(first, j.plan, io.now()).length, "复核时库存、报价或配置已变化", "库存");
+        const h = final.hosts.find(
+          (h2) => h2.selected && sameOffer(first, h2) && !reasons(h2, j.plan, io.now(), j.hourLimit).length
+        );
+        check(
+          h && !final.expired && !reasons(first, j.plan, io.now(), j.hourLimit).length,
+          "复核时库存、报价或配置已变化",
+          "库存"
+        );
         j.hosts = final.hosts;
         j.picked = { ...h, at: first.at };
         j.errors = 0;
         j.next = 0;
         if (j.mode === "once") {
-          await this.submitOnce(j);
+          await this.submitOnce(j, page2.documentKey);
           return;
         }
         await this.phase(
@@ -598,15 +701,15 @@
   var text = (v, max = 128) => typeof v === "string" && v.length <= max;
   var nonempty = (v, max = 128) => text(v, max) && !!v.trim();
   var id = (v) => text(v) && instancePattern.test(v);
-  var int = (v, min = 0) => typeof v === "number" && Number.isSafeInteger(v) && v >= min;
+  var int = (v, min = 0, max = Number.MAX_SAFE_INTEGER) => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
   var machine = (v) => text(v) && /^[A-Za-z0-9-]+机$/.test(v);
-  var names = (v) => Array.isArray(v) && v.length <= 150 && new Set(v).size === v.length && v.every((x) => nonempty(x, 64));
+  var names = (v) => Array.isArray(v) && v.length <= 150 && new Set(v).size === v.length && v.every(validModel);
   var account = (v) => nonempty(v, 64) && /^[\da-f]{64}$/.test(v);
   function source(v) {
-    return object(v) && id(v.id) && text(v.name, 256) && nonempty(v.status) && machine(v.machine) && nonempty(v.gpu, 64) && int(v.count, 1) && nonempty(v.region, 32);
+    return object(v) && id(v.id) && text(v.name, 256) && nonempty(v.status) && machine(v.machine) && validModel(v.gpu) && int(v.count, 1, 64) && nonempty(v.region, 32);
   }
   function host(v) {
-    return object(v) && machine(v.id) && nonempty(v.gpu, 64) && nonempty(v.region, 32) && nonempty(v.billing) && typeof v.enabled === "boolean" && typeof v.selected === "boolean" && int(v.at, 1) && typeof v.free === "number" && typeof v.total === "number" && int(v.free) && int(v.total, 1) && v.free <= v.total && text(v.driver) && text(v.cuda) && text(v.cpuModel) && (v.vram === null || typeof v.vram === "number" && Number.isFinite(v.vram) && v.vram > 0) && [v.cpu, v.memory, v.disk, v.expand, v.cents].every((n) => n === null || int(n));
+    return object(v) && machine(v.id) && validModel(v.gpu) && nonempty(v.region, 32) && nonempty(v.billing) && typeof v.enabled === "boolean" && typeof v.selected === "boolean" && int(v.at, 1) && int(v.free) && int(v.total, 1, 64) && v.free <= v.total && text(v.driver) && text(v.cuda) && text(v.cpuModel) && (v.vram === null || typeof v.vram === "number" && Number.isFinite(v.vram) && v.vram > 0) && [v.cpu, v.memory, v.disk, v.expand, v.cents].every((n) => n === null || int(n));
   }
   function rows(v, isRow) {
     return Array.isArray(v) && v.length <= 2e3 && v.every(isRow) && new Set(v.map((x) => x.id)).size === v.length;
@@ -615,28 +718,58 @@
     return object(v) && account(v.account) && nonempty(v.region, 32) && names(v.choices) && v.choices.length > 0 && int(v.at, 1);
   }
   function page(v) {
-    if (!object(v) || !account(v.account) || v.documentKey !== void 0 && !nonempty(v.documentKey, 64))
+    if (!object(v) || !account(v.account) || v.documentKey !== void 0 && !nonempty(v.documentKey, 64) || v.documentAt !== void 0 && !int(v.documentAt, 1))
       return false;
     if (v.kind === "list") return typeof v.complete === "boolean" && rows(v.sources, source);
-    return v.kind === "clone" && catalog(v) && (v.loading === void 0 || v.loading === true && Array.isArray(v.hosts) && !v.hosts.length) && id(v.sourceId) && text(v.name, 256) && typeof v.copy === "boolean" && nonempty(v.billing) && int(v.count, 1) && (v.counts === void 0 || Array.isArray(v.counts) && v.counts.every((n) => int(n, 1))) && names(v.models) && v.models.every((x) => v.choices.includes(x)) && rows(v.hosts, host) && v.hosts.every((h) => h.billing === v.billing && h.region === v.region && h.at <= v.at) && v.hosts.filter((h) => h.selected).length <= 1;
+    return v.kind === "clone" && catalog(v) && (v.loading === void 0 || v.loading === true && Array.isArray(v.hosts) && !v.hosts.length) && id(v.sourceId) && text(v.name, 256) && typeof v.copy === "boolean" && nonempty(v.billing) && int(v.count, 1, 64) && (v.counts === void 0 || Array.isArray(v.counts) && new Set(v.counts).size === v.counts.length && v.counts.every((n) => int(n, 1, 64))) && names(v.models) && v.models.every((x) => v.choices.includes(x)) && rows(v.hosts, host) && v.hosts.every((h) => h.billing === v.billing && h.region === v.region && h.at <= v.at) && v.hosts.filter((h) => h.selected).length <= 1;
   }
-  function storedJob(v) {
-    if (!object(v) || !nonempty(v.id) || !text(v.phase) || !Object.hasOwn(phases, v.phase) || v.mode !== "simulate" && v.mode !== "watch" && v.mode !== "once" || !source(v.source) || v.source.id !== v.sourceId || !account(v.account) || !int(v.tab, -1) || !int(v.listTab, -1) || !int(v.started, 1) || !int(v.until, 1) || !int(v.last) || !int(v.next) || !int(v.checks) || !int(v.errors) || typeof v.waitForStock !== "boolean" || !Array.isArray(v.baseline) || !v.baseline.includes(v.sourceId) || !v.baseline.every(id) || new Set(v.baseline).size !== v.baseline.length || typeof v.baselineComplete !== "boolean" || !rows(v.hosts, host) || v.picked !== void 0 && !host(v.picked))
+  function jobFields(v) {
+    if (!object(v) || !nonempty(v.id) || !text(v.phase) || !Object.hasOwn(phases, v.phase) || v.mode !== "simulate" && v.mode !== "watch" && v.mode !== "once" || !source(v.source) || v.source.id !== v.sourceId || !account(v.account) || !int(v.tab, -1) || !int(v.listTab, -1) || !int(v.started, 1) || !int(v.until, v.started + 1) || !nonempty(v.reason, 512) || !text(v.lastError, 256) || v.ended !== void 0 && !int(v.ended, 1) || v.sourceCheckedAt !== void 0 && !int(v.sourceCheckedAt, 1) || v.nextRefresh !== void 0 && !int(v.nextRefresh, 1) || !int(v.last) || !int(v.next) || !int(v.checks) || !int(v.errors, 0, 100) || typeof v.waitForStock !== "boolean" || !Array.isArray(v.baseline) || v.baseline.length > 2e3 || !v.baseline.includes(v.sourceId) || !v.baseline.every(id) || new Set(v.baseline).size !== v.baseline.length || typeof v.baselineComplete !== "boolean" || !rows(v.hosts, host) || v.picked !== void 0 && !host(v.picked) || v.attempted !== void 0 && !int(v.attempted, v.started, v.until - 1) || v.result !== void 0 && (!object(v.result) || !nonempty(v.result.status) || v.result.id !== void 0 && (!id(v.result.id) || v.baseline.includes(v.result.id))) || v.authorization !== void 0 && (!object(v.authorization) || !nonempty(v.authorization.scope, 2048) || v.authorization.task !== v.id || !int(v.authorization.issued, 1, v.started) || v.authorization.platformAllowed !== true || v.authorization.acceptPlatformRate !== true))
       return false;
-    const plan = validate(v.plan);
-    if (v.attempted !== void 0 || v.phase === "CONFIRMING" || v.phase === "VERIFYING" || v.phase === "REJECTED" || v.phase === "RECORDED" && v.mode === "once")
-      return v.mode === "once" && int(v.attempted, 1) && v.baselineComplete && host(v.picked) && v.picked.selected && v.picked.region === plan.region && plan.models.includes(v.picked.gpu) && (v.phase !== "RECORDED" || object(v.result) && nonempty(v.result.status) && (v.result.id === void 0 || id(v.result.id)));
+    validate(v.plan);
+    if (v.hourLimit !== void 0) checkLimit(v.hourLimit);
     return true;
   }
+  function storedJob(j) {
+    if (!jobFields(j)) return false;
+    const { phase, source: source2, plan, picked, attempted, mode, authorization } = j;
+    const paid = mode === "once";
+    const recorded = phase === "RECORDED";
+    const transaction = phase === "CONFIRMING" || phase === "VERIFYING" || phase === "REJECTED" || paid && recorded;
+    if (source2.region !== plan.region || source2.status !== "已关机" || j.tab >= 0 && j.tab === j.listTab || j.checks === 0 !== (j.last === 0) || j.last && j.last < j.started || !j.last && j.hosts.length || j.next && (!continuous(j) || !["MONITORING", "BACKOFF"].includes(phase)) || phase === "BACKOFF" && (!j.next || !j.errors) || j.ended === void 0 !== locked(j) || transaction !== (attempted !== void 0) || transaction && (!paid || !picked) || recorded !== !!j.result || recorded && (!picked || mode === "simulate" || !paid && !j.result?.id) || !paid && (authorization || j.waitForStock || j.hourLimit !== void 0) || paid && (!j.baselineComplete || !authorization) || j.hosts.filter((x) => x.selected).length > 1 || !j.hosts.every((h) => h.billing === plan.billing && h.region === plan.region && plan.models.includes(h.gpu)))
+      return false;
+    if (paid && (j.hourLimit !== void 0 || !transaction && phase !== "READY" && phase !== "STOPPED"))
+      assertAuthorized(j, j.started);
+    if (picked) {
+      const row = j.hosts.find((h) => h.selected);
+      if (!transaction && !recorded && !(phase === "READY" && !paid) || !picked.selected || !row || !sameOffer(row, picked) || row.free !== picked.free || row.enabled !== picked.enabled || !j.checks)
+        return false;
+      if (j.hourLimit !== void 0 && reasons(picked, plan, attempted ?? picked.at, j.hourLimit).length)
+        return false;
+    }
+    return !attempted || attempted >= j.last;
+  }
+  function validState(s) {
+    if (!object(s) || !int(s.revision) || !Array.isArray(s.logs) || s.logs.length > 300 || !s.logs.every(
+      (e) => object(e) && int(e.time, 1) && nonempty(e.message, 220) && issues.some((k) => k === e.kind) && ["信息", "警告", "错误"].some((l) => l === e.level)
+    ) || s.catalogs !== void 0 && (!Array.isArray(s.catalogs) || s.catalogs.length > 12 || !s.catalogs.every(catalog) || new Set(s.catalogs.map((c) => c.region)).size !== s.catalogs.length || new Set(s.catalogs.map((c) => c.account)).size > 1))
+      return false;
+    presets(s.presets);
+    if (s.settings !== void 0) {
+      if (!object(s.settings) || Object.keys(s.settings).length !== 3) return false;
+      runSettings(s.settings);
+    }
+    return (s.job === void 0 || storedJob(s.job)) && (s.pendingOrder === void 0 || storedJob(s.pendingOrder) && s.pendingOrder.phase === "VERIFYING" && s.job && s.job.mode !== "once" && s.pendingOrder.id !== s.job.id) && (s.bind === void 0 || object(s.bind) && int(s.bind.at, 1) && int(s.bind.tab) && page(s.bind.page) && (s.bind.reviewFor === void 0 || nonempty(s.bind.reviewFor)));
+  }
   function savedState(s) {
-    check(
-      object(s) && int(s.revision) && Array.isArray(s.logs) && Array.isArray(s.presets) && (s.job === void 0 || storedJob(s.job)) && (s.pendingOrder === void 0 || storedJob(s.pendingOrder) && s.pendingOrder.phase === "VERIFYING" && s.job && s.job.mode !== "once" && s.pendingOrder.id !== s.job.id) && (s.bind === void 0 || object(s.bind) && int(s.bind.at) && int(s.bind.tab) && page(s.bind.page)),
-      "本地任务记录不完整，请先核对官网订单，禁止清除记录",
-      "任务"
-    );
+    try {
+      if (validState(s)) return;
+    } catch {
+    }
+    check(false, "本地任务记录不完整，请先核对官网订单，禁止清除记录", "任务");
   }
   function reply(v) {
-    return object(v) && (v.ok === true ? page(v.page) : v.ok === false && issues.some((x) => x === v.kind) && nonempty(v.message, 256));
+    return object(v) && (v.ok === true ? page(v.page) && nonempty(v.page.documentKey, 64) && int(v.page.documentAt, 1) : v.ok === false && issues.some((x) => x === v.kind) && nonempty(v.message, 256));
   }
   function startRequest(v) {
     check(
@@ -646,12 +779,14 @@
     );
     validate(v.plan);
     const a = v.authorization;
-    if (v.mode === "once")
+    if (v.mode === "once") {
+      checkLimit(v.hourLimit);
       check(
         object(a) && a.platformAllowed === true && a.acceptPlatformRate === true && int(a.issued, 1) && nonempty(a.scope, 2048),
         "请确认本次付费授权",
         "权限"
       );
+    } else check(a === void 0 && v.hourLimit === void 0, "非付费任务不能携带创建授权", "权限");
   }
 
   // src/background/browser.ts
@@ -687,6 +822,11 @@
   function sleepingList(tab) {
     return !tab.active && !tab.pendingUrl && (tab.discarded ? tab.status === "unloaded" : !!tab.frozen && tab.status === "complete");
   }
+  async function foreground(tab) {
+    if (!tab.active || tab.pendingUrl || tab.status !== "complete") return false;
+    const window = await chrome.windows.get(tab.windowId);
+    return window.focused && window.state !== "minimized";
+  }
   async function ask(tab, command, documentId, cancelled, sourceList = false) {
     const { path, tab: info } = await tabInfo(tab, sourceList);
     if (sourceList && (info.frozen || info.discarded)) {
@@ -695,12 +835,7 @@
     }
     if (command.op === "reloadCheck" && info.status === "loading") await waitTab(tab, "clone", cancelled);
     if (command.op === "confirmOnce") {
-      const [front] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-      check(
-        info.active && info.status === "complete" && path === CLONE && front?.id === tab,
-        "选机页已切换，未发送创建，请核对官网",
-        "任务"
-      );
+      check(path === CLONE && await foreground(info), "选机页已切换，未发送创建，请核对官网", "任务");
     }
     check(!cancelled?.(), "操作已取消", "任务");
     check(path === LIST || path === CLONE, "请打开容器实例列表或克隆选机页");
@@ -709,7 +844,8 @@
     function changed(id2, update) {
       if (id2 === tab && (update.status === "loading" || update.url)) replaced = true;
     }
-    if (scanning) chrome.tabs.onUpdated.addListener(changed);
+    const bound = scanning || command.op === "select" || command.op === "confirmOnce";
+    if (bound) chrome.tabs.onUpdated.addListener(changed);
     let result;
     try {
       result = await limit(
@@ -726,12 +862,11 @@
       if (e instanceof Fault) throw e;
       throw new Fault("加载", "网页脚本未连接，请刷新 AutoDL 标签页后重试");
     } finally {
-      if (scanning) chrome.tabs.onUpdated.removeListener(changed);
+      if (bound) chrome.tabs.onUpdated.removeListener(changed);
     }
     check(!replaced, "页面发生切换或刷新，请等待读取新页面", "加载");
     check(reply(result), "网页回复格式异常，请刷新 AutoDL 页面");
     if (!result.ok) throw new Fault(result.kind, result.message);
-    if (scanning) check(result.page.documentKey, "网页脚本尚未更新，请刷新 AutoDL 页面后重试", "网页");
     return result.page;
   }
   async function waitTab(tab, kind, cancelled) {
@@ -776,10 +911,15 @@
   function acceptDocument(sender) {
     return waiting?.(sender) === true;
   }
-  async function reload(id2, previousDocument, cancelled, expected = CLONE) {
+  async function reload(id2, previousDocument, cancelled, expected = CLONE, refreshList = false) {
     const { path, tab } = await tabInfo(id2, expected === LIST);
     check(path === expected, "待刷新标签已切换，请先核对网页");
-    if (expected === LIST) check(sleepingList(tab), "原实例列表状态已变化，请激活列表后继续");
+    check(!tab.pendingUrl, "受控页面正在跳转，请核对网页");
+    if (expected === LIST)
+      check(
+        sleepingList(tab) || refreshList && !tab.active && tab.status === "complete",
+        "原实例列表状态已变化，请激活列表后继续"
+      );
     check(!cancelled?.(), "已取消", "任务");
     let finish;
     const loaded = new Promise((resolve) => {
@@ -845,9 +985,7 @@
   var lifetime = 24 * 36e5;
   function addCatalog(old, entry, now) {
     const { account: account2, region, choices } = entry;
-    if (!account2 || !region || !Array.isArray(choices) || !choices.length || choices.length > 150 || !choices.every(
-      (x) => typeof x === "string" && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>]/u.test(x)
-    ))
+    if (!account2 || !region || !Array.isArray(choices) || !choices.length || choices.length > 150 || !choices.every(validModel))
       return old;
     const previous = old.find((x) => x.account === account2 && x.region === region);
     if (previous && now >= previous.at && now - previous.at < 6e4 && JSON.stringify(choices) === JSON.stringify(previous.choices))
@@ -866,10 +1004,12 @@
   var badgeText;
   var epoch = 0;
   var current = -1;
-  var working = "";
+  var working;
   var stopping = /* @__PURE__ */ new Set();
   var chain = Promise.resolve();
   var initialized = false;
+  var lastRevision = 0;
+  var pauseOnRecovery = false;
   function queue(run2) {
     const task = chain.then(async () => {
       if (!initialized) {
@@ -878,7 +1018,7 @@
       }
       return run2();
     }).finally(() => {
-      working = "";
+      working = void 0;
       current = -1;
     });
     chain = task.then(
@@ -891,16 +1031,18 @@
   }
   async function load() {
     const { state } = await chrome.storage.local.get("state");
-    if (state === void 0) return { presets: [], logs: [], revision: 0 };
+    if (state === void 0 && !lastRevision) return { presets: [], logs: [], revision: 0 };
     savedState(state);
+    check(state.revision >= lastRevision, "本地记录回退，请先核对官网订单，勿重复启动", "任务");
+    lastRevision = state.revision;
     return state;
   }
   function log(s, message, kind = "任务", level = "信息") {
-    s.logs.unshift({ time: Date.now(), message: message.slice(0, 220), kind, level });
+    s.logs.unshift({ time: Date.now(), message: diagnostic(message).slice(0, 220), kind, level });
     s.logs.length = Math.min(300, s.logs.length);
   }
   async function observe(j) {
-    if (j.tab < 0 || !listening(j) && busy(j) && j.phase !== "BACKOFF" && j.phase !== "PRECHECK") return;
+    if (j.tab < 0 || !listenerKey && !listening(j)) return;
     listenerKey = listening(j) ? crypto.randomUUID() : "";
     const cmd = listenerKey ? {
       op: "listen",
@@ -908,6 +1050,10 @@
       job: j.id,
       turn: j.checks,
       baseline: inventoryKey(j.hosts),
+      account: j.account,
+      sourceId: j.sourceId,
+      plan: j.plan,
+      until: j.until,
       due: Math.min(j.until, j.next)
     } : { op: "unlisten" };
     await limit(
@@ -950,9 +1096,17 @@
     const j = s.job;
     if (j && !locked(j)) j.ended ??= Date.now();
     if (change) s.revision++;
+    savedState(s);
     try {
       await chrome.storage.local.set({ state: s });
+      lastRevision = s.revision;
     } catch {
+      if (change === "job" && j && !busy(j) && !unresolved(j)) {
+        pauseOnRecovery = true;
+        initialized = false;
+        await chrome.storage.session.set({ active: false }).catch(() => {
+        });
+      }
       throw new Fault("任务", "本地状态未保存，请检查扩展存储并核对官网订单");
     }
     if (change !== "job") return;
@@ -966,13 +1120,18 @@
     await Promise.all([j && schedule(j), Promise.allSettled([badge(), j && observe(j)])]);
   }
   function ports(s, token, previousDocument, documentId) {
-    working = s.job && !editable(s.job) ? s.job.id : "";
-    const cancelled = () => token !== epoch || stopping.has(working);
+    working = s.job && !editable(s.job) ? s.job : void 0;
+    const cancelled = () => token !== epoch || !!working && stopping.has(working.id);
+    let unreadable = false;
     return {
       now: Date.now,
       openList: (active) => openList(active, cancelled),
       waitTab: (tab, kind) => waitTab(tab, kind, cancelled),
-      async reload(tab) {
+      async reload(tab, list) {
+        if (list) {
+          await reload(tab, void 0, cancelled, LIST, true);
+          return;
+        }
         documentId = await reload(tab, previousDocument, cancelled);
         previousDocument = void 0;
       },
@@ -983,10 +1142,14 @@
       },
       async activeClone(id2) {
         const { path, tab } = await tabInfo(id2);
-        return tab.active && path === CLONE && tab.status === "complete" && (await activeTab())?.id === id2;
+        return path === CLONE && await foreground(tab);
       },
       async readJob() {
-        return (await load()).job;
+        unreadable = true;
+        const saved = await load();
+        check(saved.job?.id === s.job?.id, "提交记录已变化，请核对官网", "任务");
+        unreadable = false;
+        return saved.job;
       },
       async ask(tab, c) {
         check(!cancelled(), "已取消", "任务");
@@ -1007,7 +1170,8 @@
         }
       },
       async save(job, level = "信息", kind = "任务") {
-        working = job.id;
+        check(!unreadable, "无法回读提交保护，请核对官网，勿重复下单", "任务");
+        working = job;
         if (job.id !== s.job?.id) {
           check(
             s.bind && (await activeTab())?.id === s.bind.tab,
@@ -1124,10 +1288,7 @@
       j.phase = "RECORDED";
       j.result = { status: "本人已确认创建成功，未关联新 ID" };
       j.reason = "已人工确认抢到，本次任务已结束";
-      log(
-        s,
-        "本人已确认 " + j.sourceId + " → " + j.picked.id + " " + j.picked.gpu + " × " + j.plan.count + " 已创建，未关联新 ID"
-      );
+      log(s, "本人已确认创建，未关联新 ID");
       await store(s, "job");
       return;
     }
@@ -1153,9 +1314,10 @@
         "列表不完整、已变化或目标主机有新增，请重新读取后核对",
         "身份"
       );
+      const opened = Date.now();
       const fresh = await ask(await openList(true), { op: "scan" });
       check(
-        fresh.kind === "list" && reviewEvidence(j, fresh).canReject && sameList(
+        fresh.kind === "list" && fresh.documentKey !== page2.documentKey && fresh.documentAt && fresh.documentAt >= opened - 1e3 && fresh.documentAt <= Date.now() + 1e3 && reviewEvidence(j, fresh).canReject && sameList(
           b.page.sources.map((x) => x.id),
           fresh.sources.map((x) => x.id)
         ),
@@ -1175,8 +1337,8 @@
       check(target && target.id === outcome, "新 ID 或主机规格发生变化，请核对官网", "身份");
       j.result = { id: target.id, status: target.status };
       j.phase = "RECORDED";
-      j.reason = "已确认抢到，本次任务已结束";
-      log(s, "已核对新实例 " + target.id);
+      j.reason = "本人已核对新实例 ID，可用性和复制进度请在官网查看";
+      log(s, "本人已核对新实例 ID");
     }
     await store(s, "job");
     if (j.result) await ports(s, epoch).notify("新实例 ID 已记录", j.result.id + " · " + j.result.status);
@@ -1236,14 +1398,7 @@
         case "settings":
           check(editable(j) && s.revision === msg.revision, "请先核对当前设置", "配置");
           if (input === null) delete s.settings;
-          else {
-            check(
-              object(input) && typeof input.interval === "number" && typeof input.minutes === "number" && typeof input.failures === "number",
-              "设置无效",
-              "配置"
-            );
-            s.settings = runSettings({ interval: input.interval, minutes: input.minutes, failures: input.failures });
-          }
+          else s.settings = runSettings(input);
           break;
         case "test":
           await notify("AutoDL Watch", "这是本机提醒测试");
@@ -1304,9 +1459,12 @@
         return;
       }
       const signal = m.op === "changed" || m.op === "due";
-      if (signal && listenerKey && m.key !== listenerKey) return;
+      if (!signal && m.op !== "loaded" && m.op !== "catalog") return;
+      if (signal && (listenerKey && m.key !== listenerKey || !Number.isSafeInteger(m.turn) || typeof m.job !== "string" || m.op === "due" && !Number.isSafeInteger(m.due)))
+        return;
       const token2 = epoch, keyAtLoad = listenerKey;
       void queue(async () => {
+        if (token2 !== epoch || signal && m.key !== listenerKey) return;
         const s = await load(), j = s.job;
         if (m.op === "catalog" && catalog(m.item)) {
           if (j?.tab === tab && !editable(j)) return;
@@ -1339,7 +1497,7 @@
     const stop = (m.op === "pause" || m.op === "stop") && typeof m.job === "string" ? m.job : "";
     if (stop) {
       stopping.add(stop);
-      if (working === stop) {
+      if (working?.id === stop) {
         epoch++;
         cancel(current);
       }
@@ -1354,6 +1512,10 @@
     return true;
   });
   function detached(id2, replacement = -1) {
+    if (working && (working.tab === id2 || working.listTab === id2) && (working.phase === "VALIDATING" || working.phase === "CONFIRMING")) {
+      epoch++;
+      cancel(current);
+    }
     void queue(async () => {
       const s = await load(), j = s.job;
       if (id2 === s.bind?.tab) {
@@ -1393,10 +1555,10 @@
     const s = await load(), j = s.job;
     const { active } = await chrome.storage.session.get("active");
     if (!await recoverOrder(s) && j && busy(j)) {
-      if (!active) {
+      if (active !== true || pauseOnRecovery) {
         j.phase = "PAUSED";
         j.next = 0;
-        j.reason = "浏览器或扩展已重启，请核对原页面后继续";
+        j.reason = "浏览器、扩展或存储操作中断，请核对原页面后继续";
         log(s, j.reason, "任务", "警告");
         await store(s, "job");
       } else {
@@ -1404,7 +1566,8 @@
         await tick();
       }
     }
-    if (!active) await chrome.storage.session.set({ active: true });
+    if (active !== true) await chrome.storage.session.set({ active: true });
+    pauseOnRecovery = false;
   }
   chrome.runtime.onStartup.addListener(() => {
     void queue(tick);

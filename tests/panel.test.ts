@@ -1,3 +1,4 @@
+import { scope } from '../src/authorization'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -74,7 +75,23 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
     w.document.querySelector<HTMLButtonElement>('[data-mode=once]')!.click()
     assert.ok(node('consent').hidden && !node('waitChoice').hidden)
     assert.ok(!node('authorization').hidden)
-    assert.match(node('authorization').textContent!, /自动通过本单已识别的兼容提示或一致的费用明细/)
+    const price = node('hourLimit')
+    assert.equal(price.value, '')
+    assert.ok(node('payConsent').disabled)
+    for (const v of ['0', '-1', '1.234', 'Infinity', '12e3', '8元', '1000000']) {
+      price.value = v
+      price.dispatchEvent(new w.Event('input'))
+      assert.ok(node('payConsent').disabled && node('start').disabled)
+    }
+    price.value = '6.40'
+    price.dispatchEvent(new w.Event('input'))
+    assert.match(node('limitHint').textContent!, /¥6.40.*不锁价/)
+    assert.equal(node('payConsent').disabled, false)
+    node('payConsent').checked = true
+    price.value = '6.41'
+    price.dispatchEvent(new w.Event('input'))
+    assert.ok(!node('payConsent').checked && node('start').disabled)
+    assert.match(node('authorization').textContent!, /允许自动通过本单已识别的 GPU 兼容提示一次/)
     assert.ok(node('untilStock').checked)
     assert.match(node('scope').textContent!, /持续等卡，最长 120 分钟/)
     assert.match(node('grantText').textContent!, /每 1 秒监测/)
@@ -125,6 +142,7 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
     await new Promise<void>((r) => setTimeout(r, 15))
     assert.equal(sent.length, 1)
     assert.equal((sent[0] as { input: { mode: string } }).input.mode, 'simulate')
+    assert.equal((sent[0] as { input: { hourLimit?: number } }).input.hourLimit, undefined)
     onChange(
       {
         state: {
@@ -148,6 +166,13 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
     assert.match(node('snapshot').textContent!, /历史快照/)
     assert.equal(node('rows').querySelector('script'), null)
     assert.ok(node('copy').disabled)
+    onChange({ state: { newValue: { ...state, revision: 3, logs: [false] } } }, 'local')
+    assert.ok(node('start').disabled && node('settings').disabled && node('forget').disabled)
+    assert.match(node('notice').textContent!, /本地记录无法核实/)
+    node('count').dispatchEvent(new w.Event('input', { bubbles: true }))
+    assert.ok(node('start').disabled)
+    onChange({ state: { newValue: { ...state, revision: 4 } } }, 'local')
+    assert.ok(!node('settings').disabled && !node('start').disabled)
   } finally {
     w.close()
   }
@@ -313,6 +338,8 @@ test('从列表导航到克隆页，启动期间丢失的切页事件在一轮�
             activated()
             job.phase = 'STOPPED'
             job.checks = 1
+            job.last = 9
+            job.ended = 10
             job.reason = '模拟只查一轮，未提交'
             state.revision++
             emit()
@@ -392,11 +419,19 @@ test('运行参数和核对结果独立显示，重新绑定和结束任务不�
       tab: 2,
       baseline: [source.id],
       baselineComplete: true,
-      started: 1,
-      last: 2,
-      attempted: 3,
+      started: 10000,
+      last: 10001,
+      attempted: 10002,
+      hourLimit: 640,
+      authorization: {
+        task: 'task',
+        scope: scope(list.account, source.id, plan, false, 640),
+        issued: 10000,
+        acceptPlatformRate: true,
+        platformAllowed: true
+      },
       next: 0,
-      until: 10000,
+      until: 10000 + plan.minutes * 60000,
       waitForStock: false,
       checks: 1,
       errors: 0,
@@ -429,7 +464,7 @@ test('运行参数和核对结果独立显示，重新绑定和结束任务不�
     assert.ok(!node('acknowledge').hidden)
     update(j, 8, { ...list, complete: false })
     assert.ok(node('confirmedFailure').hidden && node('record').hidden)
-    update({ ...j, phase: 'RECORDED', result: target }, 9)
+    update({ ...j, phase: 'RECORDED', ended: 10003, result: { id: target.id, status: target.status } }, 9)
     assert.match(node('outcome').textContent!, /testtarget-87654321/)
     assert.ok(!node('settings').hidden && !node('controls').hidden)
     assert.equal(w.document.querySelector('#modes .active')?.textContent, '模拟检查')
@@ -538,7 +573,7 @@ test('来源暂时不可见时保留同账号选择，拒绝未关机来源、�
   assert.match(node('blocked').textContent!, /当前列表没有实例/)
   assert.ok(node('source').disabled && node('start').disabled)
   assert.ok(node('sourcePicker').hidden && node('copySwitch').hidden)
-  assert.equal(node('sourceState').textContent,'列表为空')
+  assert.equal(node('sourceState').textContent, '列表为空')
   bind(state.bind)
   assert.ok(!node('sourcePicker').hidden && !node('copySwitch').hidden)
   choose(second.id)
@@ -767,6 +802,7 @@ test('短暂的空表会补读，页面切换使旧回执失效，退出侧栏�
   assert.deepEqual(calls, [false, false, false, false, false, false, true])
   sync.schedule()
   sync.stop()
+  sync.schedule()
   await tick(9000)
   assert.equal(calls.length, 7)
   assert.equal(callbacks.size, 0)

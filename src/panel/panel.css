@@ -608,6 +608,26 @@ textarea {
 #authorization input {
   margin-top: 3px;
 }
+#authorization .limit {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  font-weight: 600;
+}
+#authorization #hourLimit {
+  margin: 0;
+  flex: 1 1 88px;
+  padding: 6px 8px;
+  font-variant-numeric: tabular-nums;
+}
+#limitHint {
+  margin: 3px 0 6px;
+  color: inherit;
+}
+#hourLimit[aria-invalid=true] {
+  border-color: #b04f24;
+}
 #savedRun {
   font-size: 12px;
   color: #16745c;

@@ -14,8 +14,10 @@ const dist = resolve(process.argv[2] || 'dist')
 const recovery = process.argv[3] === '--recovery'
 const order = !recovery && process.argv[4] === '--order'
 const target = 'testtarget-87654321'
-const orderPlan = { ...plan, models: [plan.models[1]] }
-const scopeKey = scope(createHash('sha256').update('fixture').digest('hex'), source.id, orderPlan, false)
+const rowCount = Number(process.argv[5] || 10)
+assert.ok(Number.isInteger(rowCount) && rowCount > 0 && rowCount <= 2000)
+const orderPlan = { ...plan, models: ['RTX 4090'] }
+const scopeKey = scope(createHash('sha256').update('fixture').digest('hex'), source.id, orderPlan, false, 640)
 const rounds = recovery ? 0 : Number(process.argv[3] || 7)
 assert.ok(recovery || (Number.isInteger(rounds) && rounds >= 3 && rounds <= 1000))
 const edge = ['ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA']
@@ -33,7 +35,7 @@ const shell =
   '<!doctype html><meta charset="utf-8"><style>body,td{white-space:pre-line}label,span{display:inline-block}</style><body>'
 
 // 第一种型号默认选中。每次切换后，异步返回十行主机。加载途中的库存不算最终结果。
-function website(round, last, prompt) {
+function website(round, last, prompt, rowCount) {
   const table = document.querySelector('.machine-table')
   const row = table.querySelector('tbody tr')
   const controls = document.querySelectorAll('.filter-item input[type=checkbox]')
@@ -47,7 +49,7 @@ function website(round, last, prompt) {
     row.querySelector('label').setAttribute('aria-checked', 'true')
     mark('selected')
   }
-  for (let i = 1; i < 10; i++) {
+  for (let i = 1; i < rowCount; i++) {
     const copy = row.cloneNode(true)
     copy.querySelector('.machineId').textContent = 'F' + i + '机'
     row.parentElement.append(copy)
@@ -61,9 +63,9 @@ function website(round, last, prompt) {
       table.append(mask)
       setTimeout(() => {
         if (!controls[0].checked) {
-          for (const r of table.querySelectorAll('tbody tr')) r.cells[2].textContent = 'TEST Plus\n16GB'
+          for (const r of table.querySelectorAll('tbody tr')) r.cells[2].textContent = 'RTX 4090\n24GB'
           row.querySelector('.machineId').textContent = 'Z2机'
-          document.querySelector('.ins-value').textContent = 'TEST Plus * 2卡'
+          document.querySelector('.ins-value').textContent = 'RTX 4090 * 2卡'
           if (round > 1 && document.readyState !== 'complete') row.cells[3].textContent = '2 / 4'
         }
         mask.remove()
@@ -324,7 +326,13 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
             permission: false,
             mode: 'once',
             plan: orderPlan,
-            authorization: { scope: scopeKey, issued: Date.now(), platformAllowed: true, acceptPlatformRate: true }
+            hourLimit: 640,
+            authorization: {
+              scope: scopeKey,
+              issued: Date.now(),
+              platformAllowed: true,
+              acceptPlatformRate: true
+            }
           }
         }
         const launched = await send('start', request)
@@ -461,7 +469,10 @@ const server = createServer((req, res) => {
     )
   }
   if (u.pathname === '/cloneInstance') {
-    const rows = markup.replace('value="TEST Plus" checked', 'value="TEST Plus"').replace('2 / 4', '0 / 4')
+    const rows = markup
+      .replace('value="TEST Plus" checked', 'value="TEST Plus"')
+      .replaceAll('TEST Plus', orderPlan.models[0])
+      .replace('2 / 4', '0 / 4')
     if (u.searchParams.get('copy_data_disk') === '1')
       return res.end(
         shell +
@@ -481,6 +492,8 @@ const server = createServer((req, res) => {
         rounds +
         ',' +
         JSON.stringify(order ? adaMarkup : null) +
+        ',' +
+        rowCount +
         ')</script>' +
         (round > 1 && round % 2 === 0 ? '<img src="/slow">' : '')
     )
@@ -505,19 +518,19 @@ try {
     assert.ok(code.includes(site) && !code.includes('autodl.com'))
     if (name === 'content.js') {
       code =
-        'let tablesRead=0;\n' +
+        'let pricesRead=0;\n' +
         code
           .replace(
             'disconnect = observeInventory(',
             'queueMicrotask(()=>document.dispatchEvent(new Event("bench-armed"))); disconnect = observeInventory('
           )
-          .replace(/function hostRows\([^)]*\) \{/, '$& tablesRead++;')
+          .replace(/function price\([^)]*\) \{/, '$& pricesRead++;')
           .replace(
             'const page = await execute(request, controller.signal);',
-            '$& if(["reloadCheck","select"].includes(request.op))chrome.runtime.sendMessage({profile:tablesRead});'
+            '$& if(["reloadCheck","select"].includes(request.op))chrome.runtime.sendMessage({profile:pricesRead});'
           )
       assert.ok(
-        code.includes('bench-armed') && code.includes('tablesRead++') && code.includes('profile:tablesRead')
+        code.includes('bench-armed') && code.includes('pricesRead++') && code.includes('profile:pricesRead')
       )
     } else if (recovery) {
       code = 'chrome.storage.session.set({boot:crypto.randomUUID()});\n' + code
@@ -539,7 +552,7 @@ try {
     '(' +
       panel +
       ')(' +
-      [site, source.id, plan.models[1], timeout, order ? orderPlan : null, scopeKey, target, recovery]
+      [site, source.id, orderPlan.models[0], timeout, order ? orderPlan : null, scopeKey, target, recovery]
         .map((v) => JSON.stringify(v))
         .join(',') +
       ')'
@@ -578,6 +591,7 @@ try {
     console.log(
       JSON.stringify({
         version: man.version,
+        rowCount,
         round,
         listLoads,
         intervals,
@@ -595,6 +609,11 @@ try {
     assert.equal(r.match, 'Z2机')
     assert.equal(r.attempted, false)
     assert.equal(r.counts.length, rounds)
+    // 正常空轮只在新表读取和首次布置监听时解析价格。刷新前的库存检查无需再读每行报价。
+    assert.ok(
+      r.counts.slice(1, -1).every((count) => count <= 2 * rowCount),
+      '无库存页面重复解析报价'
+    )
     assert.equal(r.times.length, rounds + 1)
     assert.equal(events.filter((e) => e.key === 'selected').length, 1)
     assert.ok(delta('available', 'selected') >= 0)

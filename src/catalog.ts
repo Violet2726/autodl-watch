@@ -1,4 +1,5 @@
 import { CLONE, LIST, SITE, type Page, type Catalog } from './domain'
+import { validModel } from './filters'
 
 export function pagePath(url?: string) {
   if (!url?.startsWith(SITE + '/')) return
@@ -14,9 +15,7 @@ export function addCatalog(old: Catalog[], entry: Catalog, now: number) {
     !Array.isArray(choices) ||
     !choices.length ||
     choices.length > 150 ||
-    !choices.every(
-      (x) => typeof x === 'string' && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>]/u.test(x)
-    )
+    !choices.every(validModel)
   )
     return old
   const previous = old.find((x) => x.account === account && x.region === region)

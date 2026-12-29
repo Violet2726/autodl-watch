@@ -10,7 +10,7 @@ import {
   type Host,
   type Page
 } from '../domain'
-import { FRESH, reasons, verifyQuote, sameOffer } from '../filters'
+import { checkLimit, FRESH, reasons, verifyQuote, sameOffer } from '../filters'
 import { continueButton, waitForPrompt } from './confirmation'
 import {
   account,
@@ -18,6 +18,7 @@ import {
   all,
   compact,
   context,
+  documentAt,
   enabled,
   exact,
   gpuLabelsReady,
@@ -215,7 +216,7 @@ async function settled(signal: AbortSignal, quiet: number | (() => number) = 650
 }
 function assertCriteria(g: Guard, c = context(g.account, g)) {
   check(
-    c.count === g.plan.count && sameList(c.models, g.plan.models),
+    c.count === g.plan.count && c.counts?.includes(c.count) && sameList(c.models, g.plan.models),
     '网页筛选条件已变化，请恢复后继续或停止并重新配置',
     '配置'
   )
@@ -223,6 +224,7 @@ function assertCriteria(g: Guard, c = context(g.account, g)) {
 }
 async function configure(g: Guard, signal: AbortSignal) {
   const { plan } = g
+  const owner = accountLabel()
   let c = context(g.account, g)
   check(
     plan.models.every((x) => c.choices.includes(x)),
@@ -248,6 +250,7 @@ async function configure(g: Guard, signal: AbortSignal) {
   ]
   check(changes.length <= 8, '请先在网页缩小型号范围，单次最多变更 8 项', '配置')
   for (const [index, name] of changes.entries()) {
+    check(accountLabel() === owner, '切换型号期间账号变化，已停止操作', '身份')
     const cur = context(g.account, g)
     if (cur.models.includes(name) === plan.models.includes(name)) continue
     const o = unique(
@@ -277,7 +280,10 @@ async function configure(g: Guard, signal: AbortSignal) {
     })
     check(context(g.account, g).models.includes(name) === plan.models.includes(name), '网页未应用型号', '配置')
   }
-  if (plan.extraPage && !hostRows(assertCriteria(g)).some((x) => !reasons(x.host, plan, Date.now()).length)) {
+  if (
+    plan.extraPage &&
+    !hostRows(assertCriteria(g)).some((x) => !reasons(x.host, plan, Date.now(), g.hourLimit).length)
+  ) {
     const body = one(document, '.machine-table .el-table__body-wrapper', '主机滚动区域')
     if (body.scrollHeight > body.clientHeight && body.scrollTop + body.clientHeight < body.scrollHeight - 2) {
       active(signal)
@@ -288,11 +294,13 @@ async function configure(g: Guard, signal: AbortSignal) {
 }
 async function selectHost(g: Guard, h: Host, signal: AbortSignal) {
   const c = assertCriteria(g)
-  const target = hostRows(c).find((x) => x.host.id === h.id)
+  const [target] = hostRows(c, { target: h.id })
   check(target, '候选主机已离开列表，请重新核对库存', '库存')
   const recheck = (fresh: Host) => {
     check(
-      sameOffer(h, fresh) && !reasons(h, g.plan, Date.now()).length && !reasons(fresh, g.plan, Date.now()).length,
+      sameOffer(h, fresh) &&
+        !reasons(h, g.plan, Date.now(), g.hourLimit).length &&
+        !reasons(fresh, g.plan, Date.now(), g.hourLimit).length,
       '库存、型号或价格已变化',
       '库存'
     )
@@ -322,7 +330,7 @@ async function selectHost(g: Guard, h: Host, signal: AbortSignal) {
   check(selected.length === 1, '候选主机已不可选', '库存')
   const fresh = selected[0]
   recheck(fresh)
-  verifyQuote(fresh, g.plan, Date.now(), summary())
+  verifyQuote(fresh, g.plan, Date.now(), summary(), g.hourLimit)
   const action = exact(document, '.pay-wrap .operation button', '创建并开机')
   check(enabled(action), '网页当前不允许创建，请人工检查', '库存')
   return final
@@ -411,8 +419,8 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
     if (document.readyState !== 'complete')
       return { ...assertCriteria(cmd), hosts: [], at: Date.now(), loading: true }
   }
+  if (cmd.op === 'reloadCheck') return readClone(key, cmd, cmd.plan.count)
   const page = readClone(key, cmd)
-  if (cmd.op === 'reloadCheck') return page
   assertCriteria(cmd, page)
   if (page.hosts.length && page.hosts.every((h) => cmd.plan.models.includes(h.gpu))) return page
   // 异步挂载或筛选后可能短暂显示空表、旧行。只等待 DOM，不再点击或刷新。
@@ -455,7 +463,10 @@ const used = new WeakSet<Document>()
 type ConfirmCommand = Extract<Command, { op: 'confirmOnce' }>
 function revalidate(cmd: ConfirmCommand, key: string, signal: AbortSignal, modal?: HTMLElement) {
   check(
-    document.visibilityState === 'visible' && cmd.prompt === CREATE_PROMPT && cmd.taskId,
+    document.readyState === 'complete' &&
+      document.visibilityState === 'visible' &&
+      cmd.prompt === CREATE_PROMPT &&
+      cmd.taskId,
     '前台页面或二次确认授权已变化',
     '任务'
   )
@@ -470,8 +481,13 @@ function revalidate(cmd: ConfirmCommand, key: string, signal: AbortSignal, modal
     '当前选中主机'
   )
   const now = Date.now()
-  check(h.selected && !reasons(h, p, now).length && sameOffer(h, fresh), '已选主机或报价变化', '库存')
-  verifyQuote(fresh, p, now, summary())
+  checkLimit(cmd.hourLimit)
+  check(
+    h.selected && !reasons(h, p, now, cmd.hourLimit).length && sameOffer(h, fresh),
+    '已选主机或报价变化',
+    '库存'
+  )
+  verifyQuote(fresh, p, now, summary(), cmd.hourLimit)
   return page
 }
 async function confirmOnce(cmd: ConfirmCommand, signal: AbortSignal) {
@@ -488,7 +504,7 @@ async function confirmOnce(cmd: ConfirmCommand, signal: AbortSignal) {
       Date.now() < cmd.until,
     '提交按钮不可用或已过期'
   )
-  const deadline = Math.min(Date.now() + 8000, cmd.until, cmd.expected.at + FRESH)
+  const deadline = Math.min(Date.now() + 8000, cmd.until, cmd.expected.at + FRESH, documentAt() + FRESH)
   used.add(document)
   const here = location.href
   const box = await waitForPrompt(signal, deadline, () => safeClick(button, signal))

@@ -2,7 +2,7 @@ export const SITE = 'https://www.autodl.com'
 export const LIST = '/console/instance/list',
   CLONE = '/cloneInstance'
 export const MIN_REFRESH_SECONDS = 0.1
-export const CREATE_PROMPT = '仅在本单兼容提示或一致的创建费用明细中自动继续一次'
+export const CREATE_PROMPT = '仅对本单已核实的 GPU 兼容提示自动继续一次'
 export const instancePattern = /^[a-z0-9]{10}-[a-z0-9]{8}$/
 export const issues = ['登录', '权限', '网页', '网络', '加载', '配置', '库存', '费用', '身份', '任务'] as const
 export type Issue = (typeof issues)[number]
@@ -103,19 +103,27 @@ export type ClonePage = {
   loading?: true
   at: number
 }
-export type Page = (InstancePage | ClonePage) & { documentKey?: string }
+export type Page = (InstancePage | ClonePage) & { documentKey?: string; documentAt?: number }
 export interface Guard {
   account: string
   sourceId: string
   plan: Plan
   until: number
+  hourLimit?: number
 }
 export type Command =
   | { op: 'scan' }
   | { op: 'scanReady' }
   | ({ op: 'enter' | 'configure' | 'inspect' | 'reloadCheck' } & Guard)
-  | ({ op: 'select'; expected: Host; taskId?: string } & Guard)
-  | ({ op: 'confirmOnce'; expected: Host; taskId: string; prompt: typeof CREATE_PROMPT } & Guard)
+  | ({ op: 'select'; expected: Host; taskId?: string; documentKey: string } & Guard)
+  | ({
+      op: 'confirmOnce'
+      expected: Host
+      taskId: string
+      documentKey: string
+      hourLimit: number
+      prompt: typeof CREATE_PROMPT
+    } & Guard)
 export type Reply = { ok: true; page: Page } | { ok: false; kind: Issue; message: string }
 export const phases = {
   PRECHECK: '检查源实例',
@@ -127,9 +135,9 @@ export const phases = {
   STOPPED: '已停止',
   BACKOFF: '等待重试',
   LOGIN_REQUIRED: '请重新登录',
-  CONFIRMING: '等待官网二次确认',
+  CONFIRMING: '已锁定提交',
   VERIFYING: '待人工核对',
-  RECORDED: '已确认抢到',
+  RECORDED: '已记录核对结果',
   REJECTED: '已确认创建失败'
 }
 export type Phase = keyof typeof phases
@@ -230,6 +238,15 @@ export const inventoryKey = (hosts: Host[]) =>
     ])
   )
 export const formatMoney = (c: number | null) => (c === null ? '未知' : '¥' + (c / 100).toFixed(2))
+export const diagnostic = (message: string) =>
+  message
+    .replace(/https?:\/\/\S+/gi, '[网址]')
+    .replace(/[a-z0-9]{10}-[a-z0-9]{8}/gi, '[实例]')
+    .replace(/[0-9a-f]{64}/gi, '[账号摘要]')
+    .replace(/[\r\n\t]+/g, ' ')
 export const formatTime = (v: number) => (v ? new Date(v).toLocaleTimeString('zh-CN', { hour12: false }) : '—')
-export const sameList = (a: string[], b: string[]) =>
-  a.length === b.length && new Set(a).size === a.length && a.every((x) => b.includes(x))
+export function sameList(a: string[], b: string[]) {
+  if (a.length !== b.length) return false
+  const remaining = new Set(a)
+  return remaining.size === a.length && b.every((item) => remaining.delete(item))
+}

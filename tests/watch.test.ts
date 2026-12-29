@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readClone } from '../src/content/dom'
+import { account, readClone } from '../src/content/dom'
 import { observeInventory } from '../src/content/watch'
 import { inventoryKey } from '../src/domain'
-import { install } from './fixture'
+import { install, source, plan } from './fixture'
 import { defaults } from '../src/domain'
 const current = () => inventoryKey(readClone('fixture').hosts)
 const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve))
@@ -12,7 +12,10 @@ test('小数秒按毫秒调度，0.3 秒在第 300 毫秒到期', (t) => {
   const w = install()
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 })
   let due = 0
-  const stop = observeInventory(current(), () => assert.fail(), { due: Date.now() + 0.3 * 1000, run: () => due++ })
+  const stop = observeInventory(current(), () => assert.fail(), {
+    due: Date.now() + 0.3 * 1000,
+    run: () => due++
+  })
   t.mock.timers.tick(299)
   assert.equal(due, 0)
   t.mock.timers.tick(1)
@@ -178,4 +181,30 @@ test('手动切换筛选时即使表格还是旧行也要重新核对，停止�
   option.click()
   await flush()
   assert.equal(calls, 1)
+})
+
+test('库存过期后仍检查账号、来源、弹窗和网络，终止监听后无迟到唤醒', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 30000 })
+  for (const change of ['account', 'source', 'dialog', 'offline', 'captcha']) {
+    const w = install()
+    t.after(() => w.close())
+    const guard = { account: await account(), sourceId: source.id, plan, until: Date.now() + 60000 }
+    let signals = 0
+    const stop = observeInventory('[]', () => signals++, undefined, guard)
+    await flush()
+    assert.equal(signals, 0)
+    document.querySelector('tbody tr')!.children[3].textContent = '3 / 4'
+    await flush()
+    assert.equal(signals, 0, '旧文档从空表变为有卡不应反复唤醒')
+    if (change === 'account') document.querySelector('.user-info span')!.textContent = 'other'
+    if (change === 'source') document.querySelector('.card .value')!.textContent = 'another'
+    if (change === 'dialog') document.body.insertAdjacentHTML('beforeend', '<div role="dialog">未知</div>')
+    if (change === 'captcha') document.body.insertAdjacentHTML('beforeend', '<div id="captcha">验证</div>')
+    if (change === 'offline') w.dispatchEvent(new w.Event('offline'))
+    await flush()
+    assert.equal(signals, 1, change)
+    stop()
+    w.dispatchEvent(new w.Event('offline'))
+    assert.equal(signals, 1)
+  }
 })

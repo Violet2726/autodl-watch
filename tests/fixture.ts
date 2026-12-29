@@ -139,6 +139,15 @@ export const markup =
   fee('配置费用', '6.40', '时') +
   fee('日常费用', '0.00', '日') +
   '</div><div class="operation"><button type="button">创建并开机</button></div></div></div>'
+export function paidCard(gpu = 'RTX 4090', vram = 24) {
+  return {
+    html: markup.replaceAll(host.gpu, gpu).replace('16GB', vram + 'GB'),
+    expected: { ...host, gpu, vram, at: Date.now() },
+    plan: { ...plan, models: [gpu, plan.models[1]] },
+    hourLimit: 640,
+    documentKey: 'fixture'
+  }
+}
 export function install(
   html = markup,
   path = '/cloneInstance?id=' + source.id + '&copy_data_disk=&expand_size=0'
@@ -167,6 +176,9 @@ export function install(
     'CSS'
   ] as const)
     Object.defineProperty(globalThis, key, { value: w[key], configurable: true })
-  Object.defineProperty(globalThis, 'getComputedStyle', { value: w.getComputedStyle.bind(w), configurable: true })
+  Object.defineProperty(globalThis, 'getComputedStyle', {
+    value: w.getComputedStyle.bind(w),
+    configurable: true
+  })
   return w
 }

@@ -34,6 +34,15 @@ assert.equal(await readFile('dist/LICENSE', 'utf8'), license)
 assert.equal(pkg.version, manifest.version)
 assert.equal(lock.version, pkg.version)
 assert.equal(lock.packages[''].version, pkg.version)
+assert.deepEqual(lock.packages[''].engines, pkg.engines)
+assert.equal(pkg.engines.node, lock.packages['node_modules/jsdom'].engines.node)
+assert.deepEqual(lock.packages[''].devDependencies, pkg.devDependencies)
+assert.ok(!pkg.dependencies, '扩展运行时不得引入外部依赖')
+for (const [path, dep] of Object.entries(lock.packages)) {
+  if (!path) continue
+  assert.match(dep.resolved, /^https:\/\/registry\.npmjs\.org\//, path)
+  assert.match(dep.integrity, /^sha512-[\w+/]+=*$/, path)
+}
 for (const size of [16, 32, 48, 128]) {
   const icon = manifest.icons[size]
   assert.equal(icon, 'icon' + size + '.png')
@@ -97,7 +106,11 @@ for (const name of ['panel.html', 'audio.html']) {
 for (const name of names.filter((n) => n.endsWith('.js'))) {
   const code = await readFile('dist/' + name, 'utf8')
   new Script(code)
-  assert.doesNotMatch(code, /127\.0\.0\.1|localhost|testtarget-|tablesRead/, '发行版不得含本地测试代码')
+  assert.doesNotMatch(
+    code,
+    /127\.0\.0\.1|localhost|testtarget-|pricesRead|bench-armed/,
+    '发行版不得含本地测试代码'
+  )
   assert.doesNotMatch(
     code,
     /\b(fetch|XMLHttpRequest|WebSocket|sendBeacon|EventSource|eval|importScripts|requestSubmit)\b|document\.cookie|chrome\.cookies|\.submit\s*\(/,

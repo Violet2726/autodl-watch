@@ -8,6 +8,7 @@ import { list, clone, source, plan, host } from './fixture'
 function mock() {
   const env = {
     now: 10000,
+    document: 'clone',
     job: null as Job | null,
     calls: [] as string[],
     notes: [] as string[],
@@ -34,7 +35,8 @@ function mock() {
       }
       if (env.fault === 'login') throw new Fault('登录', '需要登录')
       if (env.fault === 'offline') throw new Fault('网络', '断线')
-      if (tab === 1 || c.op === 'enter') return structuredClone(env.list)
+      if (tab === 1 || c.op === 'enter')
+        return { ...structuredClone(env.list), documentKey: 'list', documentAt: env.now }
       const p = structuredClone(env.clone)
       if (c.op === 'configure' && env.fault === 'slow') env.now += 25001
       if (c.op === 'configure' && env.fault === 'rollback') env.now -= 10
@@ -50,7 +52,7 @@ function mock() {
         if (c.op === 'select' && env.fault === 'price') h.cents = 501
       }
       p.at = env.fault === 'stale' ? env.now - 26000 : env.now
-      return p
+      return { ...p, documentKey: env.document, documentAt: env.now }
     },
     notify: async (t) => {
       env.notes.push(t)
@@ -59,6 +61,7 @@ function mock() {
     waitTab: async () => {},
     openList: async () => 2,
     reload: async () => {
+      env.document += 'x'
       env.calls.push('reload')
     }
   }
@@ -69,17 +72,20 @@ function mock() {
         mode,
         plan,
         permission,
+        hourLimit: mode === 'once' ? 2000 : undefined,
         authorization:
           mode === 'once' && authorized
             ? {
-                scope: scope(list.account, source.id, plan, permission),
+                scope: scope(list.account, source.id, plan, permission, 2000),
                 issued: env.now,
                 platformAllowed: true,
                 acceptPlatformRate: true
               }
             : undefined
       },
-      manual ? { tab: 2, page: clone } : { tab: 1, page: list },
+      manual
+        ? { tab: 2, page: { ...clone, documentKey: 'clone' } }
+        : { tab: 1, page: { ...list, documentKey: 'list' } },
       [1]
     )
   const resume = (why: 'alarm' | 'resume' | 'change' = 'alarm') =>

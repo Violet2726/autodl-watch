@@ -1,0 +1,24 @@
+name: 验证发行包
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.15.0'
+      - run: npm ci --engine-strict --ignore-scripts --no-fund --no-audit
+      - run: npm audit --audit-level=high
+      - run: npm run release
+      - name: 检查构建产物与提交一致
+        run: |
+          if (git status --porcelain -- dist release) { throw '请运行 release.cmd 并提交对应产物' }

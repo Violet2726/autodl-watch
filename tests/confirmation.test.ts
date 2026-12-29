@@ -5,11 +5,13 @@ import assert from 'node:assert/strict'
 import { account } from '../src/content/dom'
 import { execute } from '../src/content/actions'
 import { continueButton, waitForPrompt } from '../src/content/confirmation'
-import { adaMarkup, adaText, host, install, plan, source } from './fixture'
+import { adaMarkup, adaText, host, install, plan, source, paidCard } from './fixture'
 
-async function simulate(html: string, mutate?: () => void) {
-  const w = install(),
+async function simulate(html: string, mutate?: () => void, card = paidCard()) {
+  const w = install(card.html),
     events: string[] = []
+  if (document.readyState !== 'complete')
+    await new Promise((done) => w.addEventListener('load', done, { once: true }))
   const original = document.querySelector('button')!
   const ctrl = new AbortController()
   const cmd: Command = {
@@ -18,9 +20,8 @@ async function simulate(html: string, mutate?: () => void) {
     taskId: 'test',
     account: await account(),
     sourceId: source.id,
-    plan,
-    until: Date.now() + 30000,
-    expected: { ...host, at: Date.now() }
+    ...card,
+    until: Date.now() + 30000
   }
   original.onclick = () => {
     events.push('first')
@@ -46,10 +47,13 @@ test('创建后异步弹出已核实的兼容提示，仅在本次提交中点�
   w.close()
 })
 const blackwell = '您当前选择的为Blackwell架构的GPU（如50系列等），该架构的GPU需使用CUDA12.8及以上版本的CUDA'
-const quoted = '创建并开机：T1机，TEST GPU * 2卡，配置费用：￥6.40/时，日常费用：￥0.00/日'
-test('Blackwell 截图文案与完整同单报价夹具只自动继续一次', async () => {
-  for (const body of [blackwell, quoted]) {
-    const { w, events, run } = await simulate(adaMarkup.replace(adaText, body))
+const quoted = '创建并开机：T1机，RTX 4090 * 2卡，配置费用：￥6.40/时，日常费用：￥0.00/日'
+test('受支持的兼容提示仅按明确型号及显存自动继续一次', async () => {
+  for (const [gpu, text] of [
+    ['RTX 5090', blackwell],
+    ['vGPU-32GB', adaText]
+  ]) {
+    const { w, events, run } = await simulate(adaMarkup.replace(adaText, text), undefined, paidCard(gpu, 32))
     try {
       await run()
       await assert.rejects(run())
@@ -64,6 +68,7 @@ test('同结构的无关弹窗、额外条款、限流、账号操作和冲突�
     '解除访问限制后继续',
     '余额不足，请充值',
     '费用 ￥6.40/时',
+    quoted,
     '授权登录',
     '释放实例',
     adaText + '，另收服务费',
@@ -73,7 +78,7 @@ test('同结构的无关弹窗、额外条款、限流、账号操作和冲突�
       ['0.00', '1.00'],
       ['T1机', 'T4机'],
       ['2卡', '1卡'],
-      ['GPU', 'Other'],
+      ['4090', 'Other'],
       ['/时', '/月']
     ].map(([a, b]) => quoted.replace(a, b))
   ]) {
@@ -174,7 +179,10 @@ test('模板匹配有界等待，人工接管和超时不补点', async () => {
   w.close()
 })
 test('打包网页脚本要求同一文档内完成本次付费选机，取消、跨任务和重放均无效', async () => {
-  const w = install()
+  const card = paidCard('RTX 5090', 32)
+  const w = install(card.html)
+  if (document.readyState !== 'complete')
+    await new Promise((done) => w.addEventListener('load', done, { once: true }))
   type Receive = (message: object, sender: object, answer: (r: Reply | boolean) => void) => void
   let receive!: Receive
   const clicks: string[] = []
@@ -203,18 +211,28 @@ test('打包网页脚本要求同一文档内完成本次付费选机，取消�
   })
   try {
     w.eval(readFileSync('dist/content.js', 'utf8'))
+    const documentKey = await new Promise<string | undefined>((ok) => {
+      receive({ channel: 'watch-page', op: 'scan' }, { id: 'test' }, (r) =>
+        ok(typeof r !== 'boolean' && r.ok ? r.page.documentKey : undefined)
+      )
+    })
+    assert.ok(documentKey)
     const common = {
       channel: 'watch-page',
       account: await account(),
-      plan,
+      plan: card.plan,
+      hourLimit: card.hourLimit,
+      documentKey,
       until: Date.now() + 30000,
       sourceId: source.id,
-      expected: { ...host, at: Date.now() }
+      expected: card.expected
     }
     const send = (op: string, taskId?: string) =>
       new Promise<boolean>((ok) => {
-        receive({ ...common, op, taskId, prompt: CREATE_PROMPT }, { id: 'test' }, (r) =>
-          ok(typeof r === 'boolean' ? r : r.ok)
+        receive(
+          { ...common, op, taskId, hourLimit: taskId ? common.hourLimit : undefined, prompt: CREATE_PROMPT },
+          { id: 'test' },
+          (r) => ok(typeof r === 'boolean' ? r : r.ok)
         )
       })
     assert.equal(await send('confirmOnce', 'task'), false)
@@ -274,6 +292,8 @@ test('兼容提示必须与当前卡型及网页可核实的 CUDA 能力一致',
       op: 'confirmOnce',
       prompt: CREATE_PROMPT,
       taskId: 'quoted',
+      documentKey: 'fixture',
+      hourLimit: 640,
       account: await account(),
       plan: { ...plan, models: [gpu], cuda: '' },
       sourceId: source.id,
@@ -281,5 +301,43 @@ test('兼容提示必须与当前卡型及网页可核实的 CUDA 能力一致',
       expected: { ...host, gpu, cuda, at: Date.now() }
     }
     assert.throws(() => continueButton(box, cmd), /不符/)
+  }
+})
+
+test('同架构文案不能证明陌生型号或显存，匹配价格的费用弹窗也留给本人', async () => {
+  for (const [card, prompt] of [
+    [paidCard('TESTX'), adaText],
+    [paidCard('RTX 4090 Custom'), adaText],
+    [paidCard('RTX 4090', 32), adaText],
+    [paidCard('RTX 5090 D', 32), blackwell],
+    [paidCard(), quoted]
+  ] as const) {
+    const { w, events, run } = await simulate(adaMarkup.replace(adaText, prompt), undefined, card)
+    try {
+      await assert.rejects(run(), /未自动继续/)
+      assert.deepEqual(events, ['first'])
+    } finally {
+      w.close()
+    }
+  }
+})
+test('内容脚本在创建前独立阻止超限报价，允许边界价但不允许随后上涨', async () => {
+  const card = paidCard()
+  card.hourLimit = 639
+  const { w, events, run } = await simulate(adaMarkup, undefined, card)
+  try {
+    await assert.rejects(run())
+    assert.deepEqual(events, [])
+  } finally {
+    w.close()
+  }
+  const increased = await simulate(adaMarkup, () => {
+    document.querySelector('.sum .num')!.textContent = '6.41'
+  })
+  try {
+    await assert.rejects(increased.run(), /上限/)
+    assert.deepEqual(increased.events, ['first'])
+  } finally {
+    increased.w.close()
   }
 })

@@ -1,31 +1,22 @@
 import { check, CLONE, Fault, type Command } from '../domain'
-import { money, versionOK } from '../filters'
+import { checkLimit, versionOK } from '../filters'
 import { all, compact, enabled, exact, inspectSafety, one, visibleDialogs } from './dom'
 
 type Confirm = Extract<Command, { op: 'confirmOnce' }>
 const boxSelector = '.el-overlay.is-message-box > .el-message-box[aria-modal=true][aria-label=dialog]'
 
-// 只放行实测的兼容性说明，或能完整对应本单的费用明细。任何附加条款都需人工核对。
+// 仅匹配有样本依据的整条文案和型号。费用、条款和其他型号交由本人处理。
 function permitted(text: string, cmd: Confirm) {
   const normalized = text.replaceAll('（', '(').replaceAll('）', ')').replaceAll('，', ',').replace(/。$/, '')
-  const gpu = cmd.expected.gpu.replace(/\s/g, '')
-  const supports = (min: string) =>
-    (cmd.expected.cuda !== '99' || !!cmd.expected.driver) && versionOK(cmd.expected.cuda, min)
+  const { gpu, vram, cuda, driver } = cmd.expected
+  if (!driver || /^99(?:\.|$)/.test(cuda)) return false
   if (normalized === '您当前选择的为Ada架构的GPU(40系列、H800等),该架构的GPU需使用CUDA11.3及以上版本的CUDA')
-    return !/^(?:RTX(?:20|30|50)|GTX)/i.test(gpu) && supports('11.3')
-  if (normalized === '您当前选择的为Blackwell架构的GPU(如50系列等),该架构的GPU需使用CUDA12.8及以上版本的CUDA')
-    return !/^(?:RTX(?:20|30|40)|GTX|H800)/i.test(gpu) && supports('12.8')
-  const fee =
-    /^创建并开机[:：]?([^,]+),([^,]+),配置费用[:：][￥¥](\d+(?:\.\d{1,2})?)\/时,日常费用[:：][￥¥](\d+(?:\.\d{1,2})?)\/日$/.exec(
-      normalized
-    )
+    return ((gpu === 'RTX 4090' && vram === 24) || (gpu === 'vGPU-32GB' && vram === 32)) && versionOK(cuda, '11.3')
   return (
-    fee &&
-    fee[1] === cmd.expected.id &&
-    fee[2] === gpu + '*' + cmd.plan.count + '卡' &&
-    cmd.expected.cents !== null &&
-    money(fee[3]) === cmd.expected.cents * cmd.plan.count &&
-    money(fee[4]) === 0
+    normalized === '您当前选择的为Blackwell架构的GPU(如50系列等),该架构的GPU需使用CUDA12.8及以上版本的CUDA' &&
+    gpu === 'RTX 5090' &&
+    vram === 32 &&
+    versionOK(cuda, '12.8')
   )
 }
 
@@ -39,7 +30,8 @@ export function continueButton(box: HTMLElement, cmd: Confirm) {
   check(
     buttons.length === 2 &&
       buttons[1] === confirm &&
-      /^(重新选择|取消)$/.test(compact(buttons[0])) &&
+      compact(buttons[0]) === '重新选择' &&
+      enabled(buttons[0]) &&
       all(box, 'button,[role=button]').every(
         (e) => buttons.includes(e) || e.matches('button.el-message-box__headerbtn[type=button][aria-label=Close]')
       ) &&
@@ -51,7 +43,17 @@ export function continueButton(box: HTMLElement, cmd: Confirm) {
       enabled(confirm),
     unknown
   )
-  check(permitted(compact(message), cmd), '提示内容或费用与本次授权不符，请在官网核对，未自动继续', '权限')
+  checkLimit(cmd.hourLimit)
+  const h = cmd.expected
+  check(
+    h.cents !== null &&
+      h.cents > 0 &&
+      h.cents * cmd.plan.count <= cmd.hourLimit &&
+      cmd.plan.models.includes(h.gpu) &&
+      permitted(compact(message), cmd),
+    '型号、兼容提示或费用与授权范围不符，请在官网核对，未自动继续',
+    '权限'
+  )
   return confirm
 }
 
@@ -75,6 +77,8 @@ export function waitForPrompt(signal: AbortSignal, deadline: number, click: () =
     const previous = new Set(document.querySelectorAll('.el-message-box'))
     const original = location.href
     let first: HTMLElement | undefined
+    let firstText = ''
+    let finished = false
     const observer = new MutationObserver(probe)
     const timer = setTimeout(
       () => finish(new Fault('任务', '未等到可核实的二次确认，请检查官网')),
@@ -85,6 +89,8 @@ export function waitForPrompt(signal: AbortSignal, deadline: number, click: () =
       finish(new Fault('任务', '已切换页面或用户接管，未自动确认'))
     }
     function finish(value: HTMLElement | Error) {
+      if (finished) return
+      finished = true
       clearTimeout(timer)
       observer.disconnect()
       signal.removeEventListener('abort', intervene)
@@ -93,6 +99,7 @@ export function waitForPrompt(signal: AbortSignal, deadline: number, click: () =
       else resolve(value)
     }
     function probe(changes: MutationRecord[] = []) {
+      if (finished) return
       try {
         check(
           !signal.aborted &&
@@ -130,6 +137,12 @@ export function waitForPrompt(signal: AbortSignal, deadline: number, click: () =
         check(box.matches(boxSelector) && !previous.has(box), '出现无关或先前的弹窗，未自动确认')
         first = box
         inspectSafety(box)
+        const message = all(box, '.el-message-box__message')
+        if (message.length) {
+          const text = compact(message[0])
+          check(!firstText || firstText === text, '确认内容已变化，请在官网核对')
+          firstText = text
+        }
         if (!all(box, ':scope > .el-message-box__btns button').length) return
         finish(box)
       } catch (error) {

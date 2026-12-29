@@ -5,7 +5,7 @@
   var LIST = "/console/instance/list";
   var CLONE = "/cloneInstance";
   var MIN_REFRESH_SECONDS = 0.1;
-  var CREATE_PROMPT = "仅在本单兼容提示或一致的创建费用明细中自动继续一次";
+  var CREATE_PROMPT = "仅对本单已核实的 GPU 兼容提示自动继续一次";
   var instancePattern = /^[a-z0-9]{10}-[a-z0-9]{8}$/;
   var Fault = class extends Error {
     constructor(kind, message) {
@@ -52,28 +52,49 @@
       h.cents
     ])
   );
-  var sameList = (a, b) => a.length === b.length && new Set(a).size === a.length && a.every((x) => b.includes(x));
+  function sameList(a, b) {
+    if (a.length !== b.length) return false;
+    const remaining = new Set(a);
+    return remaining.size === a.length && b.every((item) => remaining.delete(item));
+  }
 
   // src/filters.ts
   function runSettings(input) {
+    check(
+      input && typeof input === "object" && "interval" in input && "minutes" in input && "failures" in input,
+      "运行设置不完整",
+      "配置"
+    );
     const { interval, minutes, failures } = input;
     check(
-      Number.isFinite(interval) && Number.isInteger(interval * 10) && interval >= MIN_REFRESH_SECONDS && interval <= 86400,
+      typeof interval === "number" && Number.isInteger(interval * 10) && interval >= MIN_REFRESH_SECONDS && interval <= 86400,
       "刷新间隔须为 0.1 至 86400 秒，最多一位小数",
       "配置"
     );
     check(
-      Number.isInteger(minutes) && minutes >= 1 && minutes <= 10080,
+      typeof minutes === "number" && Number.isInteger(minutes) && minutes >= 1 && minutes <= 10080,
       "最长时长须为 1 至 10080 分钟的整数",
       "配置"
     );
-    check(Number.isInteger(failures) && failures >= 1 && failures <= 100, "连续异常次数须为 1 至 100 的整数", "配置");
+    check(
+      typeof failures === "number" && Number.isInteger(failures) && failures >= 1 && failures <= 100,
+      "连续异常次数须为 1 至 100 的整数",
+      "配置"
+    );
     return { interval, minutes, failures };
   }
   function money(raw) {
     const m = /^(\d{1,6})(?:\.(\d{1,2}))?$/.exec(raw.trim());
     return m ? Number(m[1]) * 100 + Number((m[2] ?? "").padEnd(2, "0")) : null;
   }
+  function checkLimit(cents) {
+    check(
+      typeof cents === "number" && Number.isSafeInteger(cents) && cents > 0 && cents <= 99999999,
+      "请填写整机每小时报价上限，范围 0.01 至 999999.99 元",
+      "费用"
+    );
+  }
+  var validModel = (x) => typeof x === "string" && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>,，、]/u.test(x);
   function validate(input) {
     check(input && typeof input === "object" && !Array.isArray(input), "配置格式不正确", "配置");
     const p = input;
@@ -89,57 +110,65 @@
       valid(Number.isSafeInteger(p[key]) && p[key] >= min && p[key] <= max, "请检查 GPU 数量及可扩容空间");
     }
     valid(p.billing === "按量计费" && typeof p.copy === "boolean" && typeof p.extraPage === "boolean");
-    valid(typeof p.region === "string" && /^[\p{L}\d -]{1,32}$/u.test(p.region), "请读取源实例所在地区");
+    valid(
+      typeof p.region === "string" && p.region.trim() === p.region && /^[\p{L}\d][\p{L}\d -]{0,31}$/u.test(p.region),
+      "请读取源实例所在地区"
+    );
     for (const v of [p.cuda, p.driver])
       valid(typeof v === "string" && (!v || /^\d{1,4}(\.\d{1,4}){0,3}$/.test(v)), "版本号格式有误");
     valid(Array.isArray(p.models) && p.models.length >= 1 && p.models.length <= 8, "请填写 1 至 8 种 GPU 型号");
-    valid(
-      p.models.every(
-        (x) => typeof x === "string" && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>]/u.test(x)
-      )
-    );
+    valid(p.models.every(validModel), "请按网页型号填写，多个型号用逗号分隔");
     valid(new Set(p.models).size === p.models.length, "请去掉重复型号");
     return p;
   }
   function versionOK(v, min) {
+    if (!/^[1-9]\d{0,3}(\.\d{1,4}){0,3}$/.test(v)) return false;
     if (!min) return true;
-    if (!/^\d+(\.\d+){0,3}$/.test(v)) return false;
     const a = v.split(".").map(Number), b = min.split(".").map(Number);
     for (let i = 0; i < Math.max(a.length, b.length); i++)
       if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
     return true;
   }
   var FRESH = 25e3;
-  function reasons(h, p, now) {
+  function reasons(h, p, now, hourLimit) {
     const r = [];
-    if (!Number.isFinite(h.at) || now < h.at || now - h.at > FRESH) r.push("快照已过期");
+    if (!Number.isSafeInteger(h.at) || h.at <= 0 || now < h.at || now - h.at > FRESH) r.push("快照已过期");
     if (!p.models.includes(h.gpu)) r.push("型号不符");
     if (!h.region || h.region !== p.region) r.push("地区不符");
     if (h.billing !== p.billing) r.push("计费不符");
-    if (!Number.isSafeInteger(h.free) || !Number.isSafeInteger(h.total) || h.free < 0 || h.free > h.total || h.total < 1)
+    if (!Number.isSafeInteger(h.free) || !Number.isSafeInteger(h.total) || h.free < 0 || h.free > h.total || h.total < 1 || h.total > 64)
       r.push("库存无效");
     else if (h.free < p.count) r.push("空闲不足");
     if (!h.enabled) r.push("页面不可选");
     if (!h.cents || h.cents > 99999999 || !Number.isSafeInteger(h.cents) || h.cents < 0) r.push("单价或单位未知");
-    for (const [v, name] of [
-      [h.cpu, "CPU"],
-      [h.memory, "内存"],
-      [h.disk, "数据盘"],
-      [h.expand, "可扩容"]
+    else if (hourLimit !== void 0 && h.cents * p.count > hourLimit) r.push("超过整机报价上限");
+    if (h.vram === null || !Number.isFinite(h.vram) || h.vram <= 0) r.push("显存未知");
+    if (!h.cpuModel.trim() || /^[-—]+$|^未知$/.test(h.cpuModel)) r.push("CPU 型号未知");
+    for (const [v, name, min] of [
+      [h.cpu, "CPU", 1],
+      [h.memory, "内存", 1],
+      [h.disk, "数据盘", 1],
+      [h.expand, "可扩容", 0]
     ])
-      if (v === null || !Number.isFinite(v) || v < 0) r.push(name + "未知");
+      if (v === null || !Number.isSafeInteger(v) || v < min || !Number.isSafeInteger(v * p.count))
+        r.push(name + "未知");
     if (h.expand !== null && h.expand < p.minExpand) r.push("可扩容不足");
-    if (p.cuda && !h.driver && h.cuda === "99") r.push("驱动缺失，CUDA 99 无法核实");
-    else if (!versionOK(h.cuda, p.cuda)) r.push(h.cuda ? "CUDA " + h.cuda + " 不满足 ≥ " + p.cuda : "CUDA 版本未知");
-    if (!versionOK(h.driver, p.driver)) r.push("驱动不符");
+    if (/^99(?:\.|$)/.test(h.cuda)) r.push("CUDA 99 无法核实");
+    else if (!versionOK(h.cuda, p.cuda))
+      r.push(h.cuda && p.cuda ? "CUDA " + h.cuda + " 不满足 ≥ " + p.cuda : "CUDA 版本未知");
+    if (!versionOK(h.driver, p.driver)) r.push(h.driver && p.driver ? "驱动不符" : "驱动版本未知");
     if (!/^[A-Za-z0-9-]+机$/.test(h.id)) r.push("主机编号未知");
     return r;
   }
   function sameOffer(a, b) {
     return a.id === b.id && a.gpu === b.gpu && a.cents === b.cents && a.region === b.region && a.billing === b.billing && a.vram === b.vram && a.cpu === b.cpu && a.cpuModel === b.cpuModel && a.memory === b.memory && a.disk === b.disk && a.expand === b.expand && a.driver === b.driver && a.cuda === b.cuda && a.total === b.total;
   }
-  function verifyQuote(h, p, now, q) {
-    check(!reasons(h, p, now).length && h.selected, "主机已变化，请重新核对", "库存");
+  function verifyQuote(h, p, now, q, hourLimit) {
+    if (hourLimit !== void 0) {
+      checkLimit(hourLimit);
+      check(q.hour !== null && q.hour <= hourLimit, "整机报价未知或超过本次授权上限，未继续", "费用");
+    }
+    check(!reasons(h, p, now, hourLimit).length && h.selected, "主机已变化，请重新核对", "库存");
     check(h.cents !== null && q.hour === h.cents * p.count && q.day === 0, "整机报价不符、缺失或有额外日费", "费用");
     check(
       h.cpu !== null && h.memory !== null && q.gpu === h.gpu + " * " + p.count + "卡" && q.cpu === h.cpu * p.count + "核心" && q.memory === h.memory * p.count + "GB",
@@ -147,15 +176,16 @@
       "库存"
     );
     check(
-      (q.extra === "" || q.extra === "0") && new RegExp("^免费" + h.disk + "GB(?: SSD)?$").test(q.disk),
+      (q.extra === "" || q.extra === "0") && (q.disk === "免费" + h.disk + "GB" || q.disk === "免费" + h.disk + "GB SSD"),
       "未确认免费数据盘，禁止付费扩容",
       "费用"
     );
   }
 
   // src/authorization.ts
-  function scope(account3, sourceId, p, wait) {
+  function scope(account3, sourceId, p, wait, hourLimit) {
     validate(p);
+    checkLimit(hourLimit);
     check(account3 && instancePattern.test(sourceId), "请先选择来源并核对完整 ID", "身份");
     return JSON.stringify([
       CREATE_PROMPT,
@@ -175,6 +205,7 @@
       p.failures,
       wait,
       1,
+      hourLimit,
       "开机时平台价",
       0
     ]);
@@ -187,11 +218,11 @@
   var text = (v, max = 128) => typeof v === "string" && v.length <= max;
   var nonempty = (v, max = 128) => text(v, max) && !!v.trim();
   var id = (v) => text(v) && instancePattern.test(v);
-  var int = (v, min = 0) => typeof v === "number" && Number.isSafeInteger(v) && v >= min;
+  var int = (v, min = 0, max = Number.MAX_SAFE_INTEGER) => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
   var machine = (v) => text(v) && /^[A-Za-z0-9-]+机$/.test(v);
   var account = (v) => nonempty(v, 64) && /^[\da-f]{64}$/.test(v);
   function host(v) {
-    return object(v) && machine(v.id) && nonempty(v.gpu, 64) && nonempty(v.region, 32) && nonempty(v.billing) && typeof v.enabled === "boolean" && typeof v.selected === "boolean" && int(v.at, 1) && typeof v.free === "number" && typeof v.total === "number" && int(v.free) && int(v.total, 1) && v.free <= v.total && text(v.driver) && text(v.cuda) && text(v.cpuModel) && (v.vram === null || typeof v.vram === "number" && Number.isFinite(v.vram) && v.vram > 0) && [v.cpu, v.memory, v.disk, v.expand, v.cents].every((n) => n === null || int(n));
+    return object(v) && machine(v.id) && validModel(v.gpu) && nonempty(v.region, 32) && nonempty(v.billing) && typeof v.enabled === "boolean" && typeof v.selected === "boolean" && int(v.at, 1) && int(v.free) && int(v.total, 1, 64) && v.free <= v.total && text(v.driver) && text(v.cuda) && text(v.cpuModel) && (v.vram === null || typeof v.vram === "number" && Number.isFinite(v.vram) && v.vram > 0) && [v.cpu, v.memory, v.disk, v.expand, v.cents].every((n) => n === null || int(n));
   }
   function command(v) {
     const error = "网页指令不完整，已拒绝";
@@ -199,14 +230,16 @@
     if (v.op === "scan" || v.op === "scanReady") return;
     check(account(v.account) && id(v.sourceId) && int(v.until, 1) && v.plan, error);
     validate(v.plan);
+    if (v.hourLimit !== void 0) checkLimit(v.hourLimit);
     if (v.op === "enter" || v.op === "configure" || v.op === "inspect" || v.op === "reloadCheck") return;
     check(
-      host(v.expected) && (v.op === "select" && (v.taskId === void 0 || nonempty(v.taskId)) || v.op === "confirmOnce" && nonempty(v.taskId) && v.prompt === CREATE_PROMPT),
+      nonempty(v.documentKey, 64) && host(v.expected) && (v.op === "select" && (v.taskId === void 0 ? v.hourLimit === void 0 : nonempty(v.taskId) && v.hourLimit !== void 0) || v.op === "confirmOnce" && nonempty(v.taskId) && v.hourLimit !== void 0 && v.expected.selected && v.prompt === CREATE_PROMPT),
       error
     );
   }
 
   // src/content/dom.ts
+  var documentAt = () => Math.floor(window.performance.timeOrigin);
   var txt = (e) => e.innerText.trim();
   var compact = (e) => txt(e).replace(/\s/g, "");
   function visible(e) {
@@ -238,7 +271,8 @@
     if (all(document, "iframe").some((x) => /captcha|验证/i.test([x.title, x.id, x.getAttribute("src")].join(" "))) || all(document, "[id*=captcha i],[class*=captcha i]").length)
       throw new Fault("权限", "网页要求验证，请在官网手动完成后继续");
     const dialog = visibleDialogs();
-    if (!dialog.length && all(document, ".el-overlay").length)
+    const overlays = all(document, ".el-overlay");
+    if (overlays.length && (overlays.length !== 1 || !dialog.length || !overlays[0].contains(dialog[0])))
       throw new Fault("权限", "页面存在未识别遮罩，请先核对");
     if (dialog.length || typeof dialogAllowed !== "boolean") {
       const allowed = dialog.length === 1 && (dialogAllowed === true ? dialog[0].matches(".copy-dialog") : dialog[0] === dialogAllowed);
@@ -304,7 +338,10 @@
       const region = txt(one(info, ".region", "来源地区")).match(/^(.+?)\s*\/\s*([A-Za-z0-9-]+机)$/);
       const lines = txt(info).split(/\n+/).map((x) => x.trim()).filter(Boolean);
       const id2 = lines[1], gpu = txt(spec).split("\n")[0].match(/^(.+?)\s*\*\s*(\d+)卡$/);
-      check(region && id2 && instancePattern.test(id2) && lines.length <= 3 && gpu, "无法核实实例 ID、地区或规格");
+      check(
+        region && lines[0] === region[0] && id2 && instancePattern.test(id2) && lines.length <= 3 && gpu && validModel(gpu[1]) && Number(gpu[2]) > 0 && Number(gpu[2]) <= 64,
+        "无法核实实例 ID、地区或规格"
+      );
       const source = {
         id: id2,
         name: lines[2] === "设置名称" ? "" : lines[2] || "",
@@ -321,7 +358,7 @@
   }
   function instanceTotal() {
     const total = all(document, ".el-pagination__total");
-    const match = total.length === 1 && /^共(\d+)条$/.exec(compact(total[0]));
+    const match = total.length === 1 && /^共\s*(0|[1-9]\d*)\s*条$/.exec(txt(total[0]));
     return match ? Number(match[1]) : void 0;
   }
   function rowsConsistent(rows, total) {
@@ -339,9 +376,15 @@
     check(rowsConsistent(sources.length, count), "实例列表行和总数尚未同步，请等待加载完成", "加载");
     const unfiltered = ["搜索实例名称/ID", "筛选标签/子账号"].every((name) => {
       const fields = all(document, 'input[placeholder="' + name + '"]');
-      return fields.length === 1 && !fields[0].value;
+      if (fields.length !== 1 || fields[0].value || !enabled(fields[0])) return false;
+      const select = fields[0].closest(".el-select,[role=combobox]");
+      return !select || !all(select, ".el-tag,[aria-selected=true],[aria-checked=true]").length;
     });
-    const complete = count === sources.length && unfiltered;
+    const filtered = all(
+      document,
+      ".instance-table th [aria-pressed=true],.instance-table th [aria-checked=true],.instance-table th .highlight"
+    );
+    const complete = count === sources.length && unfiltered && !filtered.length;
     return { kind: "list", account: account3, sources, complete };
   }
   function filterGroups() {
@@ -373,7 +416,7 @@
     check(items.length, "GPU 型号尚未加载", "加载");
     check(
       items.every(
-        ({ input, label }) => input.type === "checkbox" && input.value && txt(label).replace(/\s*\(\s*\d+\s*\/\s*\d+\s*\)$/, "") === input.value
+        ({ input, label }) => input.type === "checkbox" && validModel(input.value) && txt(label).replace(/\s*\(\s*\d+\s*\/\s*\d+\s*\)$/, "") === input.value
       ),
       "型号与网页选项不符"
     );
@@ -395,7 +438,12 @@
       "页面源实例身份不一致",
       "身份"
     );
-    check(txt(labeledCard("镜像:")).includes("以实例：" + sourceId + "的系统创建新实例"), "未核实系统盘模板", "身份");
+    const image = txt(labeledCard("镜像:"));
+    check(
+      image.includes("以实例：" + sourceId + "的系统创建新实例") && image.match(/[a-z0-9]{10}-[a-z0-9]{8}/g)?.length === 1,
+      "未核实唯一的系统盘模板",
+      "身份"
+    );
     const disk = params.getAll("copy_data_disk");
     check(disk.length === 1 && ["1", ""].includes(disk[0]), "无法核实复制数据盘选项", "配置");
     const copy = disk[0] === "1";
@@ -403,13 +451,14 @@
     const filters = filterGroups();
     const region = selected("选择地区", options("选择地区:", false, filters));
     const amounts = options("GPU数量:", false, filters);
+    const quantities = amounts.map(({ label, input }) => {
+      const n = txt(label);
+      check(input.type === "radio" && /^[1-9]\d?$/.test(n) && Number(n) <= 64, "GPU 卡数无法识别，请核对官网");
+      return Number(n);
+    });
+    check(new Set(quantities).size === amounts.length, "GPU 卡数重复，请核对官网");
     const count = Number(selected("GPU 数量", amounts));
-    check(Number.isSafeInteger(count) && count > 0, "GPU 数量未知");
-    const counts = amounts.filter((x) => !x.input.disabled && enabled(x.label)).map((x) => Number(txt(x.label)));
-    check(
-      counts.every((v) => Number.isSafeInteger(v) && v > 0),
-      "可选 GPU 卡数无法识别，请核对官网"
-    );
+    const counts = quantities.filter((_, i) => !amounts[i].input.disabled && enabled(amounts[i].label));
     const opts = gpuOptions(filters), models = opts.filter((x) => x.input.checked).map((x) => x.input.value);
     if (g) {
       check(
@@ -441,7 +490,7 @@
   }
   function price(cell) {
     const prices = all(cell, ".price-slot .price");
-    if (prices.length !== 1) return null;
+    if (prices.length !== 1 || getComputedStyle(prices[0]).textDecorationLine.includes("line-through")) return null;
     const lines = txt(prices[0]).split("\n").map((s) => s.trim()).filter(Boolean);
     const struck = all(prices[0], "span").filter(
       (e) => getComputedStyle(e).textDecorationLine.includes("line-through")
@@ -454,54 +503,62 @@
     const rows = table(one(document, ".machine-table", "主机表"), ["算力型号/显存"]);
     return rows.length > 0 && rows.every(({ cells }) => models.includes(txt(cells[0]).split("\n")[0].trim()));
   }
-  function hostRows(c) {
+  function stockOf(cell) {
+    const qty = /^(\d+)\s*\/\s*(\d+)$/.exec(txt(cell));
+    check(qty && Number(qty[2]) > 0 && Number(qty[2]) <= 64 && Number(qty[1]) <= Number(qty[2]), "主机库存结构变化");
+    return { free: Number(qty[1]), total: Number(qty[2]) };
+  }
+  function hostRows(c, { minFree = 0, target = "" } = {}) {
     const root = one(document, ".machine-table", "主机表");
     const columns = ["主机ID", "算力型号/显存", "空闲GPU", "每GPU分配", "CPU型号", "硬盘", "驱动/CUDA", "价格(单卡)"];
     const rows = table(root, columns);
-    const mapped = rows.map(({ row, cells: [machine2, gpu, stock, alloc, cpuModel, disk, versions, cost] }) => {
-      const id2 = txt(one(machine2, ".machineId", "主机编号"));
+    if (minFree && rows.every(({ cells }) => stockOf(cells[2]).free < minFree)) return [];
+    const at = documentAt();
+    const ids = rows.map(({ cells }) => txt(one(cells[0], ".machineId", "主机编号")));
+    check(new Set(ids).size === ids.length, "同一主机编号出现多次");
+    return rows.flatMap(({ row, cells: [, gpu, stock, alloc, cpuModel, disk, versions, cost] }, index) => {
+      const id2 = ids[index];
+      if (target && target !== id2) return [];
       const label = one(row, "label[role=radio]", "主机单选框");
       const radio = unique([...label.querySelectorAll("input[type=radio]")], "主机控件");
       const [model, ram, ...rest] = txt(gpu).split(/\n+/).map((x) => x.trim());
-      const qty = /^(\d+)\s*\/\s*(\d+)$/.exec(txt(stock));
-      check(
-        /^[A-Za-z0-9-]+机$/.test(id2) && model && ram && rest.length === 0 && qty && Number.isSafeInteger(Number(qty[2])) && Number(qty[2]) > 0 && Number(qty[1]) <= Number(qty[2]),
-        "主机编号、型号或库存结构变化"
-      );
+      check(/^[A-Za-z0-9-]+机$/.test(id2) && validModel(model) && ram && rest.length === 0, "主机编号或型号结构变化");
       const value = (s, re) => {
         const m = re.exec(s);
         return m ? Number(m[1]) : null;
       };
-      const hardware = compact(alloc), capacity = compact(disk), capabilities = compact(versions);
+      const hardware = /^CPU：\s*(\d+)\s*核\s*内存：\s*(\d+)\s*GB$/.exec(txt(alloc));
+      const capacity = /^数据盘：\s*(\d+)\s*GB\s*可扩容：\s*(\d+)\s*GB$/.exec(txt(disk));
+      const capabilities = /^驱动：\s*(\d{1,4}(?:\.\d{1,4}){0,3})\s*CUDA：\s*(\d{1,4}(?:\.\d{1,4}){0,3})$/.exec(
+        txt(versions)
+      );
+      check(radio.checked === (label.getAttribute("aria-checked") === "true"), "主机选中状态尚未同步", "加载");
       const host2 = {
         id: id2,
         gpu: model,
         vram: value(ram, /^(\d+(?:\.\d+)?)GB$/),
-        free: Number(qty[1]),
-        total: Number(qty[2]),
+        ...stockOf(stock),
         enabled: enabled(label) && !radio.disabled,
         selected: radio.checked && label.getAttribute("aria-checked") === "true",
         region: c.region,
         billing: c.billing,
-        cpu: value(hardware, /CPU：(\d+)核/),
-        memory: value(hardware, /内存：(\d+)GB/),
-        cpuModel: txt(cpuModel).slice(0, 100),
-        disk: value(capacity, /数据盘：(\d+)GB/),
-        expand: value(capacity, /可扩容：(\d+)GB/),
-        driver: capabilities.match(/驱动：([\d.]+)/)?.[1] || "",
-        cuda: capabilities.match(/CUDA：([\d.]+)/)?.[1] || "",
+        cpu: hardware ? Number(hardware[1]) : null,
+        memory: hardware ? Number(hardware[2]) : null,
+        cpuModel: txt(cpuModel).replace(/\s+/g, " "),
+        disk: capacity ? Number(capacity[1]) : null,
+        expand: capacity ? Number(capacity[2]) : null,
+        driver: capabilities?.[1] ?? "",
+        cuda: capabilities?.[2] ?? "",
         cents: price(cost),
-        at: Date.now()
+        at
       };
       return { host: host2, label };
     });
-    check(new Set(mapped.map((x) => x.host.id)).size === mapped.length, "同一主机编号出现多次");
-    return mapped;
   }
-  function readClone(account3, g) {
+  function readClone(account3, g, minFree = 0) {
     const c = context(account3, g);
     check(c.billing === "按量计费", "当前仅支持按量计费，不会自动切换", "费用");
-    const hosts = hostRows(c).map((x) => x.host);
+    const hosts = hostRows(c, { minFree }).map((x) => x.host);
     const picked = hosts.filter((x) => x.selected);
     check(picked.length <= 1, "出现多个已选主机");
     return { ...c, hosts, at: Date.now() };
@@ -520,7 +577,7 @@
     );
     const sum = one(document, ".pay-wrap .sum", "费用摘要");
     check(
-      all(sum, ".pay-mode").length === 2 && all(sum, ".num").length === 2,
+      [".pay-mode", ".num", ".rmb", ".unit"].every((selector) => all(sum, selector).length === 2) && txt(sum).match(/[￥¥元]/g)?.length === 2,
       "费用项目数量变化，请在官网核对",
       "费用"
     );
@@ -528,10 +585,16 @@
       const box = exact(sum, ".pay-mode", name).parentElement;
       if (txt(one(box, ".unit", "价格单位")) !== unit || !/^元$|^[￥¥]$/.test(txt(one(box, ".rmb", "币种"))))
         return null;
-      return money(txt(one(box, ".num", "价格")));
+      const number = one(box, ".num", "价格");
+      if (getComputedStyle(number).textDecorationLine.includes("line-through")) return null;
+      return money(txt(number));
     };
-    const inputs = all(document, ".data-disk input[role=spinbutton]");
-    check(inputs.length <= 1, "无法核实扩容设置", "费用");
+    const inputs = all(document, ".data-disk input:not([type=hidden])");
+    check(
+      inputs.length === 0 || inputs.length === 1 && inputs[0].matches("[role=spinbutton]") && inputs[0].value === "0",
+      "无法核实零扩容设置",
+      "费用"
+    );
     return {
       hour: fee("配置费用：", "/时"),
       day: fee("日常费用：", "/日"),
@@ -547,16 +610,11 @@
   var boxSelector = ".el-overlay.is-message-box > .el-message-box[aria-modal=true][aria-label=dialog]";
   function permitted(text2, cmd) {
     const normalized = text2.replaceAll("（", "(").replaceAll("）", ")").replaceAll("，", ",").replace(/。$/, "");
-    const gpu = cmd.expected.gpu.replace(/\s/g, "");
-    const supports = (min) => (cmd.expected.cuda !== "99" || !!cmd.expected.driver) && versionOK(cmd.expected.cuda, min);
+    const { gpu, vram, cuda, driver } = cmd.expected;
+    if (!driver || /^99(?:\.|$)/.test(cuda)) return false;
     if (normalized === "您当前选择的为Ada架构的GPU(40系列、H800等),该架构的GPU需使用CUDA11.3及以上版本的CUDA")
-      return !/^(?:RTX(?:20|30|50)|GTX)/i.test(gpu) && supports("11.3");
-    if (normalized === "您当前选择的为Blackwell架构的GPU(如50系列等),该架构的GPU需使用CUDA12.8及以上版本的CUDA")
-      return !/^(?:RTX(?:20|30|40)|GTX|H800)/i.test(gpu) && supports("12.8");
-    const fee = /^创建并开机[:：]?([^,]+),([^,]+),配置费用[:：][￥¥](\d+(?:\.\d{1,2})?)\/时,日常费用[:：][￥¥](\d+(?:\.\d{1,2})?)\/日$/.exec(
-      normalized
-    );
-    return fee && fee[1] === cmd.expected.id && fee[2] === gpu + "*" + cmd.plan.count + "卡" && cmd.expected.cents !== null && money(fee[3]) === cmd.expected.cents * cmd.plan.count && money(fee[4]) === 0;
+      return (gpu === "RTX 4090" && vram === 24 || gpu === "vGPU-32GB" && vram === 32) && versionOK(cuda, "11.3");
+    return normalized === "您当前选择的为Blackwell架构的GPU(如50系列等),该架构的GPU需使用CUDA12.8及以上版本的CUDA" && gpu === "RTX 5090" && vram === 32 && versionOK(cuda, "12.8");
   }
   function continueButton(box, cmd) {
     const unknown = "无法确认这是本次创建弹窗，请在官网核对，未自动继续";
@@ -566,12 +624,18 @@
     const confirm = exact(actions, ":scope > button[type=button]", "继续");
     const buttons = all(actions, ":scope > button[type=button]");
     check(
-      buttons.length === 2 && buttons[1] === confirm && /^(重新选择|取消)$/.test(compact(buttons[0])) && all(box, "button,[role=button]").every(
+      buttons.length === 2 && buttons[1] === confirm && compact(buttons[0]) === "重新选择" && enabled(buttons[0]) && all(box, "button,[role=button]").every(
         (e) => buttons.includes(e) || e.matches("button.el-message-box__headerbtn[type=button][aria-label=Close]")
       ) && !all(box, "a,input,textarea,select,[role=checkbox],[role=radio],iframe,form,[contenteditable=true]").length && compact(box) === compact(message) + compact(buttons[0]) + "继续" && all(actions, "button.el-button--primary").length === 1 && confirm.matches(".el-button--primary") && enabled(confirm),
       unknown
     );
-    check(permitted(compact(message), cmd), "提示内容或费用与本次授权不符，请在官网核对，未自动继续", "权限");
+    checkLimit(cmd.hourLimit);
+    const h = cmd.expected;
+    check(
+      h.cents !== null && h.cents > 0 && h.cents * cmd.plan.count <= cmd.hourLimit && cmd.plan.models.includes(h.gpu) && permitted(compact(message), cmd),
+      "型号、兼容提示或费用与授权范围不符，请在官网核对，未自动继续",
+      "权限"
+    );
     return confirm;
   }
   function onTakeover(intervene) {
@@ -593,6 +657,8 @@
       const previous = new Set(document.querySelectorAll(".el-message-box"));
       const original = location.href;
       let first;
+      let firstText = "";
+      let finished = false;
       const observer = new MutationObserver(probe);
       const timer = setTimeout(
         () => finish(new Fault("任务", "未等到可核实的二次确认，请检查官网")),
@@ -603,6 +669,8 @@
         finish(new Fault("任务", "已切换页面或用户接管，未自动确认"));
       }
       function finish(value) {
+        if (finished) return;
+        finished = true;
         clearTimeout(timer);
         observer.disconnect();
         signal.removeEventListener("abort", intervene);
@@ -611,6 +679,7 @@
         else resolve(value);
       }
       function probe(changes = []) {
+        if (finished) return;
         try {
           check(
             !signal.aborted && document.visibilityState === "visible" && location.pathname === CLONE && location.href === original && Date.now() < deadline,
@@ -643,6 +712,12 @@
           check(box.matches(boxSelector) && !previous.has(box), "出现无关或先前的弹窗，未自动确认");
           first = box;
           inspectSafety(box);
+          const message = all(box, ".el-message-box__message");
+          if (message.length) {
+            const text2 = compact(message[0]);
+            check(!firstText || firstText === text2, "确认内容已变化，请在官网核对");
+            firstText = text2;
+          }
           if (!all(box, ":scope > .el-message-box__btns button").length) return;
           finish(box);
         } catch (error) {
@@ -825,7 +900,7 @@
   }
   function assertCriteria(g, c = context(g.account, g)) {
     check(
-      c.count === g.plan.count && sameList(c.models, g.plan.models),
+      c.count === g.plan.count && c.counts?.includes(c.count) && sameList(c.models, g.plan.models),
       "网页筛选条件已变化，请恢复后继续或停止并重新配置",
       "配置"
     );
@@ -833,6 +908,7 @@
   }
   async function configure(g, signal) {
     const { plan } = g;
+    const owner = accountLabel();
     let c = context(g.account, g);
     check(
       plan.models.every((x) => c.choices.includes(x)),
@@ -857,6 +933,7 @@
     ];
     check(changes.length <= 8, "请先在网页缩小型号范围，单次最多变更 8 项", "配置");
     for (const [index, name] of changes.entries()) {
+      check(accountLabel() === owner, "切换型号期间账号变化，已停止操作", "身份");
       const cur = context(g.account, g);
       if (cur.models.includes(name) === plan.models.includes(name)) continue;
       const o = unique(
@@ -878,7 +955,7 @@
       });
       check(context(g.account, g).models.includes(name) === plan.models.includes(name), "网页未应用型号", "配置");
     }
-    if (plan.extraPage && !hostRows(assertCriteria(g)).some((x) => !reasons(x.host, plan, Date.now()).length)) {
+    if (plan.extraPage && !hostRows(assertCriteria(g)).some((x) => !reasons(x.host, plan, Date.now(), g.hourLimit).length)) {
       const body = one(document, ".machine-table .el-table__body-wrapper", "主机滚动区域");
       if (body.scrollHeight > body.clientHeight && body.scrollTop + body.clientHeight < body.scrollHeight - 2) {
         active(signal);
@@ -889,11 +966,11 @@
   }
   async function selectHost(g, h, signal) {
     const c = assertCriteria(g);
-    const target = hostRows(c).find((x) => x.host.id === h.id);
+    const [target] = hostRows(c, { target: h.id });
     check(target, "候选主机已离开列表，请重新核对库存", "库存");
     const recheck = (fresh2) => {
       check(
-        sameOffer(h, fresh2) && !reasons(h, g.plan, Date.now()).length && !reasons(fresh2, g.plan, Date.now()).length,
+        sameOffer(h, fresh2) && !reasons(h, g.plan, Date.now(), g.hourLimit).length && !reasons(fresh2, g.plan, Date.now(), g.hourLimit).length,
         "库存、型号或价格已变化",
         "库存"
       );
@@ -922,7 +999,7 @@
     check(selected2.length === 1, "候选主机已不可选", "库存");
     const fresh = selected2[0];
     recheck(fresh);
-    verifyQuote(fresh, g.plan, Date.now(), summary());
+    verifyQuote(fresh, g.plan, Date.now(), summary(), g.hourLimit);
     const action = exact(document, ".pay-wrap .operation button", "创建并开机");
     check(enabled(action), "网页当前不允许创建，请人工检查", "库存");
     return final;
@@ -1001,8 +1078,8 @@
       if (document.readyState !== "complete")
         return { ...assertCriteria(cmd), hosts: [], at: Date.now(), loading: true };
     }
+    if (cmd.op === "reloadCheck") return readClone(key, cmd, cmd.plan.count);
     const page = readClone(key, cmd);
-    if (cmd.op === "reloadCheck") return page;
     assertCriteria(cmd, page);
     if (page.hosts.length && page.hosts.every((h) => cmd.plan.models.includes(h.gpu))) return page;
     emptySince = void 0;
@@ -1041,7 +1118,7 @@
   var used = /* @__PURE__ */ new WeakSet();
   function revalidate(cmd, key, signal, modal) {
     check(
-      document.visibilityState === "visible" && cmd.prompt === CREATE_PROMPT && cmd.taskId,
+      document.readyState === "complete" && document.visibilityState === "visible" && cmd.prompt === CREATE_PROMPT && cmd.taskId,
       "前台页面或二次确认授权已变化",
       "任务"
     );
@@ -1054,8 +1131,13 @@
       "当前选中主机"
     );
     const now = Date.now();
-    check(h.selected && !reasons(h, p, now).length && sameOffer(h, fresh), "已选主机或报价变化", "库存");
-    verifyQuote(fresh, p, now, summary());
+    checkLimit(cmd.hourLimit);
+    check(
+      h.selected && !reasons(h, p, now, cmd.hourLimit).length && sameOffer(h, fresh),
+      "已选主机或报价变化",
+      "库存"
+    );
+    verifyQuote(fresh, p, now, summary(), cmd.hourLimit);
     return page;
   }
   async function confirmOnce(cmd, signal) {
@@ -1069,7 +1151,7 @@
       button.matches("button[type=button]") && !button.closest("form,a") && enabled(button) && Date.now() < cmd.until,
       "提交按钮不可用或已过期"
     );
-    const deadline = Math.min(Date.now() + 8e3, cmd.until, cmd.expected.at + FRESH);
+    const deadline = Math.min(Date.now() + 8e3, cmd.until, cmd.expected.at + FRESH, documentAt() + FRESH);
     used.add(document);
     const here = location.href;
     const box = await waitForPrompt(signal, deadline, () => safeClick(button, signal));
@@ -1086,10 +1168,15 @@
   }
 
   // src/content/watch.ts
-  function observeInventory(baseline, wake, deadline) {
+  var warnings = "[role=dialog],[role=alert],[role=alertdialog],dialog,[aria-modal=true],.el-overlay,.el-message-box,.el-message,.el-notification,input[type=password],iframe,[id*=captcha i],[class*=captcha i]";
+  var relevantNode = ".machine-table,.filter-item,.user-info,.create-wrap .card > .value," + warnings;
+  function observeInventory(baseline, wake, deadline, guard) {
     let stopped = false;
+    const url = location.href;
+    const expires = documentAt() + FRESH;
     let timer;
     const observer = new MutationObserver((mutations) => {
+      if (location.href !== url) return signal();
       let relevant = false;
       for (const change of mutations) {
         const el = change.target.nodeType === 1 ? change.target : change.target.parentElement;
@@ -1099,18 +1186,16 @@
           value = change.addedNodes[0].nodeValue;
         }
         if (value != null && value === old) continue;
-        if (el?.closest(".user-info,.instanceID") || value && /^\s*\d+\s*\/\s*\d+\s*$/.test(value) && el?.closest(".machine-table tbody td"))
+        if (change.type === "attributes" && (change.attributeName === "class" || change.attributeName === "style") && !el?.matches(warnings))
+          continue;
+        if (el?.closest(".user-info,.instanceID") || Date.now() <= expires && value && /^\s*\d+\s*\/\s*\d+\s*$/.test(value) && el?.closest(".machine-table tbody td"))
           return signal();
-        if (el?.closest(
-          ".machine-table,.filter-item,[role=alert],[role=dialog],[aria-modal=true],.el-message,.el-overlay"
-        ))
-          relevant = true;
+        if (el?.closest(relevantNode)) relevant = true;
         if (relevant || change.type !== "childList") continue;
-        const selector = ".machine-table,[role=dialog],[role=alert],[role=alertdialog],[aria-modal=true],.el-overlay,.el-message,.el-notification,input[type=password],iframe";
         relevant = [...change.addedNodes, ...change.removedNodes].some((node) => {
           if (node.nodeType !== 1) return false;
           const elem = node;
-          return elem.matches(selector) || !!elem.querySelector(selector);
+          return elem.matches(relevantNode) || !!elem.querySelector(relevantNode);
         });
       }
       if (relevant) compare();
@@ -1129,14 +1214,22 @@
       observer.disconnect();
       document.removeEventListener("change", filterChanged, true);
       window.removeEventListener("popstate", signal);
+      window.removeEventListener("hashchange", signal);
+      window.removeEventListener("offline", signal);
       window.removeEventListener("pageshow", compare);
     }
     function compare() {
       if (stopped) return;
       try {
-        if (location.pathname === CLONE) {
+        if (location.pathname === CLONE && location.href === url) {
           inspectSafety();
-          if (inventoryKey(readClone("").hosts) === baseline) return;
+          const c = context(guard?.account ?? "", guard);
+          if (guard && (c.count !== guard.plan.count || !sameList(c.models, guard.plan.models))) return signal();
+          if (guard)
+            void account2().then((key) => {
+              if (key !== guard.account) signal();
+            }, signal);
+          if (Date.now() > expires || inventoryKey(hostRows(c).map((x) => x.host)) === baseline) return;
         }
       } catch {
       }
@@ -1148,10 +1241,21 @@
       characterData: true,
       characterDataOldValue: true,
       attributes: true,
-      attributeFilter: ["aria-disabled", "disabled", "aria-checked", "aria-busy", "hidden"]
+      attributeFilter: [
+        "aria-disabled",
+        "disabled",
+        "aria-checked",
+        "aria-busy",
+        "hidden",
+        "aria-hidden",
+        "class",
+        "style"
+      ]
     });
     document.addEventListener("change", filterChanged, true);
     window.addEventListener("popstate", signal);
+    window.addEventListener("hashchange", signal);
+    window.addEventListener("offline", signal);
     window.addEventListener("pageshow", compare);
     compare();
     function arm() {
@@ -1243,7 +1347,7 @@
     };
   }
   function selectionKey(c) {
-    return scope(c.account, c.sourceId, c.plan, false);
+    return c.hourLimit !== void 0 && scope(c.account, c.sourceId, c.plan, false, c.hourLimit);
   }
   var disconnect;
   function post(message) {
@@ -1268,12 +1372,24 @@
       disconnect = void 0;
       const { job, turn, due, baseline, key } = msg;
       if (msg.op === "listen" && typeof job === "string" && typeof key === "string" && !!key && Number.isSafeInteger(turn) && typeof due === "number" && Number.isSafeInteger(due) && typeof baseline === "string") {
-        disconnect = observeInventory(baseline, () => post({ op: "changed", job, turn, key }), {
-          due,
-          run: () => post({ op: "due", job, turn, due, key })
-        });
+        const guard = { ...msg, op: "inspect" };
+        try {
+          command(guard);
+        } catch {
+          send(false);
+          return;
+        }
+        disconnect = observeInventory(
+          baseline,
+          () => post({ op: "changed", job, turn, key }),
+          {
+            due,
+            run: () => post({ op: "due", job, turn, due, key })
+          },
+          guard
+        );
       }
-      send(true);
+      send(msg.op === "unlisten" || !!disconnect);
       return;
     }
     if (running) {
@@ -1281,19 +1397,22 @@
       return;
     }
     const controller = running = new AbortController();
-    const release = msg.op === "select" && msg.taskId ? onTakeover(() => controller.abort()) : void 0;
+    const release = (msg.op === "select" || msg.op === "confirmOnce") && msg.taskId ? onTakeover(() => controller.abort()) : void 0;
     void (async () => {
       try {
         const request = msg;
         command(request);
         const last = prepared;
         expireSelection();
+        if ((request.op === "select" || request.op === "confirmOnce") && request.documentKey !== documentKey)
+          throw new Fault("身份", "选机文档已更换，请重新检查库存");
         if (request.op === "confirmOnce" && (!last || last.request.taskId !== request.taskId || last.url !== location.href || last.request.until !== request.until || selectionKey(last.request) !== selectionKey(request) || !sameOffer(last.request.expected, request.expected) || last.request.expected.at !== request.expected.at))
           throw new Fault("任务", "本次选机已失效或被接管，请核对官网");
         const page = await execute(request, controller.signal);
         if (controller.signal.aborted) throw new Fault("任务", "网页操作已取消");
         if (request.op === "select" && request.taskId) remember(request);
-        if (request.op === "scan" || request.op === "scanReady") page.documentKey = documentKey;
+        page.documentKey = documentKey;
+        page.documentAt = documentAt();
         send({ ok: true, page });
       } catch (error) {
         const e = error instanceof Fault ? error : new Fault("网页", "网页结构异常，请检查后重试");

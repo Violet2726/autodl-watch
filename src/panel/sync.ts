@@ -1,9 +1,11 @@
 // 浏览器只报告标签变化，后台会重新检查当前窗口和页面归属。
 export function followActivePage(canRead: () => boolean, scan: (last: boolean) => Promise<boolean>) {
   let timer: ReturnType<typeof setTimeout> | undefined,
-    token = 0
+    token = 0,
+    stopped = false
   const delays = [80, 200, 500, 1000, 2000, 3500]
   function schedule() {
+    if (stopped) return
     const current = ++token
     clearTimeout(timer)
     function retry(index: number) {
@@ -28,6 +30,7 @@ export function followActivePage(canRead: () => boolean, scan: (last: boolean) =
   chrome.windows?.onFocusChanged?.addListener(schedule)
   schedule()
   function stop() {
+    stopped = true
     ++token
     clearTimeout(timer)
     chrome.tabs.onActivated.removeListener(schedule)

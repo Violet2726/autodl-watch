@@ -19,7 +19,8 @@ function Write-VerifiedArchive([string]$base, [string[]]$names, [string]$kind) {
     $file = Join-Path $stage "AutoDL-Watch-$kind.zip"
     $zip = [IO.Compression.ZipFile]::Open($file, 'Create')
     try {
-        foreach ($name in ($names | Sort-Object)) {
+        [Array]::Sort($names, [StringComparer]::Ordinal)
+        foreach ($name in $names) {
             $src = Get-Item -Force -LiteralPath (Join-Path $base $name)
             if ($src.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link $name" }
             $entry = $zip.CreateEntry($name.Replace('\','/'))
@@ -43,16 +44,29 @@ function Write-VerifiedArchive([string]$base, [string[]]$names, [string]$kind) {
     Write-Host "$kind - $($names.Count) files verified"
 }
 
-$files = @('.gitattributes','.gitignore','manifest.json','package.json','package-lock.json','tsconfig.json','README.md','LICENSE',
-           'install.cmd','build.cmd','test.cmd','release.cmd')
-foreach ($dir in @('src','tests','scripts','docs')) {
-    foreach ($item in Get-ChildItem -LiteralPath $dir -File -Recurse -Force) {
-        $name = $item.FullName.Substring($root.Length + 1)
-        if ($name -notmatch '^(src\\(?:[\w\\-]+\.(?:ts|css|html)|(?:icon|github)\.svg|icon(?:16|32|48|128)\.png)|tests\\(fixture|[\w-]+\.test)\.ts|scripts\\[\w-]+\.(mjs|ps1)|docs\\(?:[\w-]+\.md|preview\.png))$') {
-            throw "Review unexpected source file $name"
-        }
-        $files += $name
+$files = @(
+    '.gitattributes','.gitignore','.github\workflows\verify.yml','manifest.json','package.json','package-lock.json',
+    'tsconfig.json','README.md','LICENSE','install.cmd','build.cmd','test.cmd','release.cmd'
+)
+$include = [ordered]@{
+    'src' = 'audio.ts authorization.ts catalog.ts domain.ts filters.ts protocol.ts workflow.ts github.svg icon.svg icon16.png icon32.png icon48.png icon128.png'
+    'src\background' = 'browser.ts index.ts notify.ts'
+    'src\content' = 'actions.ts catalog.ts confirmation.ts dom.ts index.ts watch.ts'
+    'src\panel' = 'index.ts panel.css panel.html sync.ts'
+    'tests' = 'catalog.test.ts confirmation.test.ts fixture.ts navigation.test.ts panel.test.ts safety.test.ts watch.test.ts worker.test.ts workflow.test.ts'
+    'scripts' = 'build.mjs edge-check.mjs edge-smoke.mjs release.ps1 verify.mjs'
+    'docs' = 'architecture.md maintenance.md preview.png research.md test-report.md user-guide.md'
+}
+foreach ($dir in $include.Keys) {
+    $expected = $include[$dir].Split(' ')
+    if ((Get-Item -LiteralPath $dir).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link $dir" }
+    foreach ($item in Get-ChildItem -LiteralPath $dir -Force) {
+        $name = Join-Path $dir $item.Name
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link $name" }
+        if ($item.PSIsContainer -and $include.Contains($name)) { continue }
+        if ($item.PSIsContainer -or $expected -cnotcontains $item.Name) { throw "Review unexpected source file $name" }
     }
+    foreach ($name in $expected) { $files += Join-Path $dir $name }
 }
 $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $stage = Join-Path $temp ('autodl-release-' + [guid]::NewGuid().ToString('N'))

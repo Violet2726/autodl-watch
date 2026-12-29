@@ -6,6 +6,7 @@ import { execute } from './actions'
 import { observeInventory } from './watch'
 import { onTakeover } from './confirmation'
 import { observeCatalog } from './catalog'
+import { documentAt } from './dom'
 
 let running: AbortController | undefined
 const documentKey = crypto.randomUUID()
@@ -29,7 +30,7 @@ function remember(request: Selection) {
   }
 }
 function selectionKey(c: Selection | Extract<Command, { op: 'confirmOnce' }>) {
-  return scope(c.account, c.sourceId, c.plan, false)
+  return c.hourLimit !== undefined && scope(c.account, c.sourceId, c.plan, false, c.hourLimit)
 }
 let disconnect: (() => void) | undefined
 function post(message: object) {
@@ -63,12 +64,24 @@ chrome.runtime.onMessage.addListener((msg: unknown, sender, send: (r: Reply | bo
       Number.isSafeInteger(due) &&
       typeof baseline === 'string'
     ) {
-      disconnect = observeInventory(baseline, () => post({ op: 'changed', job, turn, key }), {
-        due,
-        run: () => post({ op: 'due', job, turn, due, key })
-      })
+      const guard = { ...msg, op: 'inspect' as const }
+      try {
+        command(guard)
+      } catch {
+        send(false)
+        return
+      }
+      disconnect = observeInventory(
+        baseline,
+        () => post({ op: 'changed', job, turn, key }),
+        {
+          due,
+          run: () => post({ op: 'due', job, turn, due, key })
+        },
+        guard
+      )
     }
-    send(true)
+    send(msg.op === 'unlisten' || !!disconnect)
     return
   }
   if (running) {
@@ -76,7 +89,10 @@ chrome.runtime.onMessage.addListener((msg: unknown, sender, send: (r: Reply | bo
     return
   }
   const controller = (running = new AbortController())
-  const release = msg.op === 'select' && msg.taskId ? onTakeover(() => controller.abort()) : undefined
+  const release =
+    (msg.op === 'select' || msg.op === 'confirmOnce') && msg.taskId
+      ? onTakeover(() => controller.abort())
+      : undefined
   void (async () => {
     try {
       const request: unknown = msg
@@ -84,6 +100,8 @@ chrome.runtime.onMessage.addListener((msg: unknown, sender, send: (r: Reply | bo
       // 仅同一文档中紧接本次选机的提交有效。刷新、取消、其他指令都使凭据失效。
       const last = prepared
       expireSelection()
+      if ((request.op === 'select' || request.op === 'confirmOnce') && request.documentKey !== documentKey)
+        throw new Fault('身份', '选机文档已更换，请重新检查库存')
       if (
         request.op === 'confirmOnce' &&
         (!last ||
@@ -98,7 +116,8 @@ chrome.runtime.onMessage.addListener((msg: unknown, sender, send: (r: Reply | bo
       const page = await execute(request, controller.signal)
       if (controller.signal.aborted) throw new Fault('任务', '网页操作已取消')
       if (request.op === 'select' && request.taskId) remember(request)
-      if (request.op === 'scan' || request.op === 'scanReady') page.documentKey = documentKey
+      page.documentKey = documentKey
+      page.documentAt = documentAt()
       send({ ok: true, page })
     } catch (error) {
       const e = error instanceof Fault ? error : new Fault('网页', '网页结构异常，请检查后重试')

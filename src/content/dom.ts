@@ -11,7 +11,10 @@ import {
   type InstancePage,
   type Source
 } from '../domain'
-import { money } from '../filters'
+import { money, validModel } from '../filters'
+
+// 文档导航起点是保守的本地时限，重复读取、选中或重绘都不能延长它。
+export const documentAt = () => Math.floor(window.performance.timeOrigin)
 
 export const txt = (e: Element) => (e as HTMLElement).innerText.trim()
 export const compact = (e: Element) => txt(e).replace(/\s/g, '')
@@ -56,7 +59,8 @@ export function inspectSafety(dialogAllowed: boolean | HTMLElement = false, allo
   )
     throw new Fault('权限', '网页要求验证，请在官网手动完成后继续')
   const dialog = visibleDialogs()
-  if (!dialog.length && all(document, '.el-overlay').length)
+  const overlays = all(document, '.el-overlay')
+  if (overlays.length && (overlays.length !== 1 || !dialog.length || !overlays[0].contains(dialog[0])))
     throw new Fault('权限', '页面存在未识别遮罩，请先核对')
   if (dialog.length || typeof dialogAllowed !== 'boolean') {
     const allowed =
@@ -136,7 +140,18 @@ export function sourceRows() {
       gpu = txt(spec)
         .split('\n')[0]
         .match(/^(.+?)\s*\*\s*(\d+)卡$/)
-    check(region && id && instancePattern.test(id) && lines.length <= 3 && gpu, '无法核实实例 ID、地区或规格')
+    check(
+      region &&
+        lines[0] === region[0] &&
+        id &&
+        instancePattern.test(id) &&
+        lines.length <= 3 &&
+        gpu &&
+        validModel(gpu[1]) &&
+        Number(gpu[2]) > 0 &&
+        Number(gpu[2]) <= 64,
+      '无法核实实例 ID、地区或规格'
+    )
     const source: Source = {
       id,
       name: lines[2] === '设置名称' ? '' : lines[2] || '',
@@ -153,7 +168,7 @@ export function sourceRows() {
 }
 function instanceTotal() {
   const total = all(document, '.el-pagination__total')
-  const match = total.length === 1 && /^共(\d+)条$/.exec(compact(total[0]))
+  const match = total.length === 1 && /^共\s*(0|[1-9]\d*)\s*条$/.exec(txt(total[0]))
   return match ? Number(match[1]) : undefined
 }
 // 可以只展示一页，但空表需要总数为零的证据，不能继续使用与总数矛盾的旧行。
@@ -172,9 +187,15 @@ export function readList(account: string): InstancePage {
   check(rowsConsistent(sources.length, count), '实例列表行和总数尚未同步，请等待加载完成', '加载')
   const unfiltered = ['搜索实例名称/ID', '筛选标签/子账号'].every((name) => {
     const fields = all(document, 'input[placeholder="' + name + '"]')
-    return fields.length === 1 && !(fields[0] as HTMLInputElement).value
+    if (fields.length !== 1 || (fields[0] as HTMLInputElement).value || !enabled(fields[0])) return false
+    const select = fields[0].closest('.el-select,[role=combobox]')
+    return !select || !all(select, '.el-tag,[aria-selected=true],[aria-checked=true]').length
   })
-  const complete = count === sources.length && unfiltered
+  const filtered = all(
+    document,
+    '.instance-table th [aria-pressed=true],.instance-table th [aria-checked=true],.instance-table th .highlight'
+  )
+  const complete = count === sources.length && unfiltered && !filtered.length
   return { kind: 'list', account, sources, complete }
 }
 function filterGroups() {
@@ -211,7 +232,7 @@ export function gpuOptions(filters = filterGroups()) {
     items.every(
       ({ input, label }) =>
         input.type === 'checkbox' &&
-        input.value &&
+        validModel(input.value) &&
         txt(label).replace(/\s*\(\s*\d+\s*\/\s*\d+\s*\)$/, '') === input.value
     ),
     '型号与网页选项不符'
@@ -235,7 +256,13 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
     '页面源实例身份不一致',
     '身份'
   )
-  check(txt(labeledCard('镜像:')).includes('以实例：' + sourceId + '的系统创建新实例'), '未核实系统盘模板', '身份')
+  const image = txt(labeledCard('镜像:'))
+  check(
+    image.includes('以实例：' + sourceId + '的系统创建新实例') &&
+      image.match(/[a-z0-9]{10}-[a-z0-9]{8}/g)?.length === 1,
+    '未核实唯一的系统盘模板',
+    '身份'
+  )
   const disk = params.getAll('copy_data_disk')
   check(disk.length === 1 && ['1', ''].includes(disk[0]), '无法核实复制数据盘选项', '配置')
   const copy = disk[0] === '1'
@@ -243,13 +270,14 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
   const filters = filterGroups()
   const region = selected('选择地区', options('选择地区:', false, filters))
   const amounts = options('GPU数量:', false, filters)
+  const quantities = amounts.map(({ label, input }) => {
+    const n = txt(label)
+    check(input.type === 'radio' && /^[1-9]\d?$/.test(n) && Number(n) <= 64, 'GPU 卡数无法识别，请核对官网')
+    return Number(n)
+  })
+  check(new Set(quantities).size === amounts.length, 'GPU 卡数重复，请核对官网')
   const count = Number(selected('GPU 数量', amounts))
-  check(Number.isSafeInteger(count) && count > 0, 'GPU 数量未知')
-  const counts = amounts.filter((x) => !x.input.disabled && enabled(x.label)).map((x) => Number(txt(x.label)))
-  check(
-    counts.every((v) => Number.isSafeInteger(v) && v > 0),
-    '可选 GPU 卡数无法识别，请核对官网'
-  )
+  const counts = quantities.filter((_, i) => !amounts[i].input.disabled && enabled(amounts[i].label))
   const opts = gpuOptions(filters),
     models = opts.filter((x) => x.input.checked).map((x) => x.input.value)
   if (g) {
@@ -282,7 +310,7 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
 }
 function price(cell: HTMLElement) {
   const prices = all(cell, '.price-slot .price')
-  if (prices.length !== 1) return null
+  if (prices.length !== 1 || getComputedStyle(prices[0]).textDecorationLine.includes('line-through')) return null
   const lines = txt(prices[0])
     .split('\n')
     .map((s) => s.trim())
@@ -298,65 +326,66 @@ export function tableMatches(models: string[]) {
   const rows = table(one(document, '.machine-table', '主机表'), ['算力型号/显存'])
   return rows.length > 0 && rows.every(({ cells }) => models.includes(txt(cells[0]).split('\n')[0].trim()))
 }
-export function hostRows(c: Pick<ClonePage, 'billing' | 'region'>) {
+function stockOf(cell: HTMLElement) {
+  const qty = /^(\d+)\s*\/\s*(\d+)$/.exec(txt(cell))
+  check(qty && Number(qty[2]) > 0 && Number(qty[2]) <= 64 && Number(qty[1]) <= Number(qty[2]), '主机库存结构变化')
+  return { free: Number(qty[1]), total: Number(qty[2]) }
+}
+export function hostRows(c: Pick<ClonePage, 'billing' | 'region'>, { minFree = 0, target = '' } = {}) {
   const root = one(document, '.machine-table', '主机表')
   const columns = ['主机ID', '算力型号/显存', '空闲GPU', '每GPU分配', 'CPU型号', '硬盘', '驱动/CUDA', '价格(单卡)']
   const rows = table(root, columns)
-  const mapped = rows.map(({ row, cells: [machine, gpu, stock, alloc, cpuModel, disk, versions, cost] }) => {
-    const id = txt(one(machine, '.machineId', '主机编号'))
+  // 刷新边界只需确认是否值得保留这一页。发现任何可能的候选时仍要完整解析全表。
+  if (minFree && rows.every(({ cells }) => stockOf(cells[2]).free < minFree)) return []
+  const at = documentAt()
+  const ids = rows.map(({ cells }) => txt(one(cells[0], '.machineId', '主机编号')))
+  check(new Set(ids).size === ids.length, '同一主机编号出现多次')
+  // 点选前只复核唯一的目标行，点选后和两次可能付费的点击前均核对完整页面。
+  return rows.flatMap(({ row, cells: [, gpu, stock, alloc, cpuModel, disk, versions, cost] }, index) => {
+    const id = ids[index]
+    if (target && target !== id) return []
     const label = one(row, 'label[role=radio]', '主机单选框')
     const radio = unique([...label.querySelectorAll<HTMLInputElement>('input[type=radio]')], '主机控件')
     const [model, ram, ...rest] = txt(gpu)
       .split(/\n+/)
       .map((x) => x.trim())
-    const qty = /^(\d+)\s*\/\s*(\d+)$/.exec(txt(stock))
-    check(
-      /^[A-Za-z0-9-]+机$/.test(id) &&
-        model &&
-        ram &&
-        rest.length === 0 &&
-        qty &&
-        Number.isSafeInteger(Number(qty[2])) &&
-        Number(qty[2]) > 0 &&
-        Number(qty[1]) <= Number(qty[2]),
-      '主机编号、型号或库存结构变化'
-    )
+    check(/^[A-Za-z0-9-]+机$/.test(id) && validModel(model) && ram && rest.length === 0, '主机编号或型号结构变化')
     const value = (s: string, re: RegExp) => {
       const m = re.exec(s)
       return m ? Number(m[1]) : null
     }
-    const hardware = compact(alloc),
-      capacity = compact(disk),
-      capabilities = compact(versions)
+    const hardware = /^CPU：\s*(\d+)\s*核\s*内存：\s*(\d+)\s*GB$/.exec(txt(alloc))
+    const capacity = /^数据盘：\s*(\d+)\s*GB\s*可扩容：\s*(\d+)\s*GB$/.exec(txt(disk))
+    const capabilities = /^驱动：\s*(\d{1,4}(?:\.\d{1,4}){0,3})\s*CUDA：\s*(\d{1,4}(?:\.\d{1,4}){0,3})$/.exec(
+      txt(versions)
+    )
+    check(radio.checked === (label.getAttribute('aria-checked') === 'true'), '主机选中状态尚未同步', '加载')
     const host: Host = {
       id,
       gpu: model,
       vram: value(ram, /^(\d+(?:\.\d+)?)GB$/),
-      free: Number(qty[1]),
-      total: Number(qty[2]),
+      ...stockOf(stock),
       enabled: enabled(label) && !radio.disabled,
       selected: radio.checked && label.getAttribute('aria-checked') === 'true',
       region: c.region,
       billing: c.billing,
-      cpu: value(hardware, /CPU：(\d+)核/),
-      memory: value(hardware, /内存：(\d+)GB/),
-      cpuModel: txt(cpuModel).slice(0, 100),
-      disk: value(capacity, /数据盘：(\d+)GB/),
-      expand: value(capacity, /可扩容：(\d+)GB/),
-      driver: capabilities.match(/驱动：([\d.]+)/)?.[1] || '',
-      cuda: capabilities.match(/CUDA：([\d.]+)/)?.[1] || '',
+      cpu: hardware ? Number(hardware[1]) : null,
+      memory: hardware ? Number(hardware[2]) : null,
+      cpuModel: txt(cpuModel).replace(/\s+/g, ' '),
+      disk: capacity ? Number(capacity[1]) : null,
+      expand: capacity ? Number(capacity[2]) : null,
+      driver: capabilities?.[1] ?? '',
+      cuda: capabilities?.[2] ?? '',
       cents: price(cost),
-      at: Date.now()
+      at
     }
     return { host, label }
   })
-  check(new Set(mapped.map((x) => x.host.id)).size === mapped.length, '同一主机编号出现多次')
-  return mapped
 }
-export function readClone(account: string, g?: Guard): ClonePage {
+export function readClone(account: string, g?: Guard, minFree = 0): ClonePage {
   const c = context(account, g)
   check(c.billing === '按量计费', '当前仅支持按量计费，不会自动切换', '费用')
-  const hosts = hostRows(c).map((x) => x.host)
+  const hosts = hostRows(c, { minFree }).map((x) => x.host)
   const picked = hosts.filter((x) => x.selected)
   check(picked.length <= 1, '出现多个已选主机')
   return { ...c, hosts, at: Date.now() }
@@ -376,7 +405,8 @@ export function summary() {
     )
   const sum = one(document, '.pay-wrap .sum', '费用摘要')
   check(
-    all(sum, '.pay-mode').length === 2 && all(sum, '.num').length === 2,
+    ['.pay-mode', '.num', '.rmb', '.unit'].every((selector) => all(sum, selector).length === 2) &&
+      txt(sum).match(/[￥¥元]/g)?.length === 2,
     '费用项目数量变化，请在官网核对',
     '费用'
   )
@@ -384,10 +414,17 @@ export function summary() {
     const box = exact(sum, '.pay-mode', name).parentElement!
     if (txt(one(box, '.unit', '价格单位')) !== unit || !/^元$|^[￥¥]$/.test(txt(one(box, '.rmb', '币种'))))
       return null
-    return money(txt(one(box, '.num', '价格')))
+    const number = one(box, '.num', '价格')
+    if (getComputedStyle(number).textDecorationLine.includes('line-through')) return null
+    return money(txt(number))
   }
-  const inputs = all(document, '.data-disk input[role=spinbutton]') as HTMLInputElement[]
-  check(inputs.length <= 1, '无法核实扩容设置', '费用')
+  const inputs = all(document, '.data-disk input:not([type=hidden])') as HTMLInputElement[]
+  check(
+    inputs.length === 0 ||
+      (inputs.length === 1 && inputs[0].matches('[role=spinbutton]') && inputs[0].value === '0'),
+    '无法核实零扩容设置',
+    '费用'
+  )
   return {
     hour: fee('配置费用：', '/时'),
     day: fee('日常费用：', '/日'),

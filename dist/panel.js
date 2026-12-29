@@ -2,8 +2,9 @@
 (() => {
   // src/domain.ts
   var MIN_REFRESH_SECONDS = 0.1;
-  var CREATE_PROMPT = "仅在本单兼容提示或一致的创建费用明细中自动继续一次";
+  var CREATE_PROMPT = "仅对本单已核实的 GPU 兼容提示自动继续一次";
   var instancePattern = /^[a-z0-9]{10}-[a-z0-9]{8}$/;
+  var issues = ["登录", "权限", "网页", "网络", "加载", "配置", "库存", "费用", "身份", "任务"];
   var Fault = class extends Error {
     constructor(kind, message) {
       super(message);
@@ -38,9 +39,9 @@
     STOPPED: "已停止",
     BACKOFF: "等待重试",
     LOGIN_REQUIRED: "请重新登录",
-    CONFIRMING: "等待官网二次确认",
+    CONFIRMING: "已锁定提交",
     VERIFYING: "待人工核对",
-    RECORDED: "已确认抢到",
+    RECORDED: "已记录核对结果",
     REJECTED: "已确认创建失败"
   };
   var busy = (j) => !!j && ["PRECHECK", "NAVIGATING", "MONITORING", "VALIDATING", "BACKOFF"].includes(j.phase);
@@ -75,24 +76,46 @@
     ])
   );
   var formatMoney = (c) => c === null ? "未知" : "¥" + (c / 100).toFixed(2);
+  var diagnostic = (message) => message.replace(/https?:\/\/\S+/gi, "[网址]").replace(/[a-z0-9]{10}-[a-z0-9]{8}/gi, "[实例]").replace(/[0-9a-f]{64}/gi, "[账号摘要]").replace(/[\r\n\t]+/g, " ");
   var formatTime = (v) => v ? new Date(v).toLocaleTimeString("zh-CN", { hour12: false }) : "—";
 
   // src/filters.ts
   function runSettings(input2) {
+    check(
+      input2 && typeof input2 === "object" && "interval" in input2 && "minutes" in input2 && "failures" in input2,
+      "运行设置不完整",
+      "配置"
+    );
     const { interval, minutes, failures } = input2;
     check(
-      Number.isFinite(interval) && Number.isInteger(interval * 10) && interval >= MIN_REFRESH_SECONDS && interval <= 86400,
+      typeof interval === "number" && Number.isInteger(interval * 10) && interval >= MIN_REFRESH_SECONDS && interval <= 86400,
       "刷新间隔须为 0.1 至 86400 秒，最多一位小数",
       "配置"
     );
     check(
-      Number.isInteger(minutes) && minutes >= 1 && minutes <= 10080,
+      typeof minutes === "number" && Number.isInteger(minutes) && minutes >= 1 && minutes <= 10080,
       "最长时长须为 1 至 10080 分钟的整数",
       "配置"
     );
-    check(Number.isInteger(failures) && failures >= 1 && failures <= 100, "连续异常次数须为 1 至 100 的整数", "配置");
+    check(
+      typeof failures === "number" && Number.isInteger(failures) && failures >= 1 && failures <= 100,
+      "连续异常次数须为 1 至 100 的整数",
+      "配置"
+    );
     return { interval, minutes, failures };
   }
+  function money(raw) {
+    const m = /^(\d{1,6})(?:\.(\d{1,2}))?$/.exec(raw.trim());
+    return m ? Number(m[1]) * 100 + Number((m[2] ?? "").padEnd(2, "0")) : null;
+  }
+  function checkLimit(cents) {
+    check(
+      typeof cents === "number" && Number.isSafeInteger(cents) && cents > 0 && cents <= 99999999,
+      "请填写整机每小时报价上限，范围 0.01 至 999999.99 元",
+      "费用"
+    );
+  }
+  var validModel = (x) => typeof x === "string" && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>,，、]/u.test(x);
   function validate(input2) {
     check(input2 && typeof input2 === "object" && !Array.isArray(input2), "配置格式不正确", "配置");
     const p = input2;
@@ -108,15 +131,14 @@
       valid(Number.isSafeInteger(p[key]) && p[key] >= min && p[key] <= max, "请检查 GPU 数量及可扩容空间");
     }
     valid(p.billing === "按量计费" && typeof p.copy === "boolean" && typeof p.extraPage === "boolean");
-    valid(typeof p.region === "string" && /^[\p{L}\d -]{1,32}$/u.test(p.region), "请读取源实例所在地区");
+    valid(
+      typeof p.region === "string" && p.region.trim() === p.region && /^[\p{L}\d][\p{L}\d -]{0,31}$/u.test(p.region),
+      "请读取源实例所在地区"
+    );
     for (const v of [p.cuda, p.driver])
       valid(typeof v === "string" && (!v || /^\d{1,4}(\.\d{1,4}){0,3}$/.test(v)), "版本号格式有误");
     valid(Array.isArray(p.models) && p.models.length >= 1 && p.models.length <= 8, "请填写 1 至 8 种 GPU 型号");
-    valid(
-      p.models.every(
-        (x) => typeof x === "string" && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>]/u.test(x)
-      )
-    );
+    valid(p.models.every(validModel), "请按网页型号填写，多个型号用逗号分隔");
     valid(new Set(p.models).size === p.models.length, "请去掉重复型号");
     return p;
   }
@@ -134,43 +156,52 @@
     });
   }
   function versionOK(v, min) {
+    if (!/^[1-9]\d{0,3}(\.\d{1,4}){0,3}$/.test(v)) return false;
     if (!min) return true;
-    if (!/^\d+(\.\d+){0,3}$/.test(v)) return false;
     const a = v.split(".").map(Number), b = min.split(".").map(Number);
     for (let i = 0; i < Math.max(a.length, b.length); i++)
       if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
     return true;
   }
   var FRESH = 25e3;
-  function reasons(h, p, now) {
+  function reasons(h, p, now, hourLimit) {
     const r = [];
-    if (!Number.isFinite(h.at) || now < h.at || now - h.at > FRESH) r.push("快照已过期");
+    if (!Number.isSafeInteger(h.at) || h.at <= 0 || now < h.at || now - h.at > FRESH) r.push("快照已过期");
     if (!p.models.includes(h.gpu)) r.push("型号不符");
     if (!h.region || h.region !== p.region) r.push("地区不符");
     if (h.billing !== p.billing) r.push("计费不符");
-    if (!Number.isSafeInteger(h.free) || !Number.isSafeInteger(h.total) || h.free < 0 || h.free > h.total || h.total < 1)
+    if (!Number.isSafeInteger(h.free) || !Number.isSafeInteger(h.total) || h.free < 0 || h.free > h.total || h.total < 1 || h.total > 64)
       r.push("库存无效");
     else if (h.free < p.count) r.push("空闲不足");
     if (!h.enabled) r.push("页面不可选");
     if (!h.cents || h.cents > 99999999 || !Number.isSafeInteger(h.cents) || h.cents < 0) r.push("单价或单位未知");
-    for (const [v, name] of [
-      [h.cpu, "CPU"],
-      [h.memory, "内存"],
-      [h.disk, "数据盘"],
-      [h.expand, "可扩容"]
+    else if (hourLimit !== void 0 && h.cents * p.count > hourLimit) r.push("超过整机报价上限");
+    if (h.vram === null || !Number.isFinite(h.vram) || h.vram <= 0) r.push("显存未知");
+    if (!h.cpuModel.trim() || /^[-—]+$|^未知$/.test(h.cpuModel)) r.push("CPU 型号未知");
+    for (const [v, name, min] of [
+      [h.cpu, "CPU", 1],
+      [h.memory, "内存", 1],
+      [h.disk, "数据盘", 1],
+      [h.expand, "可扩容", 0]
     ])
-      if (v === null || !Number.isFinite(v) || v < 0) r.push(name + "未知");
+      if (v === null || !Number.isSafeInteger(v) || v < min || !Number.isSafeInteger(v * p.count))
+        r.push(name + "未知");
     if (h.expand !== null && h.expand < p.minExpand) r.push("可扩容不足");
-    if (p.cuda && !h.driver && h.cuda === "99") r.push("驱动缺失，CUDA 99 无法核实");
-    else if (!versionOK(h.cuda, p.cuda)) r.push(h.cuda ? "CUDA " + h.cuda + " 不满足 ≥ " + p.cuda : "CUDA 版本未知");
-    if (!versionOK(h.driver, p.driver)) r.push("驱动不符");
+    if (/^99(?:\.|$)/.test(h.cuda)) r.push("CUDA 99 无法核实");
+    else if (!versionOK(h.cuda, p.cuda))
+      r.push(h.cuda && p.cuda ? "CUDA " + h.cuda + " 不满足 ≥ " + p.cuda : "CUDA 版本未知");
+    if (!versionOK(h.driver, p.driver)) r.push(h.driver && p.driver ? "驱动不符" : "驱动版本未知");
     if (!/^[A-Za-z0-9-]+机$/.test(h.id)) r.push("主机编号未知");
     return r;
   }
+  function sameOffer(a, b) {
+    return a.id === b.id && a.gpu === b.gpu && a.cents === b.cents && a.region === b.region && a.billing === b.billing && a.vram === b.vram && a.cpu === b.cpu && a.cpuModel === b.cpuModel && a.memory === b.memory && a.disk === b.disk && a.expand === b.expand && a.driver === b.driver && a.cuda === b.cuda && a.total === b.total;
+  }
 
   // src/authorization.ts
-  function scope(account2, sourceId, p, wait) {
+  function scope(account2, sourceId, p, wait, hourLimit) {
     validate(p);
+    checkLimit(hourLimit);
     check(account2 && instancePattern.test(sourceId), "请先选择来源并核对完整 ID", "身份");
     return JSON.stringify([
       CREATE_PROMPT,
@@ -190,9 +221,18 @@
       p.failures,
       wait,
       1,
+      hourLimit,
       "开机时平台价",
       0
     ]);
+  }
+  function assertAuthorized(job, now) {
+    const a = job.authorization;
+    check(
+      job.mode === "once" && a && a.task === job.id && a.platformAllowed === true && a.acceptPlatformRate === true && job.hourLimit !== void 0 && a.scope === scope(job.account, job.sourceId, job.plan, job.waitForStock, job.hourLimit) && job.until === a.issued + job.plan.minutes * 6e4 && now >= job.started && now < job.until && job.source.id === job.sourceId && job.source.region === job.plan.region && job.source.status === "已关机" && job.baselineComplete === true && job.baseline.includes(job.sourceId) && job.baseline.every((id2) => instancePattern.test(id2)) && new Set(job.baseline).size === job.baseline.length && Number.isSafeInteger(a.issued) && a.issued <= job.started && job.started - a.issued <= 3e4,
+      "本次任务缺少有效付费授权，请停止后重新开始",
+      "权限"
+    );
   }
 
   // src/workflow.ts
@@ -200,13 +240,14 @@
     const h = job.picked;
     if (!h || !job.baselineComplete || !page2?.complete || page2.account !== job.account)
       return { target: void 0, canReject: false };
-    const added = page2.sources.filter(
-      (s2) => !job.baseline.includes(s2.id) && s2.region === h.region && s2.machine === h.id
-    );
+    const before = new Set(job.baseline);
+    const added = page2.sources.filter((s2) => !before.has(s2.id) && s2.region === h.region && s2.machine === h.id);
     const matches = added.filter((s2) => s2.gpu === h.gpu && s2.count === job.plan.count);
     return {
       target: matches.length === 1 ? matches[0] : void 0,
-      canReject: job.phase === "VERIFYING" && !added.length && page2.sources.some((s2) => s2.id === job.sourceId)
+      canReject: job.phase === "VERIFYING" && !added.length && page2.sources.some(
+        (s2) => s2.id === job.sourceId && s2.region === job.source.region && s2.machine === job.source.machine && s2.gpu === job.source.gpu && s2.count === job.source.count
+      )
     };
   }
 
@@ -229,15 +270,15 @@
   var text = (v, max = 128) => typeof v === "string" && v.length <= max;
   var nonempty = (v, max = 128) => text(v, max) && !!v.trim();
   var id = (v) => text(v) && instancePattern.test(v);
-  var int = (v, min = 0) => typeof v === "number" && Number.isSafeInteger(v) && v >= min;
+  var int = (v, min = 0, max = Number.MAX_SAFE_INTEGER) => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
   var machine = (v) => text(v) && /^[A-Za-z0-9-]+机$/.test(v);
-  var names = (v) => Array.isArray(v) && v.length <= 150 && new Set(v).size === v.length && v.every((x) => nonempty(x, 64));
+  var names = (v) => Array.isArray(v) && v.length <= 150 && new Set(v).size === v.length && v.every(validModel);
   var account = (v) => nonempty(v, 64) && /^[\da-f]{64}$/.test(v);
   function source(v) {
-    return object(v) && id(v.id) && text(v.name, 256) && nonempty(v.status) && machine(v.machine) && nonempty(v.gpu, 64) && int(v.count, 1) && nonempty(v.region, 32);
+    return object(v) && id(v.id) && text(v.name, 256) && nonempty(v.status) && machine(v.machine) && validModel(v.gpu) && int(v.count, 1, 64) && nonempty(v.region, 32);
   }
   function host(v) {
-    return object(v) && machine(v.id) && nonempty(v.gpu, 64) && nonempty(v.region, 32) && nonempty(v.billing) && typeof v.enabled === "boolean" && typeof v.selected === "boolean" && int(v.at, 1) && typeof v.free === "number" && typeof v.total === "number" && int(v.free) && int(v.total, 1) && v.free <= v.total && text(v.driver) && text(v.cuda) && text(v.cpuModel) && (v.vram === null || typeof v.vram === "number" && Number.isFinite(v.vram) && v.vram > 0) && [v.cpu, v.memory, v.disk, v.expand, v.cents].every((n) => n === null || int(n));
+    return object(v) && machine(v.id) && validModel(v.gpu) && nonempty(v.region, 32) && nonempty(v.billing) && typeof v.enabled === "boolean" && typeof v.selected === "boolean" && int(v.at, 1) && int(v.free) && int(v.total, 1, 64) && v.free <= v.total && text(v.driver) && text(v.cuda) && text(v.cpuModel) && (v.vram === null || typeof v.vram === "number" && Number.isFinite(v.vram) && v.vram > 0) && [v.cpu, v.memory, v.disk, v.expand, v.cents].every((n) => n === null || int(n));
   }
   function rows(v, isRow) {
     return Array.isArray(v) && v.length <= 2e3 && v.every(isRow) && new Set(v.map((x) => x.id)).size === v.length;
@@ -246,32 +287,63 @@
     return object(v) && account(v.account) && nonempty(v.region, 32) && names(v.choices) && v.choices.length > 0 && int(v.at, 1);
   }
   function page(v) {
-    if (!object(v) || !account(v.account) || v.documentKey !== void 0 && !nonempty(v.documentKey, 64))
+    if (!object(v) || !account(v.account) || v.documentKey !== void 0 && !nonempty(v.documentKey, 64) || v.documentAt !== void 0 && !int(v.documentAt, 1))
       return false;
     if (v.kind === "list") return typeof v.complete === "boolean" && rows(v.sources, source);
-    return v.kind === "clone" && catalog(v) && (v.loading === void 0 || v.loading === true && Array.isArray(v.hosts) && !v.hosts.length) && id(v.sourceId) && text(v.name, 256) && typeof v.copy === "boolean" && nonempty(v.billing) && int(v.count, 1) && (v.counts === void 0 || Array.isArray(v.counts) && v.counts.every((n) => int(n, 1))) && names(v.models) && v.models.every((x) => v.choices.includes(x)) && rows(v.hosts, host) && v.hosts.every((h) => h.billing === v.billing && h.region === v.region && h.at <= v.at) && v.hosts.filter((h) => h.selected).length <= 1;
+    return v.kind === "clone" && catalog(v) && (v.loading === void 0 || v.loading === true && Array.isArray(v.hosts) && !v.hosts.length) && id(v.sourceId) && text(v.name, 256) && typeof v.copy === "boolean" && nonempty(v.billing) && int(v.count, 1, 64) && (v.counts === void 0 || Array.isArray(v.counts) && new Set(v.counts).size === v.counts.length && v.counts.every((n) => int(n, 1, 64))) && names(v.models) && v.models.every((x) => v.choices.includes(x)) && rows(v.hosts, host) && v.hosts.every((h) => h.billing === v.billing && h.region === v.region && h.at <= v.at) && v.hosts.filter((h) => h.selected).length <= 1;
   }
-  function storedJob(v) {
-    if (!object(v) || !nonempty(v.id) || !text(v.phase) || !Object.hasOwn(phases, v.phase) || v.mode !== "simulate" && v.mode !== "watch" && v.mode !== "once" || !source(v.source) || v.source.id !== v.sourceId || !account(v.account) || !int(v.tab, -1) || !int(v.listTab, -1) || !int(v.started, 1) || !int(v.until, 1) || !int(v.last) || !int(v.next) || !int(v.checks) || !int(v.errors) || typeof v.waitForStock !== "boolean" || !Array.isArray(v.baseline) || !v.baseline.includes(v.sourceId) || !v.baseline.every(id) || new Set(v.baseline).size !== v.baseline.length || typeof v.baselineComplete !== "boolean" || !rows(v.hosts, host) || v.picked !== void 0 && !host(v.picked))
+  function jobFields(v) {
+    if (!object(v) || !nonempty(v.id) || !text(v.phase) || !Object.hasOwn(phases, v.phase) || v.mode !== "simulate" && v.mode !== "watch" && v.mode !== "once" || !source(v.source) || v.source.id !== v.sourceId || !account(v.account) || !int(v.tab, -1) || !int(v.listTab, -1) || !int(v.started, 1) || !int(v.until, v.started + 1) || !nonempty(v.reason, 512) || !text(v.lastError, 256) || v.ended !== void 0 && !int(v.ended, 1) || v.sourceCheckedAt !== void 0 && !int(v.sourceCheckedAt, 1) || v.nextRefresh !== void 0 && !int(v.nextRefresh, 1) || !int(v.last) || !int(v.next) || !int(v.checks) || !int(v.errors, 0, 100) || typeof v.waitForStock !== "boolean" || !Array.isArray(v.baseline) || v.baseline.length > 2e3 || !v.baseline.includes(v.sourceId) || !v.baseline.every(id) || new Set(v.baseline).size !== v.baseline.length || typeof v.baselineComplete !== "boolean" || !rows(v.hosts, host) || v.picked !== void 0 && !host(v.picked) || v.attempted !== void 0 && !int(v.attempted, v.started, v.until - 1) || v.result !== void 0 && (!object(v.result) || !nonempty(v.result.status) || v.result.id !== void 0 && (!id(v.result.id) || v.baseline.includes(v.result.id))) || v.authorization !== void 0 && (!object(v.authorization) || !nonempty(v.authorization.scope, 2048) || v.authorization.task !== v.id || !int(v.authorization.issued, 1, v.started) || v.authorization.platformAllowed !== true || v.authorization.acceptPlatformRate !== true))
       return false;
-    const plan = validate(v.plan);
-    if (v.attempted !== void 0 || v.phase === "CONFIRMING" || v.phase === "VERIFYING" || v.phase === "REJECTED" || v.phase === "RECORDED" && v.mode === "once")
-      return v.mode === "once" && int(v.attempted, 1) && v.baselineComplete && host(v.picked) && v.picked.selected && v.picked.region === plan.region && plan.models.includes(v.picked.gpu) && (v.phase !== "RECORDED" || object(v.result) && nonempty(v.result.status) && (v.result.id === void 0 || id(v.result.id)));
+    validate(v.plan);
+    if (v.hourLimit !== void 0) checkLimit(v.hourLimit);
     return true;
   }
+  function storedJob(j) {
+    if (!jobFields(j)) return false;
+    const { phase, source: source2, plan, picked: picked2, attempted, mode: mode2, authorization } = j;
+    const paid = mode2 === "once";
+    const recorded = phase === "RECORDED";
+    const transaction = phase === "CONFIRMING" || phase === "VERIFYING" || phase === "REJECTED" || paid && recorded;
+    if (source2.region !== plan.region || source2.status !== "已关机" || j.tab >= 0 && j.tab === j.listTab || j.checks === 0 !== (j.last === 0) || j.last && j.last < j.started || !j.last && j.hosts.length || j.next && (!continuous(j) || !["MONITORING", "BACKOFF"].includes(phase)) || phase === "BACKOFF" && (!j.next || !j.errors) || j.ended === void 0 !== locked(j) || transaction !== (attempted !== void 0) || transaction && (!paid || !picked2) || recorded !== !!j.result || recorded && (!picked2 || mode2 === "simulate" || !paid && !j.result?.id) || !paid && (authorization || j.waitForStock || j.hourLimit !== void 0) || paid && (!j.baselineComplete || !authorization) || j.hosts.filter((x) => x.selected).length > 1 || !j.hosts.every((h) => h.billing === plan.billing && h.region === plan.region && plan.models.includes(h.gpu)))
+      return false;
+    if (paid && (j.hourLimit !== void 0 || !transaction && phase !== "READY" && phase !== "STOPPED"))
+      assertAuthorized(j, j.started);
+    if (picked2) {
+      const row = j.hosts.find((h) => h.selected);
+      if (!transaction && !recorded && !(phase === "READY" && !paid) || !picked2.selected || !row || !sameOffer(row, picked2) || row.free !== picked2.free || row.enabled !== picked2.enabled || !j.checks)
+        return false;
+      if (j.hourLimit !== void 0 && reasons(picked2, plan, attempted ?? picked2.at, j.hourLimit).length)
+        return false;
+    }
+    return !attempted || attempted >= j.last;
+  }
+  function validState(s2) {
+    if (!object(s2) || !int(s2.revision) || !Array.isArray(s2.logs) || s2.logs.length > 300 || !s2.logs.every(
+      (e) => object(e) && int(e.time, 1) && nonempty(e.message, 220) && issues.some((k) => k === e.kind) && ["信息", "警告", "错误"].some((l) => l === e.level)
+    ) || s2.catalogs !== void 0 && (!Array.isArray(s2.catalogs) || s2.catalogs.length > 12 || !s2.catalogs.every(catalog) || new Set(s2.catalogs.map((c) => c.region)).size !== s2.catalogs.length || new Set(s2.catalogs.map((c) => c.account)).size > 1))
+      return false;
+    presets(s2.presets);
+    if (s2.settings !== void 0) {
+      if (!object(s2.settings) || Object.keys(s2.settings).length !== 3) return false;
+      runSettings(s2.settings);
+    }
+    return (s2.job === void 0 || storedJob(s2.job)) && (s2.pendingOrder === void 0 || storedJob(s2.pendingOrder) && s2.pendingOrder.phase === "VERIFYING" && s2.job && s2.job.mode !== "once" && s2.pendingOrder.id !== s2.job.id) && (s2.bind === void 0 || object(s2.bind) && int(s2.bind.at, 1) && int(s2.bind.tab) && page(s2.bind.page) && (s2.bind.reviewFor === void 0 || nonempty(s2.bind.reviewFor)));
+  }
   function savedState(s2) {
-    check(
-      object(s2) && int(s2.revision) && Array.isArray(s2.logs) && Array.isArray(s2.presets) && (s2.job === void 0 || storedJob(s2.job)) && (s2.pendingOrder === void 0 || storedJob(s2.pendingOrder) && s2.pendingOrder.phase === "VERIFYING" && s2.job && s2.job.mode !== "once" && s2.pendingOrder.id !== s2.job.id) && (s2.bind === void 0 || object(s2.bind) && int(s2.bind.at) && int(s2.bind.tab) && page(s2.bind.page)),
-      "本地任务记录不完整，请先核对官网订单，禁止清除记录",
-      "任务"
-    );
+    try {
+      if (validState(s2)) return;
+    } catch {
+    }
+    check(false, "本地任务记录不完整，请先核对官网订单，禁止清除记录", "任务");
   }
 
   // src/panel/sync.ts
   function followActivePage(canRead, scan) {
-    let timer, token = 0;
+    let timer, token = 0, stopped = false;
     const delays = [80, 200, 500, 1e3, 2e3, 3500];
     function schedule() {
+      if (stopped) return;
       const current = ++token;
       clearTimeout(timer);
       function retry(index) {
@@ -295,6 +367,7 @@
     chrome.windows?.onFocusChanged?.addListener(schedule);
     schedule();
     function stop() {
+      stopped = true;
       ++token;
       clearTimeout(timer);
       chrome.tabs.onActivated.removeListener(schedule);
@@ -330,6 +403,7 @@
   var split = (v) => v.split(/[,，、\n]+/).map((x) => x.trim()).filter(Boolean);
   var runKeys = ["interval", "minutes", "failures"];
   var consentKey = "";
+  var closed = false;
   var pageSync;
   function fillSettings(settings) {
     for (const k of runKeys) input(k).value = String(settings[k]);
@@ -339,6 +413,7 @@
   var s = { presets: [], logs: [], revision: 0 };
   var mode = "simulate";
   var pending = false;
+  var storageInvalid = false;
   var scanning = false;
   var lastBind;
   var initialized = false;
@@ -351,6 +426,7 @@
   var lastAccount = "";
   var lastSource = "";
   function notice(message = "") {
+    if (storageInvalid) message = "本地记录无法核实，已禁止启动。请保留扩展数据，核对官网订单，检查存储后重开侧栏。";
     const id2 = $("plans").open ? "planError" : "notice";
     write(id2, message);
     visible(id2, !!message);
@@ -499,10 +575,14 @@
   function waitForStock() {
     return mode === "once" ? input("untilStock").checked : mode === "watch" && input("permission").checked;
   }
+  function limitCents() {
+    return money(val("hourLimit")) || void 0;
+  }
   function grantScope() {
     if (!s.bind || mode !== "once") return "";
     const plan = fromForm();
-    return scope(s.bind.page.account, val("source"), plan, waitForStock());
+    const cents = limitCents();
+    return cents ? scope(s.bind.page.account, val("source"), plan, waitForStock(), cents) : "";
   }
   function draftProblem() {
     const p = s.bind?.page;
@@ -531,6 +611,10 @@
   }
   var reviewing = () => mode === "once" && editable(s.job) && !!(s.pendingOrder || unresolved(s.job));
   function drawAuthorization() {
+    if (storageInvalid) {
+      disable("start", true);
+      return;
+    }
     const j = s.job;
     const review = reviewing();
     const active = mode === "once" && !locked(j) && !review;
@@ -541,6 +625,13 @@
     visible("blocked", !!problem && !!s.bind);
     write("blocked", problem);
     if (active) {
+      const limit = limitCents();
+      disable("hourLimit", pending);
+      input("hourLimit").setAttribute("aria-invalid", String(!limit && !!val("hourLimit")));
+      write(
+        "limitHint",
+        limit ? "单卡价 × 卡数 ≤ " + formatMoney(limit) + "/时。报价不锁价，按开机时平台价计费至关机。" : "请输入本次整机上限，须大于 0，最多两位小数。"
+      );
       write(
         "grantText",
         waitForStock() ? "已确认平台允许每 " + val("interval") + " 秒监测及自动下单。" : "已确认平台允许本轮自动下单。"
@@ -553,10 +644,11 @@
           val("source") + " · " + p.region + " · " + p.models.join(" / ") + " × " + p.count + " · " + (p.copy ? "含数据盘" : "仅系统盘") + "。" + (waitForStock() ? "持续等卡，最长 " + p.minutes + " 分钟" : "只检查一轮，无卡即结束") + "。开机 1 台，按量计费，不扩容。"
         );
       }
-      if (problem || grantScope() !== consentKey) input("payConsent").checked = false;
+      if (problem || !limit || grantScope() !== consentKey) input("payConsent").checked = false;
+      write("authLink", limit ? "查看并勾选本次授权 ↑" : "填写整机报价上限 ↑");
       visible("authLink", !problem && !input("payConsent").checked);
-      disable("payConsent", !!problem || pending || scanning);
-      disable("start", pending || scanning || !!problem || !input("payConsent").checked);
+      disable("payConsent", !limit || !!problem || pending || scanning);
+      disable("start", !limit || pending || scanning || !!problem || !input("payConsent").checked);
       return;
     }
     visible("authLink", false);
@@ -621,7 +713,7 @@
       const next = j.next >= j.until ? "结束" : j.phase === "BACKOFF" ? "重试" : "刷新";
       write(
         "timing",
-        "最近读取 " + formatTime(j.last) + (busy(j) && j.next ? due ? " · " + due + " 秒后" + next : " · 正在" + next : "") + (j.last && (!busy(j) || now < j.last || now - j.last > FRESH) ? " · 历史快照" : "")
+        "最近读取 " + formatTime(j.last) + (busy(j) && j.next ? due ? " · " + due + " 秒后" + next : " · 正在" + next : "") + (j.last && (!busy(j) || now < j.last || now - (j.hosts[0]?.at ?? j.last) > FRESH) ? " · 历史快照" : "")
       );
     }
   }
@@ -648,14 +740,15 @@
     const description = useJob ? current ? "当前任务" : "上次任务" : "当前页";
     write(
       "snapshot",
-      rows2.length ? description + " · " + source2 + "\n" + formatTime(at) + (historical ? " 历史快照" : " 读取") + " · " + rows2.length + " 行 · " + (useJob ? "按任务条件" : plan ? "按当前草稿" : "请补全条件") : ""
+      rows2.length ? description + " · " + source2 + "\n页面加载 " + formatTime(at) + " · 读取 " + formatTime(useJob ? j.last : s.bind?.at ?? 0) + (historical ? " 历史快照" : "") + " · " + rows2.length + " 行 · " + (useJob ? "按任务条件" : plan ? "按当前草稿" : "请补全条件") : ""
     );
     const empty = rows2.length ? "本次没有候选主机" : !useJob && p?.kind === "clone" ? p.loading ? "正在等待主机表与网页筛选同步。" : "当前网页暂未显示主机行，请在加载完成后重读。" : useJob && j.last ? "本轮未读到主机行。" : "读取克隆选机页后，这里会显示已加载的主机。";
-    const key = JSON.stringify([inventoryKey(rows2), plan, input("only").checked, historical, empty]);
+    const limit = useJob ? j.hourLimit : mode === "once" && !reviewing() ? limitCents() : void 0;
+    const key = JSON.stringify([inventoryKey(rows2), plan, limit, input("only").checked, historical, empty]);
     if (displayedRows === key) return;
     displayedRows = key;
     box.replaceChildren();
-    const list = rows2.map((h) => ({ h, r: plan ? reasons(h, plan, h.at) : ["未设置条件"] }));
+    const list = rows2.map((h) => ({ h, r: plan ? reasons(h, plan, h.at, limit) : ["未设置条件"] }));
     for (const { h, r } of list) {
       if (r.length && input("only").checked) continue;
       const div = element("div", "", "card"), head = element("div", "", "row");
@@ -698,14 +791,16 @@
       const row = element("div", "", e.level === "错误" ? "error" : "");
       row.append(
         element("b", new Date(e.time).toLocaleString("zh-CN") + " · " + e.level + " / " + e.kind),
-        document.createTextNode(e.message)
+        document.createTextNode(diagnostic(e.message))
       );
       box.append(row);
     }
     if (!list.length) box.append(element("div", "暂无相关日志", "empty"));
   }
   function logText() {
-    return logEntries().map((e) => new Date(e.time).toLocaleString("zh-CN") + " [" + e.level + "/" + e.kind + "] " + e.message).join("\n");
+    return logEntries().map(
+      (e) => new Date(e.time).toLocaleString("zh-CN") + " [" + e.level + "/" + e.kind + "] " + diagnostic(e.message)
+    ).join("\n");
   }
   function picked(j) {
     const h = j?.picked;
@@ -725,7 +820,7 @@
     const total = h.cents === null ? null : h.cents * j.plan.count;
     write(
       "pick",
-      (order ? j.sourceId + " · " + (j.plan.copy ? "含数据盘" : "仅系统盘") + "\n" : "") + h.id + " · " + h.gpu + " × " + j.plan.count + " · " + j.plan.region + "\n网页报价 " + formatMoney(total) + "/时 · 无额外日费"
+      (order ? j.sourceId + " · " + (j.plan.copy ? "含数据盘" : "仅系统盘") + "\n" : "") + h.id + " · " + h.gpu + " × " + j.plan.count + " · " + j.plan.region + "\n网页报价 " + formatMoney(total) + "/时 · 无额外日费" + (j.hourLimit ? "\n本次报价上限 " + formatMoney(j.hourLimit) + "/时" : "")
     );
     if (j.result) write("outcome", j.result.id ? j.result.id + " · " + j.result.status : j.result.status);
     visible("outcome", !!j.result);
@@ -750,7 +845,7 @@
     };
   }
   function render(state) {
-    if (state.revision < s.revision) return;
+    if (closed || storageInvalid || state.revision < s.revision) return;
     const previous = s.job;
     const prev = val("presets");
     const previousPreset = prev && s.presets.find((x) => x.name === prev);
@@ -844,7 +939,7 @@
     const result = j?.result?.id ?? (h && j?.phase === "READY" ? h.id + " · " + h.gpu + " × " + j.plan.count + " · " + formatMoney(h.cents === null ? null : h.cents * j.plan.count) + "/时" : j?.phase === "READY" ? "仅查一轮，未提交" : "");
     write("brief", history ? [result, formatTime(j.ended || j.last)].filter(Boolean).join(" · ") : "");
     write("checks", j?.checks ?? 0);
-    write("hits", j?.hosts.filter((h2) => !reasons(h2, j.plan, h2.at).length).length ?? 0);
+    write("hits", j?.hosts.filter((h2) => !reasons(h2, j.plan, h2.at, j.hourLimit).length).length ?? 0);
     disable("settings", !editable2 || pending);
     disable("pause", !busy(j));
     disable("stop", !lock || unresolved(j));
@@ -857,7 +952,7 @@
     if (j && !$("diagnosis").hidden)
       write(
         "jobInfo",
-        j.source.id + " · " + j.plan.region + " · " + (j.mode === "once" ? "授权 1 台，按开机价付费至关机" : "不会自动付费") + "\n" + j.plan.models.join("、") + " × " + j.plan.count + " · " + (j.plan.copy ? "含数据盘" : "仅系统盘") + "\nCUDA " + (j.plan.cuda ? "≥ " + j.plan.cuda : "不限") + " · 驱动 " + (j.plan.driver ? "≥ " + j.plan.driver : "不限") + " · 可扩容 ≥ " + j.plan.minExpand + " GB\n" + (continuous(j) ? "持续等卡 · 每轮读完等 " + j.plan.interval + " 秒 · 最长 " + j.plan.minutes + " 分钟\n连续异常 " + j.errors + "/" + j.plan.failures : "只检查一轮，无卡即结束") + (j.lastError && !j.reason.includes(j.lastError) ? "\n最近异常 · " + j.lastError : "")
+        j.source.id + " · " + j.plan.region + " · " + (j.mode === "once" ? "授权 1 台，整机报价 ≤ " + formatMoney(j.hourLimit ?? null) + "/时，按开机价付费至关机" : "不会自动付费") + "\n" + j.plan.models.join("、") + " × " + j.plan.count + " · " + (j.plan.copy ? "含数据盘" : "仅系统盘") + "\nCUDA " + (j.plan.cuda ? "≥ " + j.plan.cuda : "不限") + " · 驱动 " + (j.plan.driver ? "≥ " + j.plan.driver : "不限") + " · 可扩容 ≥ " + j.plan.minExpand + " GB\n" + (continuous(j) ? "持续等卡 · 每轮读完等 " + j.plan.interval + " 秒 · 最长 " + j.plan.minutes + " 分钟\n连续异常 " + j.errors + "/" + j.plan.failures : "只检查一轮，无卡即结束") + (j.lastError && !j.reason.includes(j.lastError) ? "\n最近异常 · " + j.lastError : "")
       );
     if (editable2) drawModels();
     picked(editable2 && s.pendingOrder ? s.pendingOrder : j);
@@ -886,7 +981,7 @@
       if (mode === b.dataset.mode) return;
       mode = b.dataset.mode;
       resetConsent();
-      if (!$("authorization").hidden && !draftProblem()) input("payConsent").scrollIntoView?.({ block: "center" });
+      if (!$("authorization").hidden) input("hourLimit").scrollIntoView?.({ block: "center" });
     };
   $("settings").addEventListener("input", (event) => {
     if (event.target !== input("presets") && event.target !== input("source")) presetEdited();
@@ -920,6 +1015,7 @@
     drawAuthorization();
   };
   $("waitChoice").onchange = resetConsent;
+  input("hourLimit").oninput = resetConsent;
   input("payConsent").onchange = (event) => {
     consentKey = "";
     if (event.isTrusted && input("payConsent").checked) {
@@ -1029,7 +1125,7 @@
     }
   };
   $("start").onclick = async (event) => {
-    if (pending || scanning || !event.isTrusted && mode === "once") return;
+    if (storageInvalid || pending || scanning || !event.isTrusted && mode === "once") return;
     if (reviewing()) {
       $("report").open = true;
       document.querySelector('[data-view="task"]')?.click();
@@ -1044,23 +1140,30 @@
     try {
       if (resumable(s.job)) return void await send("resume");
       if (!val("source")) throw new Error("请先选择已关机的源实例");
-      const b = s.bind, plan = fromForm(), permission = waitForStock();
+      const b = s.bind, plan = fromForm(), permission = waitForStock(), hourLimit = mode === "once" ? limitCents() : void 0;
       let authorization;
       if (mode === "once") {
         if (!input("payConsent").checked || !consentKey || grantScope() !== consentKey)
           throw new Error("请先核对本次授权范围");
-        authorization = { scope: consentKey, platformAllowed: true, acceptPlatformRate: true, issued: Date.now() };
+        authorization = {
+          scope: consentKey,
+          platformAllowed: true,
+          acceptPlatformRate: true,
+          issued: Date.now()
+        };
       }
       resetConsent();
-      await send("start", {
+      const started = await send("start", {
         tab: b.tab,
         documentKey: b.page.documentKey,
         plan,
         mode,
         sourceId: val("source"),
         permission,
+        hourLimit,
         authorization
       });
+      if (started && hourLimit) input("hourLimit").value = "";
     } catch (e) {
       notice(e instanceof Error ? e.message : "请检查任务设置");
     } finally {
@@ -1099,15 +1202,17 @@
     }
   });
   on("authLink", () => {
-    $("authorization").scrollIntoView?.({ block: "center" });
-    input("payConsent").focus();
+    const field = input(limitCents() ? "payConsent" : "hourLimit");
+    field.scrollIntoView?.({ block: "center" });
+    field.focus();
   });
   on("listFocus", async () => {
     if (await send("focus", "list", reviewTarget(s)?.id)) pageSync?.schedule();
   });
   $("acknowledge").onclick = (event) => {
     const order = reviewTarget(s);
-    if (event.isTrusted && order?.phase === "VERIFYING") void send("review", "已核实抢到", order.id);
+    if (event.isTrusted && order?.phase === "VERIFYING" && confirm("你已在官网核实本单创建成功？将记录本人确认的结果，不关联新 ID。结果不明请取消。"))
+      void send("review", "已核实抢到", order.id);
   };
   on(
     "confirmedFailure",
@@ -1131,11 +1236,22 @@
   function acceptState(value) {
     try {
       savedState(value);
+      if (storageInvalid && value.revision >= s.revision) {
+        storageInvalid = false;
+        notice();
+      }
       render(value);
     } catch {
+      storageInvalid = true;
+      consentKey = "";
+      input("payConsent").checked = false;
+      input("permission").checked = false;
       disable("start", true);
       disable("forget", true);
-      notice("本地任务记录异常，请先核对官网订单。请勿清除扩展数据。");
+      disable("settings", true);
+      visible("tracking", false);
+      visible("authorization", false);
+      notice();
     }
   }
   function stateChanged(changes, area) {
@@ -1143,10 +1259,11 @@
   }
   chrome.storage.onChanged.addListener(stateChanged);
   void chrome.storage.local.get("state").then((data) => {
-    if (!initialized) acceptState(data.state ?? s);
+    if (closed) return;
+    if (!initialized) acceptState(data.state === void 0 ? s : data.state);
     if (chrome.tabs?.onActivated) {
       pageSync = followActivePage(
-        () => !dialog.open && !pending && editable(s.job),
+        () => !storageInvalid && !dialog.open && !pending && editable(s.job),
         async (last) => {
           if (scanning) return false;
           scanning = true;
@@ -1165,9 +1282,8 @@
           }
         }
       );
-      window.addEventListener("pagehide", pageSync.stop, { once: true });
     }
-  }).catch(() => notice("无法读取本地记录，请检查扩展后再操作"));
+  }).catch(() => acceptState(void 0));
   function refreshVisible() {
     timing();
     renderRows();
@@ -1176,6 +1292,8 @@
   window.addEventListener(
     "pagehide",
     () => {
+      closed = true;
+      pageSync?.stop();
       clearTimeout(clock);
       chrome.storage.onChanged.removeListener(stateChanged);
       clearTimeout(snapshotExpiry);

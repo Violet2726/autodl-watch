@@ -1,9 +1,10 @@
 import { check, CREATE_PROMPT, instancePattern, type Job, type Plan, type Authorization } from './domain'
-import { validate } from './filters'
+import { checkLimit, validate } from './filters'
 
 // 固定字段顺序，序列化与浏览器重启都不能改变授权的含义。
-export function scope(account: string, sourceId: string, p: Plan, wait: boolean) {
+export function scope(account: string, sourceId: string, p: Plan, wait: boolean, hourLimit: number) {
   validate(p)
+  checkLimit(hourLimit)
   check(account && instancePattern.test(sourceId), '请先选择来源并核对完整 ID', '身份')
   return JSON.stringify([
     CREATE_PROMPT,
@@ -23,6 +24,7 @@ export function scope(account: string, sourceId: string, p: Plan, wait: boolean)
     p.failures,
     wait,
     1,
+    hourLimit,
     '开机时平台价',
     0
   ])
@@ -40,7 +42,7 @@ export function checkGrant(grant: Authorization | undefined, expected: string, n
     '权限'
   )
 }
-export function assertAuthorized(job: Job, now: number) {
+export function assertAuthorized(job: Job, now: number): asserts job is Job & { hourLimit: number } {
   const a = job.authorization
   check(
     job.mode === 'once' &&
@@ -48,9 +50,10 @@ export function assertAuthorized(job: Job, now: number) {
       a.task === job.id &&
       a.platformAllowed === true &&
       a.acceptPlatformRate === true &&
-      a.scope === scope(job.account, job.sourceId, job.plan, job.waitForStock === true) &&
+      job.hourLimit !== undefined &&
+      a.scope === scope(job.account, job.sourceId, job.plan, job.waitForStock, job.hourLimit) &&
       job.until === a.issued + job.plan.minutes * 60000 &&
-      now >= a.issued &&
+      now >= job.started &&
       now < job.until &&
       job.source.id === job.sourceId &&
       job.source.region === job.plan.region &&

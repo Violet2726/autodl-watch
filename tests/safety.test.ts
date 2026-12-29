@@ -1,10 +1,11 @@
 import test from 'node:test'
-import { CREATE_PROMPT, type Command } from '../src/domain'
+import { diagnostic, CREATE_PROMPT, type Command } from '../src/domain'
 import assert from 'node:assert/strict'
+import { savedState } from '../src/protocol'
 import { money, presets, reasons, validate, verifyQuote } from '../src/filters'
 import { account, inspectSafety, readClone, readList, summary } from '../src/content/dom'
 import { execute } from '../src/content/actions'
-import { host, install, listMarkup, markup, plan, source, adaMarkup } from './fixture'
+import { list, host, install, paidCard, listMarkup, markup, plan, source, adaMarkup } from './fixture'
 
 test('价格按分解析，拒绝不明单位、指数与额外精度', () => {
   assert.deepEqual(['0.29', '3', '5.4', '5.123', '1e2', '10/月', '-3', ''].map(money), [
@@ -78,7 +79,7 @@ test('硬筛选逐项独立拒绝，禁止合并多台主机的空闲卡', () =>
   assert.ok(reasons(host, plan, 40000).length)
 })
 test('最低 CUDA 默认 13.0，等于或更高均允许，按版本号逐段比较', () => {
-  assert.ok(reasons({ ...host, driver: '', cuda: '99' }, plan, 10000).includes('驱动缺失，CUDA 99 无法核实'))
+  assert.ok(reasons({ ...host, driver: '', cuda: '99' }, plan, 10000).includes('CUDA 99 无法核实'))
   assert.equal(plan.cuda, '13.0')
   const accepts = (cuda: string, min = plan.cuda) =>
     !reasons({ ...host, cuda }, { ...plan, cuda: min }, 10000).length
@@ -147,16 +148,19 @@ test('DOM 选中并复核模拟主机，创建按钮从未点击', async () => {
   const g = { account: await account(), sourceId: source.id, plan, until: Date.now() + 30000 }
   const ctrl = new AbortController()
   const fresh = { ...host, at: Date.now() }
-  const result = await execute({ ...g, op: 'select', taskId: 'test', expected: fresh }, ctrl.signal)
+  const result = await execute({ ...g, op: 'select', documentKey: 'fixture', expected: fresh }, ctrl.signal)
   assert.equal(result.kind, 'clone')
   assert.equal(submitted, 0)
   await assert.rejects(
-    execute({ ...g, op: 'select', taskId: 'test', expected: { ...fresh, cents: 301 } }, ctrl.signal)
+    execute({ ...g, op: 'select', documentKey: 'fixture', expected: { ...fresh, cents: 301 } }, ctrl.signal)
   )
   assert.equal(submitted, 0)
 })
 test('仅针对本次授权的前台选中行，重复、变价或过期均阻断', async () => {
-  const w = install()
+  const card = paidCard()
+  const w = install(card.html)
+  if (document.readyState !== 'complete')
+    await new Promise((done) => w.addEventListener('load', done, { once: true }))
   let n = 0
   const button = document.querySelector('button')!
   button.onclick = () => {
@@ -172,9 +176,8 @@ test('仅针对本次授权的前台选中行，重复、变价或过期均阻�
     taskId: 'test',
     account: await account(),
     sourceId: source.id,
-    plan,
-    until: Date.now() + 30000,
-    expected: { ...host, at: Date.now() }
+    ...card,
+    until: Date.now() + 30000
   }
   await assert.rejects(execute({ ...cmd, expected: { ...cmd.expected, cents: 299 } }, signal))
   await assert.rejects(execute({ ...cmd, expected: { ...cmd.expected, at: 10000 } }, signal))
@@ -213,14 +216,98 @@ test('型号和表体都未加载时也能立即停止在验证码、权限或�
     }
   }
 })
-test('报价摘要额外出现收费项时不接受已知两项价格', () => {
-  const w = install()
-  try {
-    document
-      .querySelector('.pay-wrap .sum')!
-      .insertAdjacentHTML('beforeend', '<span class="pay-mode">其他费用</span><span class="num">9</span>')
+test('报价摘要额外出现收费项时不接受已知两项价格', (t) => {
+  for (const html of [
+    '<span class="pay-mode">其他费用</span><span class="num">9</span>',
+    '<span>附加服务 ¥1.00/时</span>'
+  ]) {
+    const w = install()
+    t.after(() => w.close())
+    document.querySelector('.pay-wrap .sum')!.insertAdjacentHTML('beforeend', html)
     assert.throws(summary, /费用项目/)
-  } finally {
-    w.close()
   }
+})
+
+test('业务规格须为可辨认的正数，畸形单位和拼接字段不能产生合格报价', (t) => {
+  for (const [from, to] of [
+    ['CPU：8核', 'CPU：0核'],
+    ['CPU：8核', 'CPU：8核 CPU：1核'],
+    ['内存：32GB', '内存：0GB'],
+    ['内存：32GB', '内存：32GB/节点'],
+    ['数据盘：20GB', '数据盘：0GB'],
+    ['可扩容：80GB', '可扩容：80GB 付费'],
+    ['16GB', '未知GB'],
+    ['16GB', '0GB'],
+    ['CUDA：13.2', 'CUDA：13.2beta'],
+    ['驱动：600.23.1', '驱动：不明'],
+    ['CUDA：13.2', 'CUDA：99.0']
+  ]) {
+    const w = install(markup.replace(from, to))
+    t.after(() => w.close())
+    const row = readClone(list.account).hosts[0]
+    assert.ok(reasons(row, { ...plan, cuda: '' }, row.at).length, to)
+  }
+  for (const bad of ['1e1', '02', '2.0', '+2']) {
+    const w = install(markup.replace('>2</label>', '>' + bad + '</label>'))
+    t.after(() => w.close())
+    assert.throws(() => readClone(list.account), /卡数/)
+  }
+})
+
+test('整机上限按分比较并独立复核摘要，额外收费及不明确的扩容控件不放行', (t) => {
+  const w = install()
+  t.after(() => w.close())
+  assert.ok(reasons(host, plan, host.at, 639).some((r) => r.includes('上限')))
+  assert.deepEqual(reasons(host, plan, host.at, 640), [])
+  assert.throws(() => verifyQuote(host, plan, host.at, summary(), 639), /上限/)
+  assert.throws(() => verifyQuote(host, plan, host.at, { ...summary(), hour: 641 }, 640), /上限/)
+  verifyQuote(host, plan, host.at, summary(), 640)
+  document.body.insertAdjacentHTML('beforeend', '<div class="data-disk"><input value="50"></div>')
+  assert.throws(summary, /扩容/)
+})
+
+test('页面反复读取只改变读取时间，选机、重绘和跨过时限都不能给旧报价续期', (t) => {
+  const w = install()
+  t.after(() => w.close())
+  const first = readClone(list.account)
+  t.mock.timers.enable({ apis: ['Date'], now: first.at + 26000 })
+  const row = document.querySelector('tbody tr')!
+  row.replaceWith(row.cloneNode(true))
+  const after = readClone(list.account)
+  assert.ok(after.at > first.at)
+  assert.equal(after.hosts[0].at, first.hosts[0].at)
+  assert.ok(reasons(after.hosts[0], plan, after.at).includes('快照已过期'))
+})
+
+test('总数与行数一致但存在标签或状态筛选，不能作为完整来源清单', (t) => {
+  const w = install(listMarkup, '/console/instance/list')
+  t.after(() => w.close())
+  const field = document.querySelector('input')!
+  field.outerHTML = '<div class="el-select"><span class="el-tag">项目</span>' + field.outerHTML + '</div>'
+  assert.equal(readList(list.account).complete, false)
+  document.querySelector('.el-tag')!.remove()
+  document.querySelector('th')!.innerHTML += '<button aria-pressed="true"></button>'
+  assert.equal(readList(list.account).complete, false)
+})
+
+test('设置、方案、日志、缓存必须逐项校验，日志展示和导出隐藏 ID、网址和账号摘要', () => {
+  const clean = { revision: 1, logs: [], presets: [] }
+  const entry = { account: list.account, region: plan.region, at: 1, choices: plan.models }
+  const good = { time: 1, level: '警告', message: '请检查页面', kind: '网页' }
+  savedState({ ...clean, catalogs: [entry], logs: [good], presets: [{ name: '配置', plan }] })
+  for (const data of [
+    { presets: [{ name: '配置', plan: { ...plan, count: 0 } }] },
+    { presets: [null] },
+    { settings: { minutes: 120, interval: 0, failures: 2 } },
+    { logs: [false] },
+    { logs: [{ ...good, time: -1 }] },
+    { logs: [{ ...good, kind: '其他' }] },
+    { logs: Array(301).fill(good) },
+    { catalogs: [{ ...entry, choices: ['a', 'a'] }] },
+    { catalogs: [entry, entry] },
+    { catalogs: [{ ...entry, account: 'bad' }] }
+  ])
+    assert.throws(() => savedState({ ...clean, ...data }), /记录不完整/)
+  const line = diagnostic('任务 ' + source.id + ' ' + list.account + ' https://example.invalid/?key=secret')
+  assert.equal(line, '任务 [实例] [账号摘要] [网址]')
 })

@@ -1,6 +1,7 @@
 import {
   busy,
   continuous,
+  diagnostic,
   locked,
   editable as canEdit,
   resumable,
@@ -17,7 +18,7 @@ import {
   type Plan,
   type Job
 } from '../domain'
-import { reasons, presets, validate, FRESH, runSettings } from '../filters'
+import { reasons, presets, validate, FRESH, runSettings, money } from '../filters'
 import { scope } from '../authorization'
 import { reviewEvidence } from '../workflow'
 import { modelSuggestions } from '../catalog'
@@ -54,6 +55,7 @@ const split = (v: string) =>
 const runKeys = ['interval', 'minutes', 'failures'] as const
 
 let consentKey = ''
+let closed = false
 let pageSync: ReturnType<typeof followActivePage> | undefined
 function fillSettings(settings: RunSettings) {
   for (const k of runKeys) input(k).value = String(settings[k])
@@ -63,6 +65,7 @@ const nums = ['count', 'interval', 'failures', 'minutes', 'minExpand'] as const
 let s: State = { presets: [], logs: [], revision: 0 }
 let mode: Mode = 'simulate',
   pending = false,
+  storageInvalid = false,
   scanning = false,
   lastBind: string | undefined,
   initialized = false
@@ -75,6 +78,7 @@ let modelEdits = false,
   lastAccount = '',
   lastSource = ''
 function notice(message = '') {
+  if (storageInvalid) message = '本地记录无法核实，已禁止启动。请保留扩展数据，核对官网订单，检查存储后重开侧栏。'
   const id = $<HTMLDialogElement>('plans').open ? 'planError' : 'notice'
   write(id, message)
   visible(id, !!message)
@@ -242,10 +246,14 @@ function presetEdited() {
 function waitForStock() {
   return mode === 'once' ? input('untilStock').checked : mode === 'watch' && input('permission').checked
 }
+function limitCents() {
+  return money(val('hourLimit')) || undefined
+}
 function grantScope() {
   if (!s.bind || mode !== 'once') return ''
   const plan = fromForm()
-  return scope(s.bind.page.account, val('source'), plan, waitForStock())
+  const cents = limitCents()
+  return cents ? scope(s.bind.page.account, val('source'), plan, waitForStock(), cents) : ''
 }
 function draftProblem() {
   const p = s.bind?.page
@@ -274,6 +282,10 @@ function draftProblem() {
 }
 const reviewing = () => mode === 'once' && canEdit(s.job) && !!(s.pendingOrder || unresolved(s.job))
 function drawAuthorization() {
+  if (storageInvalid) {
+    disable('start', true)
+    return
+  }
   const j = s.job
   const review = reviewing()
   const active = mode === 'once' && !locked(j) && !review
@@ -287,6 +299,15 @@ function drawAuthorization() {
   visible('blocked', !!problem && !!s.bind)
   write('blocked', problem)
   if (active) {
+    const limit = limitCents()
+    disable('hourLimit', pending)
+    input('hourLimit').setAttribute('aria-invalid', String(!limit && !!val('hourLimit')))
+    write(
+      'limitHint',
+      limit
+        ? '单卡价 × 卡数 ≤ ' + formatMoney(limit) + '/时。报价不锁价，按开机时平台价计费至关机。'
+        : '请输入本次整机上限，须大于 0，最多两位小数。'
+    )
     write(
       'grantText',
       waitForStock()
@@ -312,10 +333,11 @@ function drawAuthorization() {
           '。开机 1 台，按量计费，不扩容。'
       )
     }
-    if (problem || grantScope() !== consentKey) input('payConsent').checked = false
+    if (problem || !limit || grantScope() !== consentKey) input('payConsent').checked = false
+    write('authLink', limit ? '查看并勾选本次授权 ↑' : '填写整机报价上限 ↑')
     visible('authLink', !problem && !input('payConsent').checked)
-    disable('payConsent', !!problem || pending || scanning)
-    disable('start', pending || scanning || !!problem || !input('payConsent').checked)
+    disable('payConsent', !limit || !!problem || pending || scanning)
+    disable('start', !limit || pending || scanning || !!problem || !input('payConsent').checked)
     return
   }
   visible('authLink', false)
@@ -398,7 +420,7 @@ function timing() {
       '最近读取 ' +
         formatTime(j.last) +
         (busy(j) && j.next ? (due ? ' · ' + due + ' 秒后' + next : ' · 正在' + next) : '') +
-        (j.last && (!busy(j) || now < j.last || now - j.last > FRESH) ? ' · 历史快照' : '')
+        (j.last && (!busy(j) || now < j.last || now - (j.hosts[0]?.at ?? j.last) > FRESH) ? ' · 历史快照' : '')
     )
   }
 }
@@ -439,8 +461,11 @@ function renderRows() {
           ' · ' +
           source +
           '\n' +
+          '页面加载 ' +
           formatTime(at) +
-          (historical ? ' 历史快照' : ' 读取') +
+          ' · 读取 ' +
+          formatTime(useJob ? j.last : (s.bind?.at ?? 0)) +
+          (historical ? ' 历史快照' : '') +
           ' · ' +
           rows.length +
           ' 行 · ' +
@@ -456,11 +481,12 @@ function renderRows() {
       : useJob && j.last
         ? '本轮未读到主机行。'
         : '读取克隆选机页后，这里会显示已加载的主机。'
-  const key = JSON.stringify([inventoryKey(rows), plan, input('only').checked, historical, empty])
+  const limit = useJob ? j.hourLimit : mode === 'once' && !reviewing() ? limitCents() : undefined
+  const key = JSON.stringify([inventoryKey(rows), plan, limit, input('only').checked, historical, empty])
   if (displayedRows === key) return
   displayedRows = key
   box.replaceChildren()
-  const list = rows.map((h) => ({ h, r: plan ? reasons(h, plan, h.at) : ['未设置条件'] }))
+  const list = rows.map((h) => ({ h, r: plan ? reasons(h, plan, h.at, limit) : ['未设置条件'] }))
   for (const { h, r } of list) {
     if (r.length && input('only').checked) continue
     const div = element('div', '', 'card'),
@@ -504,7 +530,7 @@ function renderLogs() {
     const row = element('div', '', e.level === '错误' ? 'error' : '')
     row.append(
       element('b', new Date(e.time).toLocaleString('zh-CN') + ' · ' + e.level + ' / ' + e.kind),
-      document.createTextNode(e.message)
+      document.createTextNode(diagnostic(e.message))
     )
     box.append(row)
   }
@@ -512,7 +538,10 @@ function renderLogs() {
 }
 function logText() {
   return logEntries()
-    .map((e) => new Date(e.time).toLocaleString('zh-CN') + ' [' + e.level + '/' + e.kind + '] ' + e.message)
+    .map(
+      (e) =>
+        new Date(e.time).toLocaleString('zh-CN') + ' [' + e.level + '/' + e.kind + '] ' + diagnostic(e.message)
+    )
     .join('\n')
 }
 function picked(j?: Job) {
@@ -543,7 +572,8 @@ function picked(j?: Job) {
       j.plan.region +
       '\n网页报价 ' +
       formatMoney(total) +
-      '/时 · 无额外日费'
+      '/时 · 无额外日费' +
+      (j.hourLimit ? '\n本次报价上限 ' + formatMoney(j.hourLimit) + '/时' : '')
   )
   if (j.result) write('outcome', j.result.id ? j.result.id + ' · ' + j.result.status : j.result.status)
   visible('outcome', !!j.result)
@@ -581,7 +611,7 @@ function picked(j?: Job) {
   }
 }
 function render(state: State) {
-  if (state.revision < s.revision) return
+  if (closed || storageInvalid || state.revision < s.revision) return
   const previous = s.job
   const prev = val('presets')
   const previousPreset = prev && s.presets.find((x) => x.name === prev)
@@ -721,7 +751,7 @@ function render(state: State) {
         : '')
   write('brief', history ? [result, formatTime(j.ended || j.last)].filter(Boolean).join(' · ') : '')
   write('checks', j?.checks ?? 0)
-  write('hits', j?.hosts.filter((h) => !reasons(h, j.plan, h.at).length).length ?? 0)
+  write('hits', j?.hosts.filter((h) => !reasons(h, j.plan, h.at, j.hourLimit).length).length ?? 0)
   disable('settings', !editable || pending)
   disable('pause', !busy(j))
   disable('stop', !lock || unresolved(j))
@@ -738,7 +768,9 @@ function render(state: State) {
         ' · ' +
         j.plan.region +
         ' · ' +
-        (j.mode === 'once' ? '授权 1 台，按开机价付费至关机' : '不会自动付费') +
+        (j.mode === 'once'
+          ? '授权 1 台，整机报价 ≤ ' + formatMoney(j.hourLimit ?? null) + '/时，按开机价付费至关机'
+          : '不会自动付费') +
         '\n' +
         j.plan.models.join('、') +
         ' × ' +
@@ -791,7 +823,7 @@ for (const b of document.querySelectorAll<HTMLButtonElement>('[data-mode]'))
     if (mode === b.dataset.mode) return
     mode = b.dataset.mode as Mode
     resetConsent()
-    if (!$('authorization').hidden && !draftProblem()) input('payConsent').scrollIntoView?.({ block: 'center' })
+    if (!$('authorization').hidden) input('hourLimit').scrollIntoView?.({ block: 'center' })
   }
 $('settings').addEventListener('input', (event) => {
   if (event.target !== input('presets') && event.target !== input('source')) presetEdited()
@@ -830,6 +862,7 @@ input('permission').onchange = () => {
   drawAuthorization()
 }
 $('waitChoice').onchange = resetConsent
+input('hourLimit').oninput = resetConsent
 input('payConsent').onchange = (event) => {
   consentKey = ''
   if (event.isTrusted && input('payConsent').checked) {
@@ -939,7 +972,7 @@ input('file').onchange = async () => {
   }
 }
 $('start').onclick = async (event) => {
-  if (pending || scanning || (!event.isTrusted && mode === 'once')) return
+  if (storageInvalid || pending || scanning || (!event.isTrusted && mode === 'once')) return
   if (reviewing()) {
     $<HTMLDetailsElement>('report').open = true
     document.querySelector<HTMLButtonElement>('[data-view="task"]')?.click()
@@ -956,23 +989,31 @@ $('start').onclick = async (event) => {
     if (!val('source')) throw new Error('请先选择已关机的源实例')
     const b = s.bind!,
       plan = fromForm(),
-      permission = waitForStock()
+      permission = waitForStock(),
+      hourLimit = mode === 'once' ? limitCents() : undefined
     let authorization
     if (mode === 'once') {
       if (!input('payConsent').checked || !consentKey || grantScope() !== consentKey)
         throw new Error('请先核对本次授权范围')
-      authorization = { scope: consentKey, platformAllowed: true, acceptPlatformRate: true, issued: Date.now() }
+      authorization = {
+        scope: consentKey,
+        platformAllowed: true,
+        acceptPlatformRate: true,
+        issued: Date.now()
+      }
     }
     resetConsent()
-    await send('start', {
+    const started = await send('start', {
       tab: b.tab,
       documentKey: b.page.documentKey,
       plan,
       mode,
       sourceId: val('source'),
       permission,
+      hourLimit,
       authorization
     })
+    if (started && hourLimit) input('hourLimit').value = ''
   } catch (e) {
     notice(e instanceof Error ? e.message : '请检查任务设置')
   } finally {
@@ -1012,15 +1053,21 @@ on('scan', async () => {
   }
 })
 on('authLink', () => {
-  $('authorization').scrollIntoView?.({ block: 'center' })
-  input('payConsent').focus()
+  const field = input(limitCents() ? 'payConsent' : 'hourLimit')
+  field.scrollIntoView?.({ block: 'center' })
+  field.focus()
 })
 on('listFocus', async () => {
   if (await send('focus', 'list', reviewTarget(s)?.id)) pageSync?.schedule()
 })
 $('acknowledge').onclick = (event) => {
   const order = reviewTarget(s)
-  if (event.isTrusted && order?.phase === 'VERIFYING') void send('review', '已核实抢到', order.id)
+  if (
+    event.isTrusted &&
+    order?.phase === 'VERIFYING' &&
+    confirm('你已在官网核实本单创建成功？将记录本人确认的结果，不关联新 ID。结果不明请取消。')
+  )
+    void send('review', '已核实抢到', order.id)
 }
 on(
   'confirmedFailure',
@@ -1047,11 +1094,22 @@ write('version', 'v' + chrome.runtime.getManifest().version)
 function acceptState(value: unknown) {
   try {
     savedState(value)
+    if (storageInvalid && value.revision >= s.revision) {
+      storageInvalid = false
+      notice()
+    }
     render(value)
   } catch {
+    storageInvalid = true
+    consentKey = ''
+    input('payConsent').checked = false
+    input('permission').checked = false
     disable('start', true)
     disable('forget', true)
-    notice('本地任务记录异常，请先核对官网订单。请勿清除扩展数据。')
+    disable('settings', true)
+    visible('tracking', false)
+    visible('authorization', false)
+    notice()
   }
 }
 function stateChanged(changes: Record<string, chrome.storage.StorageChange>, area: string) {
@@ -1061,10 +1119,11 @@ chrome.storage.onChanged.addListener(stateChanged)
 void chrome.storage.local
   .get('state')
   .then((data) => {
-    if (!initialized) acceptState(data.state ?? s)
+    if (closed) return
+    if (!initialized) acceptState(data.state === undefined ? s : data.state)
     if (chrome.tabs?.onActivated) {
       pageSync = followActivePage(
-        () => !dialog.open && !pending && canEdit(s.job),
+        () => !storageInvalid && !dialog.open && !pending && canEdit(s.job),
         async (last) => {
           if (scanning) return false
           scanning = true
@@ -1083,10 +1142,9 @@ void chrome.storage.local
           }
         }
       )
-      window.addEventListener('pagehide', pageSync.stop, { once: true })
     }
   })
-  .catch(() => notice('无法读取本地记录，请检查扩展后再操作'))
+  .catch(() => acceptState(undefined))
 function refreshVisible() {
   timing()
   renderRows()
@@ -1095,6 +1153,8 @@ document.addEventListener('visibilitychange', refreshVisible)
 window.addEventListener(
   'pagehide',
   () => {
+    closed = true
+    pageSync?.stop()
     clearTimeout(clock)
     chrome.storage.onChanged.removeListener(stateChanged)
     clearTimeout(snapshotExpiry)
