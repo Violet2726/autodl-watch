@@ -1,6 +1,6 @@
 {
   "name": "autodl-watch",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "license": "MIT",
   "author": "Violet2726",
   "description": "AutoDL Watch 是一款 Microsoft Edge 侧边栏扩展，为已关机的 AutoDL 容器匹配同地区 GPU 主机。",

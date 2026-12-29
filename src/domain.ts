@@ -25,6 +25,7 @@ export interface Source {
   status: string
   gpu: string
   count: number
+  diskGB?: number
 }
 export interface Host {
   id: string
@@ -77,9 +78,9 @@ export const defaults: Plan = {
   count: 1,
   region: '',
   billing: '按量计费',
-  copy: false,
+  copy: true,
   minExpand: 0,
-  cuda: '13.0',
+  cuda: '',
   driver: '',
   interval: 1,
   minutes: 120,
@@ -109,19 +110,18 @@ export interface Guard {
   sourceId: string
   plan: Plan
   until: number
-  hourLimit?: number
 }
 export type Command =
-  | { op: 'scan' }
+  | { op: 'scan'; diskFor?: string }
   | { op: 'scanReady' }
-  | ({ op: 'enter' | 'configure' | 'inspect' | 'reloadCheck' } & Guard)
+  | ({ op: 'enter' | 'inspect' | 'reloadCheck' } & Guard)
+  | ({ op: 'configure'; diskGB?: number } & Guard)
   | ({ op: 'select'; expected: Host; taskId?: string; documentKey: string } & Guard)
   | ({
       op: 'confirmOnce'
       expected: Host
       taskId: string
       documentKey: string
-      hourLimit: number
       prompt: typeof CREATE_PROMPT
     } & Guard)
 export type Reply = { ok: true; page: Page } | { ok: false; kind: Issue; message: string }
@@ -164,7 +164,6 @@ export interface Job extends Guard {
   lastError: string
   attempted?: number
   waitForStock: boolean
-  nextRefresh?: number
   authorization?: Authorization & { task: string }
 }
 export interface Entry {

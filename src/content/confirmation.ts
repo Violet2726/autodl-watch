@@ -1,5 +1,5 @@
 import { check, CLONE, Fault, type Command } from '../domain'
-import { checkLimit, versionOK } from '../filters'
+import { hourly, versionOK } from '../filters'
 import { all, compact, enabled, exact, inspectSafety, one, visibleDialogs } from './dom'
 
 type Confirm = Extract<Command, { op: 'confirmOnce' }>
@@ -43,14 +43,9 @@ export function continueButton(box: HTMLElement, cmd: Confirm) {
       enabled(confirm),
     unknown
   )
-  checkLimit(cmd.hourLimit)
   const h = cmd.expected
   check(
-    h.cents !== null &&
-      h.cents > 0 &&
-      h.cents * cmd.plan.count <= cmd.hourLimit &&
-      cmd.plan.models.includes(h.gpu) &&
-      permitted(compact(message), cmd),
+    hourly(h, cmd.plan.count) !== null && cmd.plan.models.includes(h.gpu) && permitted(compact(message), cmd),
     '型号、兼容提示或费用与授权范围不符，请在官网核对，未自动继续',
     '权限'
   )

@@ -33,6 +33,7 @@ const code = readFileSync('dist/worker.js', 'utf8')
 function worker() {
   let receive!: Listener
   const alarms = new Map<string, { scheduledTime: number }>()
+  let onAlarm!: (info: { name: string }) => void
   type Update = (id: number, info: { status: string }) => void
   const updates = new Set<Update>()
   let removed!: (id: number) => void
@@ -66,11 +67,15 @@ function worker() {
     listAge: 0,
     cloneAge: 0,
     keepDocument: false,
+    timeoutFirstRead: false,
+    optOutDisk: false,
+    switchDiskAtSelect: false,
     listKey: 'list-one',
     replaceAtSelect: false,
     changeAfterReload: false,
     failStop: false,
     failReadBack: false,
+    failRead: false,
     corruptReadBack: false,
     reads: 0,
     rotating: false,
@@ -124,7 +129,11 @@ function worker() {
       setBadgeBackgroundColor: ignore
     },
     alarms: {
-      onAlarm: stub,
+      onAlarm: {
+        addListener: (handler: typeof onAlarm) => {
+          onAlarm = handler
+        }
+      },
       clear: async (id: string) => {
         if (env.failClear) throw Error('alarm unavailable')
         return alarms.delete(id)
@@ -148,9 +157,10 @@ function worker() {
         setAccessLevel: ignore,
         get: async () => {
           env.reads++
+          if (env.failRead) throw new Error('read unavailable')
           if (state.job?.phase === 'CONFIRMING') {
             if (env.failReadBack) throw Error('storage unavailable')
-            if (env.corruptReadBack) state.job.hourLimit = 1
+            if (env.corruptReadBack) state.job.picked!.cents = 1
           }
           return { state: structuredClone(state) }
         },
@@ -284,6 +294,13 @@ function worker() {
         }
         if (m.op === 'listen' || m.op === 'unlisten') return true
         const p = structuredClone(clone)
+        if (m.op === 'configure' && env.timeoutFirstRead) {
+          env.timeoutFirstRead = false
+          env.cloneAge = 26001
+          return { ok: false, kind: '加载', message: '读取主机超时' }
+        }
+        if (env.optOutDisk) p.copy = false
+        if (m.op === 'select' && env.switchDiskAtSelect) env.list.sources[0].diskGB = 80
         p.hosts[0].free = env.free
         p.hosts[0].at = p.at = Date.now() + env.pageOffset
         if (env.loading && m.op === 'configure') {
@@ -367,13 +384,12 @@ function worker() {
       issued: Date.now(),
       platformAllowed: true,
       acceptPlatformRate: true,
-      scope: scope(list.account, source.id, plan, true, 640)
+      scope: scope(list.account, source.id, plan, true)
     }
     return {
       tab: 2,
       documentKey: state.bind?.page.documentKey ?? env.documentKey,
       mode: 'once',
-      hourLimit: 640,
       plan,
       permission: true,
       sourceId: source.id,
@@ -392,6 +408,7 @@ function worker() {
     restart,
     actions,
     alarms,
+    fireAlarm: (name: string) => onAlarm({ name }),
     request,
     nonPaid,
     start,
@@ -647,7 +664,7 @@ test('网页时间领先 1 毫秒，首次无卡只检查一轮时正常结束�
     w.env.pageOffset = 1
     const r = w.request()
     r.permission = wait
-    r.authorization.scope = scope(list.account, source.id, plan, wait, 640)
+    r.authorization.scope = scope(list.account, source.id, plan, wait)
     assert.ok((await w.send('start', r)).ok)
     const j = w.state.job!
     assert.equal(j.phase, wait ? 'MONITORING' : 'READY', j.reason)
@@ -1453,25 +1470,11 @@ test('普通导航替换、列表先前不完整或替换站点不符时暂停�
   }
 })
 
-test('按整机报价上限授权，超限不选机，修改限额、伪造授权或夹带付费指令均被拒绝', async () => {
+test('非付费模式不能夹带创建授权', async () => {
   const w = worker()
-  w.env.free = 2
-  const r = w.request()
-  for (const hourLimit of [undefined, null, 0, -1, 640.1, '640', 641, 100000000])
-    assert.equal((await w.send('start', { ...r, hourLimit })).ok, false)
-  assert.equal((await w.send('start', { ...r, mode: 'simulate' })).ok, false)
+  for (const mode of ['simulate', 'watch'])
+    assert.equal((await w.send('start', { ...w.request(), mode })).ok, false)
   assert.equal(w.actions.length, 0)
-  r.hourLimit = 639
-  r.authorization.scope = scope(list.account, source.id, plan, true, r.hourLimit)
-  assert.ok((await w.send('start', r)).ok)
-  assert.equal(w.state.job?.phase, 'MONITORING')
-  assert.equal(w.state.job?.hourLimit, 639)
-  assert.ok(!w.actions.includes('select'))
-  await w.send('stop')
-  await w.send('scan')
-  assert.ok((await w.start()).ok)
-  assert.equal(w.state.job?.phase, 'VERIFYING')
-  assert.equal(w.paid(), 1)
 })
 
 test('过期页面重新导航，付费目标出现才刷新过期的来源列表，发现同类新增后暂停', async () => {
@@ -1495,7 +1498,7 @@ test('长间隔内过期库存信号仍能发现身份变化，不能提前刷�
   const w = worker()
   const r = w.request()
   r.plan = { ...plan, interval: 120 }
-  r.authorization.scope = scope(list.account, source.id, r.plan, true, 640)
+  r.authorization.scope = scope(list.account, source.id, r.plan, true)
   await w.send('start', r)
   const next = w.state.job!.next
   t.mock.timers.tick(27000)
@@ -1547,8 +1550,8 @@ test('锁回读失败或内容损坏后不发指令，不用内存副本覆盖�
     assert.deepEqual(w.state, record)
     w.env[fault] = false
     if (fault === 'corruptReadBack') {
-      assert.equal(w.state.job!.hourLimit, 1)
-      w.state.job!.hourLimit = 640
+      assert.equal(w.state.job!.picked!.cents, 1)
+      w.state.job!.picked!.cents = host.cents
     }
     w.restart()
     await w.send('autoScan')
@@ -1643,7 +1646,7 @@ test('损坏的交易组合不能启动、覆盖或解除原始本地保护', as
     { mode: 'watch' },
     { source: { ...source, region: '另一地区' } },
     { tab: 1 },
-    { hourLimit: 639 }
+    { authorization: { ...locked.authorization, issued: locked.started + 1 } }
   ]) {
     w.state.job = structuredClone(locked)
     Object.assign(w.state.job, patch)
@@ -1659,7 +1662,7 @@ test('存档只有订单证据时仍可核对，无法恢复创建授权。更�
   const w = worker()
   w.env.free = 2
   await w.start()
-  delete w.state.job!.hourLimit
+  w.state.job!.authorization!.scope = '仅供核对的授权记录'
   w.restart()
   assert.equal((await w.send('autoScan')).ok, true)
   assert.equal((await w.start()).ok, false)
@@ -1672,4 +1675,140 @@ test('存档只有订单证据时仍可核对，无法恢复创建授权。更�
   assert.equal((await w.send('clear')).ok, false)
   assert.deepEqual(w.state, before)
   assert.equal(w.paid(), 1)
+})
+
+test('单轮首次读表超时，过期后继续只换一次文档。重复继续不会多开实例', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  for (const mode of ['simulate', 'once'] as const)
+    for (const stock of [0, 2]) {
+      const w = worker()
+      const paid = w.request()
+      paid.permission = false
+      paid.authorization.scope = scope(list.account, source.id, plan, false)
+      const request = mode === 'once' ? paid : w.nonPaid(mode)
+      w.env.timeoutFirstRead = true
+      await w.send('start', request)
+      assert.equal(w.state.job!.phase, 'PAUSED')
+      assert.equal(w.state.job!.checks, 0)
+      assert.equal(w.paid(), 0)
+      assert.deepEqual(
+        w.actions.filter((x) => x === 'reload'),
+        []
+      )
+      const id = w.state.job!.id
+      w.env.free = stock
+      await Promise.all([w.send('resume'), w.send('resume')])
+      assert.equal(w.state.job!.id, id)
+      assert.equal(w.state.job!.checks, 1)
+      assert.equal(w.actions.filter((x) => x === 'reload').length, 1)
+      assert.equal(w.paid(), mode === 'once' && stock ? 1 : 0)
+      assert.equal(w.state.job!.phase, w.paid() ? 'VERIFYING' : 'READY')
+      assert.equal(w.updates.size, 0)
+      assert.equal(w.alarms.size, 0)
+    }
+})
+
+test('长间隔内暂停、重启、继续，旧文档不提前刷新，截止时只刷新一次', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  const w = worker()
+  const req = w.request()
+  req.plan = { ...plan, interval: 90 }
+  req.authorization.scope = scope(list.account, source.id, req.plan, true)
+  await w.send('start', req)
+  const due = w.env.armed
+  await w.send('pause')
+  assert.equal(w.state.job!.next, due)
+  assert.equal(w.alarms.size, 0)
+  w.env.session = false
+  w.restart()
+  t.mock.timers.tick(32000)
+  w.env.cloneAge = 32000
+  w.env.free = 2
+  await w.send('resume')
+  assert.equal(w.state.job!.phase, 'MONITORING')
+  assert.equal(w.state.job!.next, due)
+  assert.ok(!w.actions.includes('reload') && !w.actions.includes('select'))
+  t.mock.timers.tick(due - Date.now())
+  w.env.cloneAge = 90000
+  await w.send('due', due, 2)
+  assert.equal(w.actions.filter((x) => x === 'reload').length, 1)
+  assert.equal(w.paid(), 1)
+})
+test('恢复仍返回同一份过期文档或过期期间收到取消时，均不得创建', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  for (const cancel of [true, false]) {
+    const w = worker(),
+      req = w.request()
+    req.permission = false
+    req.authorization.scope = scope(list.account, source.id, plan, false)
+    w.env.timeoutFirstRead = true
+    await w.send('start', req)
+    w.env.keepDocument = !cancel
+    w.env.deferLoad = cancel
+    w.env.free = 2
+    const resumed = w.send('resume')
+    await flush()
+    if (cancel) await w.send('stop')
+    await resumed
+    assert.equal(w.state.job!.phase, cancel ? 'STOPPED' : 'PAUSED')
+    assert.equal(w.paid(), 0)
+    assert.equal(w.updates.size, 0)
+    assert.ok(!w.actions.includes('select'))
+  }
+})
+test('迁盘容量由来源详情确定，免费盘不足、无证据、提交前源盘变化均不创建', async () => {
+  for (const issue of ['tooSmall', 'unknown', 'changed', 'noCopy']) {
+    const w = worker()
+    w.env.free = 2
+    const req = w.request()
+    if (issue === 'changed') w.env.switchDiskAtSelect = true
+    if (issue === 'tooSmall') w.env.list.sources[0].diskGB = host.disk! + 1
+    if (issue === 'unknown' || issue === 'noCopy') delete w.env.list.sources[0].diskGB
+    if (issue === 'noCopy') {
+      w.env.optOutDisk = true
+      const bound = w.state.bind!.page
+      if (bound.kind === 'clone') bound.copy = false
+      req.plan = { ...plan, copy: false }
+      req.authorization.scope = scope(list.account, source.id, req.plan, true)
+    }
+    const result = await w.send('start', req)
+    if (issue === 'unknown') assert.equal(result.ok, false)
+    if (issue === 'changed') assert.equal(w.state.job!.phase, 'PAUSED')
+    if (issue === 'tooSmall') {
+      assert.equal(w.state.job!.phase, 'MONITORING')
+      assert.ok(!w.actions.includes('select'))
+      await w.send('stop')
+    }
+    assert.equal(w.paid(), issue === 'noCopy' ? 1 : 0)
+  }
+})
+
+test('暂停或停止命令读存储失败，随后库存到达和后台重启都不会恢复创建', async () => {
+  for (const op of ['pause', 'stop']) {
+    const w = worker()
+    await w.start()
+    w.env.failRead = true
+    assert.equal((await w.send(op)).ok, false)
+    assert.equal(w.env.session, false)
+    w.env.failRead = false
+    w.env.free = 2
+    w.restart()
+    await w.send('autoScan')
+    assert.equal(w.state.job?.phase, 'PAUSED')
+    assert.equal(w.paid(), 0)
+  }
+})
+test('结束时闹钟清理暂时失败，下次唤醒只做清理，不重新发起任务', async () => {
+  const w = worker()
+  await w.start()
+  w.env.failClear = true
+  await w.send('stop')
+  assert.ok(w.alarms.size > 0)
+  w.env.failClear = false
+  const calls = w.actions.length
+  w.fireAlarm('watch-guard')
+  await flush()
+  assert.equal(w.alarms.size, 0)
+  assert.equal(w.actions.length, calls)
+  assert.equal(w.state.job?.phase, 'STOPPED')
 })

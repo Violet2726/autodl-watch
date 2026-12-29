@@ -48,7 +48,7 @@ test('按页面顺序保留匹配主机，不按价格或选中状态重排', ()
   const all = [{ ...host, id: 'T9机', cents: 910, selected: false }, host, { ...host, cents: null }]
   assert.deepEqual(
     all.filter((h) => !reasons(h, plan, 10000).length),
-    all.slice(0, 2)
+    all
   )
 })
 test('硬筛选逐项独立拒绝，禁止合并多台主机的空闲卡', () => {
@@ -57,8 +57,6 @@ test('硬筛选逐项独立拒绝，禁止合并多台主机的空闲卡', () =>
     { free: 1 },
     { free: 5 },
     { enabled: false },
-    { cents: null },
-    { cents: 0 },
     { gpu: 'TEST GPU D' },
     { region: '其他区' },
     { cpu: null },
@@ -78,11 +76,11 @@ test('硬筛选逐项独立拒绝，禁止合并多台主机的空闲卡', () =>
   assert.deepEqual(reasons(host, { ...plan, driver: '600.9' }, 10000), [])
   assert.ok(reasons(host, plan, 40000).length)
 })
-test('最低 CUDA 默认 13.0，等于或更高均允许，按版本号逐段比较', () => {
+test('CUDA 门槛仅在填写后生效，逐段比较且包含边界', () => {
   assert.ok(reasons({ ...host, driver: '', cuda: '99' }, plan, 10000).includes('CUDA 99 无法核实'))
-  assert.equal(plan.cuda, '13.0')
-  const accepts = (cuda: string, min = plan.cuda) =>
-    !reasons({ ...host, cuda }, { ...plan, cuda: min }, 10000).length
+  assert.equal(plan.cuda, '')
+  assert.deepEqual(reasons({ ...host, cuda: '12.6' }, plan, 10000), [])
+  const accepts = (cuda: string, min = '13.0') => !reasons({ ...host, cuda }, { ...plan, cuda: min }, 10000).length
   for (const cuda of ['13.0', '13.0.1', '13.2', '13.10', '14.0']) assert.ok(accepts(cuda), cuda)
   for (const cuda of ['12.9', '12.99', '', '未知']) assert.ok(!accepts(cuda), cuda)
   assert.ok(accepts('13.10', '13.2'))
@@ -91,7 +89,9 @@ test('最低 CUDA 默认 13.0，等于或更高均允许，按版本号逐段比
 test('真实结构脱敏夹具，读取 ID、状态、型号及分页', () => {
   install(listMarkup, '/console/instance/list')
   const l = readList('fixture')
-  assert.deepEqual(l.sources, [source])
+  const { diskGB: _diskGB, ...row } = source
+  assert.deepEqual(l.sources, [row])
+  assert.equal(l.sources[0].diskGB, undefined)
   assert.ok(l.complete)
   document.querySelector('input')!.value = 'test'
   assert.ok(!readList('fixture').complete)
@@ -102,18 +102,11 @@ test('读取克隆模板、划线价、日费和整机摘要，禁止额外费�
   install()
   const c = readClone('fixture')
   assert.equal(c.sourceId, source.id)
-  assert.equal(c.copy, false)
+  assert.equal(c.copy, true)
   assert.deepEqual({ ...c.hosts[0], at: 10000 }, host)
   const q = summary()
   verifyQuote(host, plan, 10000, q)
-  for (const patch of [
-    { hour: 641 },
-    { day: 1 },
-    { hour: null },
-    { extra: '20' },
-    { gpu: '另一个型号' },
-    { memory: '0GB' }
-  ])
+  for (const patch of [{ hour: 641 }, { day: 1 }, { hour: null }, { gpu: '另一个型号' }, { memory: '0GB' }])
     assert.throws(() => verifyQuote(host, plan, 10000, { ...q, ...patch }))
 })
 test('未划线的双价格不能被当成现价', () => {
@@ -124,7 +117,7 @@ test('账号、地区、源 ID、磁盘选项与重复表头均安全失败', ()
   install()
   const g = { account: 'fixture', sourceId: source.id, plan, until: Date.now() + 50000 }
   assert.throws(() => readClone('other', g))
-  assert.throws(() => readClone('fixture', { ...g, plan: { ...plan, copy: true } }))
+  assert.throws(() => readClone('fixture', { ...g, plan: { ...plan, copy: false } }))
   assert.throws(() => readClone('fixture', { ...g, sourceId: 'other' }))
   assert.throws(() => readClone('fixture', { ...g, plan: { ...plan, region: '其他' } }))
   document.querySelector('thead tr')!.append(document.querySelector('thead th:nth-child(2)')!.cloneNode(true))
@@ -151,9 +144,7 @@ test('DOM 选中并复核模拟主机，创建按钮从未点击', async () => {
   const result = await execute({ ...g, op: 'select', documentKey: 'fixture', expected: fresh }, ctrl.signal)
   assert.equal(result.kind, 'clone')
   assert.equal(submitted, 0)
-  await assert.rejects(
-    execute({ ...g, op: 'select', documentKey: 'fixture', expected: { ...fresh, cents: 301 } }, ctrl.signal)
-  )
+  await execute({ ...g, op: 'select', documentKey: 'fixture', expected: { ...fresh, cents: 301 } }, ctrl.signal)
   assert.equal(submitted, 0)
 })
 test('仅针对本次授权的前台选中行，重复、变价或过期均阻断', async () => {
@@ -179,7 +170,7 @@ test('仅针对本次授权的前台选中行，重复、变价或过期均阻�
     ...card,
     until: Date.now() + 30000
   }
-  await assert.rejects(execute({ ...cmd, expected: { ...cmd.expected, cents: 299 } }, signal))
+  await assert.rejects(execute({ ...cmd, expected: { ...cmd.expected, id: 'X3机' } }, signal))
   await assert.rejects(execute({ ...cmd, expected: { ...cmd.expected, at: 10000 } }, signal))
   assert.equal(n, 0)
   await execute(cmd, signal)
@@ -254,15 +245,13 @@ test('业务规格须为可辨认的正数，畸形单位和拼接字段不能�
   }
 })
 
-test('整机上限按分比较并独立复核摘要，额外收费及不明确的扩容控件不放行', (t) => {
+test('单卡现价与整机金额按分核对，异常金额禁止提交，额外磁盘控件要阻断', (t) => {
   const w = install()
   t.after(() => w.close())
-  assert.ok(reasons(host, plan, host.at, 639).some((r) => r.includes('上限')))
-  assert.deepEqual(reasons(host, plan, host.at, 640), [])
-  assert.throws(() => verifyQuote(host, plan, host.at, summary(), 639), /上限/)
-  assert.throws(() => verifyQuote(host, plan, host.at, { ...summary(), hour: 641 }, 640), /上限/)
-  verifyQuote(host, plan, host.at, summary(), 640)
-  document.body.insertAdjacentHTML('beforeend', '<div class="data-disk"><input value="50"></div>')
+  verifyQuote(host, plan, host.at, summary())
+  for (const cents of [null, 0, -2, 1.5, Number.MAX_SAFE_INTEGER])
+    assert.throws(() => verifyQuote({ ...host, cents }, plan, host.at, summary()))
+  document.querySelector('.data-disk')!.insertAdjacentHTML('beforeend', '<input value="50">')
   assert.throws(summary, /扩容/)
 })
 
@@ -310,4 +299,94 @@ test('设置、方案、日志、缓存必须逐项校验，日志展示和导�
     assert.throws(() => savedState({ ...clean, ...data }), /记录不完整/)
   const line = diagnostic('任务 ' + source.id + ' ' + list.account + ' https://example.invalid/?key=secret')
   assert.equal(line, '任务 [实例] [账号摘要] [网址]')
+})
+
+test('接管克隆页逐项核实数据盘、稀疏与扩容参数，参数缺失、重复或未知时拒绝', (t) => {
+  const path = '/cloneInstance?id=' + source.id
+  for (const suffix of [
+    '&copy_data_disk=1&expand_size=0',
+    '&copy_data_disk=1&expand_size=0&ft_sparse=1',
+    '&copy_data_disk=1&expand_size=0&ft_sparse=&ft_sparse=',
+    '&copy_data_disk=1&copy_data_disk=&expand_size=0&ft_sparse=',
+    '&copy_data_disk=0&expand_size=0&ft_sparse=',
+    '&expand_size=0&ft_sparse=',
+    '&copy_data_disk=&expand_size=10&ft_sparse='
+  ]) {
+    const w = install(markup, path + suffix)
+    t.after(() => w.close())
+    assert.throws(() => readClone(list.account), /数据盘|扩容|稀疏/)
+  }
+  const w = install(markup, path + '&copy_data_disk=&expand_size=0&ft_sparse=')
+  t.after(() => w.close())
+  assert.equal(readClone(list.account).copy, false)
+  assert.throws(
+    () => readClone(list.account, { account: list.account, plan, sourceId: source.id, until: Date.now() + 5000 }),
+    /磁盘/
+  )
+})
+
+test('官网空白容量框不等于付费扩容。容量值、无障碍值、免费容量和日费必须相符', (t) => {
+  for (const mutation of [
+    (e: HTMLInputElement) => (e.value = '20'),
+    (e: HTMLInputElement) => e.setAttribute('aria-valuenow', '5'),
+    (e: HTMLInputElement) => e.removeAttribute('aria-valuemin'),
+    () => (document.querySelector('.data-disk')!.firstChild!.textContent = '免费15GB'),
+    () => (document.querySelectorAll('.sum .num')[1].textContent = '0.01')
+  ]) {
+    const w = install()
+    t.after(() => w.close())
+    const field = document.querySelector<HTMLInputElement>('.disk-size input')!
+    verifyQuote(host, plan, host.at, summary())
+    mutation(field)
+    assert.throws(() => verifyQuote(host, plan, host.at, summary()), /扩容|容量|日费/)
+  }
+})
+test('即使网页保留报价和可用创建按钮，选中行掉到零库存且禁用也不能通过', (t) => {
+  const w = install()
+  t.after(() => w.close())
+  const r = document.querySelector('tbody tr')!
+  r.children[3].textContent = '0 / 4'
+  r.querySelector('input')!.disabled = true
+  const chosen = readClone(list.account).hosts[0]
+  assert.ok(
+    chosen.selected && !chosen.enabled && !document.querySelector<HTMLButtonElement>('.operation button')!.disabled
+  )
+  assert.throws(() => verifyQuote(chosen, plan, chosen.at, summary()), /变化/)
+})
+
+test('报价延迟同步期间只探测目标行，其他行只在前后两次完整核价时读取', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  const r = document.querySelector('tbody tr')!.cloneNode(true) as HTMLElement
+  r.querySelector('.machineId')!.textContent = 'T8机'
+  r.querySelector('label')!.setAttribute('aria-checked', 'false')
+  r.querySelector('input')!.checked = false
+  document.querySelector('tbody')!.append(r)
+  let extraReads = 0
+  const other = r.querySelector('.price')!
+  Object.defineProperty(other, 'innerText', {
+    get() {
+      extraReads++
+      return this.textContent
+    }
+  })
+  const key = await account()
+  const ctrl = new AbortController()
+  const expected = { ...host, at: Date.now() }
+  document.querySelector('.price span')!.textContent = '￥2.90'
+  setTimeout(() => (document.querySelector('.sum .num')!.textContent = '5.80'), 350)
+  const result = await execute(
+    {
+      op: 'select',
+      documentKey: 'fixture',
+      account: key,
+      sourceId: source.id,
+      plan,
+      until: Date.now() + 10000,
+      expected
+    },
+    ctrl.signal
+  )
+  assert.equal(extraReads, 2)
+  assert.ok(result.kind === 'clone' && result.hosts[0].cents === 290 && result.hosts.length === 2)
 })

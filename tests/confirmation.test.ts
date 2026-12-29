@@ -145,7 +145,7 @@ test('二次确认前复核价格、已选主机、账号、创建中状态与�
     () => window.dispatchEvent(new window.Event('blur')),
     () => window.dispatchEvent(new window.Event('keydown')),
     () => window.history.replaceState({}, '', location.href + '&x=1'),
-    () => window.history.replaceState({}, '', location.href.replace('copy_data_disk=', 'copy_data_disk=1')),
+    () => window.history.replaceState({}, '', location.href.replace('copy_data_disk=1', 'copy_data_disk=')),
     () => (document.querySelector('.sum .num')!.textContent = '1.00'),
     () => (document.querySelector('.machineId')!.textContent = 'T5机'),
     () => (document.querySelector('.user-info span')!.textContent = 'other'),
@@ -221,7 +221,6 @@ test('打包网页脚本要求同一文档内完成本次付费选机，取消�
       channel: 'watch-page',
       account: await account(),
       plan: card.plan,
-      hourLimit: card.hourLimit,
       documentKey,
       until: Date.now() + 30000,
       sourceId: source.id,
@@ -229,10 +228,8 @@ test('打包网页脚本要求同一文档内完成本次付费选机，取消�
     }
     const send = (op: string, taskId?: string) =>
       new Promise<boolean>((ok) => {
-        receive(
-          { ...common, op, taskId, hourLimit: taskId ? common.hourLimit : undefined, prompt: CREATE_PROMPT },
-          { id: 'test' },
-          (r) => ok(typeof r === 'boolean' ? r : r.ok)
+        receive({ ...common, op, taskId, prompt: CREATE_PROMPT }, { id: 'test' }, (r) =>
+          ok(typeof r === 'boolean' ? r : r.ok)
         )
       })
     assert.equal(await send('confirmOnce', 'task'), false)
@@ -293,7 +290,6 @@ test('兼容提示必须与当前卡型及网页可核实的 CUDA 能力一致',
       prompt: CREATE_PROMPT,
       taskId: 'quoted',
       documentKey: 'fixture',
-      hourLimit: 640,
       account: await account(),
       plan: { ...plan, models: [gpu], cuda: '' },
       sourceId: source.id,
@@ -321,23 +317,52 @@ test('同架构文案不能证明陌生型号或显存，匹配价格的费用�
     }
   }
 })
-test('内容脚本在创建前独立阻止超限报价，允许边界价但不允许随后上涨', async () => {
-  const card = paidCard()
-  card.hourLimit = 639
-  const { w, events, run } = await simulate(adaMarkup, undefined, card)
-  try {
-    await assert.rejects(run())
-    assert.deepEqual(events, [])
-  } finally {
-    w.close()
-  }
+test('创建点击后金额变化不得自动继续', async () => {
   const increased = await simulate(adaMarkup, () => {
     document.querySelector('.sum .num')!.textContent = '6.41'
   })
   try {
-    await assert.rejects(increased.run(), /上限/)
+    await assert.rejects(increased.run(), /报价/)
     assert.deepEqual(increased.events, ['first'])
   } finally {
     increased.w.close()
+  }
+})
+
+test('同一主机在首次点击前正常变价，费用摘要稍晚同步时使用最终核对价且只点击一次', async (t) => {
+  for (const cents of [219, 490]) {
+    const { w, events, run } = await simulate(adaMarkup)
+    t.after(() => w.close())
+    document.querySelector('.price span')!.textContent = '￥' + (cents / 100).toFixed(2)
+    setTimeout(() => (document.querySelector('.sum .num')!.textContent = ((cents * 2) / 100).toFixed(2)), 90)
+    const page = await run()
+    assert.ok(page.kind === 'clone' && page.hosts[0].cents === cents)
+    await assert.rejects(run())
+    assert.deepEqual(events, ['first', '继续'])
+  }
+})
+test('创建之后即使单价与整机价同步变化也不自动继续', async (t) => {
+  const { w, events, run } = await simulate(adaMarkup, () => {
+    document.querySelector('.price span')!.textContent = '￥4.20'
+    document.querySelector('.sum .num')!.textContent = '8.40'
+  })
+  t.after(() => w.close())
+  await assert.rejects(run(), /报价变化/)
+  await assert.rejects(run())
+  assert.deepEqual(events, ['first'])
+})
+test('同步报价期间新增日费或库存不足，创建按钮保持未点击', async (t) => {
+  for (const charge of [false, true]) {
+    const card = paidCard()
+    const { w, events, run } = await simulate(adaMarkup, undefined, card)
+    t.after(() => w.close())
+    document.querySelector('.price span')!.textContent = '￥4.20'
+    setTimeout(() => {
+      document.querySelector('.sum .num')!.textContent = '8.40'
+      if (charge) document.querySelectorAll('.sum .num')[1].textContent = '0.01'
+      else document.querySelector('tbody tr')!.children[3].textContent = '0 / 4'
+    }, 40)
+    await assert.rejects(run(), /日费|库存/)
+    assert.deepEqual(events, [])
   }
 })

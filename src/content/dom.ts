@@ -161,7 +161,7 @@ export function sourceRows() {
       gpu: gpu[1],
       count: Number(gpu[2])
     }
-    return { source, actions }
+    return { source, actions, spec }
   })
   check(new Set(result.map((x) => x.source.id)).size === rows.length, '实例 ID 重复')
   return result
@@ -181,8 +181,8 @@ export function listReady() {
     (t) => t.querySelector('tbody') && rowsConsistent(t.querySelectorAll('tbody > tr').length, instanceTotal())
   )
 }
-export function readList(account: string): InstancePage {
-  const sources = sourceRows().map((x) => x.source)
+export function readList(account: string, rows = sourceRows()): InstancePage {
+  const sources = rows.map((x) => x.source)
   const count = instanceTotal()
   check(rowsConsistent(sources.length, count), '实例列表行和总数尚未同步，请等待加载完成', '加载')
   const unfiltered = ['搜索实例名称/ID', '筛选标签/子账号'].every((name) => {
@@ -197,6 +197,22 @@ export function readList(account: string): InstancePage {
   )
   const complete = count === sources.length && unfiltered && !filtered.length
   return { kind: 'list', account, sources, complete }
+}
+// 官网的详情按钮关联自己的浮层。百分比、列表顺序和其他实例的详情都不能证明来源容量。
+export function sourceDisk(button: HTMLElement) {
+  const id = button.getAttribute('ariadescribedby')
+  if (!id || !/^el-popper-[\w-]+$/.test(id)) return
+  const matches = document.querySelectorAll('#' + id)
+  check(matches.length <= 1, '源实例详情标识重复，请重新读取', '身份')
+  const popover = matches[0]
+  if (!popover?.matches('.el-popover[role=tooltip]') || !visible(popover)) return
+  const label = exact(popover, '.config .harDisk > div > span.label', '数据盘:')
+  const value = one(label.parentElement!, ':scope > span:not(.label)', '源数据盘容量')
+  const sizes = /^免费:(\d+)GB付费:(\d+)GB$/.exec(compact(value))
+  check(sizes, '无法核实源数据盘容量，请在官网查看详情', '配置')
+  const diskGB = Number(sizes[1]) + Number(sizes[2])
+  check(Number.isSafeInteger(diskGB) && diskGB > 0, '源数据盘容量无效', '配置')
+  return diskGB
 }
 function filterGroups() {
   const wrap = one(document, '.create-wrap .select-server', '选机区')
@@ -266,6 +282,16 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
   const disk = params.getAll('copy_data_disk')
   check(disk.length === 1 && ['1', ''].includes(disk[0]), '无法核实复制数据盘选项', '配置')
   const copy = disk[0] === '1'
+  check(
+    params.getAll('ft_sparse').length === 1 && params.get('ft_sparse') === '',
+    '稀疏文件拷贝选项未核实。请从实例列表重新进入，保持优化开关关闭',
+    '配置'
+  )
+  check(
+    params.getAll('expand_size').length === 1 && params.get('expand_size') === '0',
+    '当前克隆页含扩容或参数不明，请从实例列表按零扩容重新进入',
+    '费用'
+  )
   const billing = txt(one(labeledCard('计费方式:'), 'label[role=radio][aria-checked=true]', '计费方式'))
   const filters = filterGroups()
   const region = selected('选择地区', options('选择地区:', false, filters))
@@ -287,11 +313,6 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
       '身份'
     )
     check(copy === g.plan.copy && billing === g.plan.billing, '磁盘或计费选项与方案不同', '配置')
-    check(
-      params.getAll('expand_size').length === 1 && params.get('expand_size') === '0',
-      '不支持带扩容的克隆配置',
-      '费用'
-    )
     check(Date.now() < g.until, '已超过操作时限', '任务')
   }
   return {
@@ -308,7 +329,7 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
     choices: opts.map((x) => x.input.value)
   }
 }
-function price(cell: HTMLElement) {
+export function price(cell: HTMLElement) {
   const prices = all(cell, '.price-slot .price')
   if (prices.length !== 1 || getComputedStyle(prices[0]).textDecorationLine.includes('line-through')) return null
   const lines = txt(prices[0])
@@ -418,11 +439,31 @@ export function summary() {
     if (getComputedStyle(number).textDecorationLine.includes('line-through')) return null
     return money(txt(number))
   }
-  const inputs = all(document, '.data-disk input:not([type=hidden])') as HTMLInputElement[]
+  const section = one(document, '.data-disk', '数据盘设置')
+  const inputs = all(section, 'input:not([type=hidden])') as HTMLInputElement[]
+  const toggle = unique(
+    inputs.filter((e) => e.type === 'checkbox' && e.closest('label.needExpand')),
+    '扩容开关'
+  )
+  const sizes = inputs.filter((e) => e.matches('input[role=spinbutton]') && e.closest('.disk-size'))
+  const field = sizes[0]
+  const amount = field?.getAttribute('aria-valuenow')
+  // 官网页面即使没有扩容也可能默认勾选并留下空输入框，必须结合免费盘摘要、零日费与地址核实。
   check(
-    inputs.length === 0 ||
-      (inputs.length === 1 && inputs[0].matches('[role=spinbutton]') && inputs[0].value === '0'),
-    '无法核实零扩容设置',
+    inputs.length === 1 + sizes.length &&
+      ((!toggle.checked && !sizes.length) ||
+        (sizes.length === 1 &&
+          field.getAttribute('aria-valuemin') === '0' &&
+          (amount === 'undefined' || amount === '0') &&
+          (field.value === '' || field.value === '0'))),
+    '无法确认零扩容，请核对数据盘设置',
+    '费用'
+  )
+  const free = txt(section).match(/免费\s*(\d+)\s*GB/g)
+  const disk = get('数据盘')
+  check(
+    free?.length === 1 && free[0].replace(/\s/g, '') === disk.replace(/ SSD$/, ''),
+    '免费盘容量与配置摘要不符，请核对官网',
     '费用'
   )
   return {
@@ -431,7 +472,6 @@ export function summary() {
     gpu: get('GPU型号'),
     cpu: get('CPU'),
     memory: get('内存'),
-    disk: get('数据盘'),
-    extra: inputs[0]?.value ?? ''
+    disk
   }
 }

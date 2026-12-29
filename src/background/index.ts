@@ -1,6 +1,5 @@
 import {
   busy,
-  continuous,
   diagnostic,
   check,
   Fault,
@@ -71,13 +70,24 @@ function queue<T>(run: () => Promise<T>) {
   )
   return task
 }
+async function suspendRecovery() {
+  pauseOnRecovery = true
+  initialized = false
+  await chrome.storage.session.set({ active: false }).catch(() => {})
+}
 async function load(): Promise<State> {
-  const { state } = await chrome.storage.local.get('state')
-  if (state === undefined && !lastRevision) return { presets: [], logs: [], revision: 0 }
-  savedState(state)
-  check(state.revision >= lastRevision, '本地记录回退，请先核对官网订单，勿重复启动', '任务')
-  lastRevision = state.revision
-  return state
+  try {
+    const { state } = await chrome.storage.local.get('state')
+    if (state === undefined && !lastRevision) return { presets: [], logs: [], revision: 0 }
+    savedState(state)
+    check(state.revision >= lastRevision, '本地记录回退，请先核对官网订单，勿重复启动', '任务')
+    lastRevision = state.revision
+    return state
+  } catch (error) {
+    // 取消请求即使在读取原记录时失败，也不得由下一次唤醒沿用原授权继续执行。
+    if (stopping.size) await suspendRecovery()
+    throw error
+  }
 }
 function log(s: State, message: string, kind: Issue = '任务', level: Entry['level'] = '信息') {
   s.logs.unshift({ time: Date.now(), message: diagnostic(message).slice(0, 220), kind, level })
@@ -106,15 +116,15 @@ async function observe(j: Job) {
     '网页监听超时'
   ).catch(() => {})
 }
-async function schedule(j: Job) {
+async function schedule(j?: Job) {
   clearTimeout(wakeTimer)
   wakeTimer = undefined
-  if (j.phase === 'CONFIRMING') {
+  if (j?.phase === 'CONFIRMING') {
     // 即使写回回执持续失败，也让后续唤醒有机会从已落盘的锁进入核对。
     await chrome.alarms.create(WAKE, { when: Date.now() + 30000 })
     return
   }
-  if (!busy(j)) {
+  if (!j || !busy(j)) {
     await Promise.allSettled([chrome.alarms.clear(WAKE), chrome.alarms.clear(WATCHDOG)])
     return
   }
@@ -150,11 +160,7 @@ async function store(s: State, change?: 'job' | 'settings') {
     lastRevision = s.revision
   } catch {
     // 暂停或停止落盘失败后，不允许下一次唤醒按旧时间表继续。
-    if (change === 'job' && j && !busy(j) && !unresolved(j)) {
-      pauseOnRecovery = true
-      initialized = false
-      await chrome.storage.session.set({ active: false }).catch(() => {})
-    }
+    if (change === 'job' && j && !busy(j) && !unresolved(j)) await suspendRecovery()
     throw new Fault('任务', '本地状态未保存，请检查扩展存储并核对官网订单')
   }
   if (change !== 'job') return
@@ -166,7 +172,7 @@ async function store(s: State, change?: 'job' | 'settings') {
     badgeText = text
   }
   // 徽标与监听独立于落盘和到期调度，页面无响应时不延后短间隔兜底。
-  await Promise.all([j && schedule(j), Promise.allSettled([badge(), j && observe(j)])])
+  await Promise.all([schedule(j), Promise.allSettled([badge(), j && observe(j)])])
 }
 function ports(s: State, token: number, previousDocument?: string, documentId?: string): Ports {
   working = s.job && !editable(s.job) ? s.job : undefined
@@ -206,10 +212,9 @@ function ports(s: State, token: number, previousDocument?: string, documentId?: 
       current = tab
       try {
         const doc = tab === s.job?.tab ? (documentId ?? previousDocument) : undefined
-        // 原列表在后台冻结后不再响应页面消息。只有持续任务绑定的完整列表可以原地重载。
+        // 只唤醒已核实且完整的原列表。单轮任务和持续任务都可能从暂停恢复。
         const j = s.job
-        const sourceList =
-          !!j && busy(j) && continuous(j) && j.baselineComplete && tab === j.listTab && c.op === 'scan'
+        const sourceList = !!j && busy(j) && j.baselineComplete && tab === j.listTab && c.op === 'scan'
         const page = await ask(tab, c, doc, cancelled, sourceList)
         // 图片等资源加载期间可恢复筛选，整页完成之前不允许下一次刷新或提交。
         if (c.op === 'configure' && page.kind === 'clone' && page.loading) {
@@ -266,10 +271,11 @@ async function recoverOrder(s: State) {
 async function tick() {
   const s = await load(),
     j = s.job
-  if ((await recoverOrder(s)) || !j || !busy(j) || unresolved(j)) return
+  if (await recoverOrder(s)) return
+  if (!j || !busy(j) || unresolved(j)) return schedule()
   if (!j.next) {
     j.phase = 'PAUSED'
-    j.reason = '上次网页操作中断，请核对页面后继续'
+    j.reason = j.tab < 0 ? '未完成导航，请停止后重新开始' : '上次网页操作中断，请核对页面后继续'
     log(s, j.reason, '任务', '警告')
     await store(s, 'job')
     return
@@ -491,7 +497,7 @@ async function run(msg: Message, token: number) {
         check(!unresolved(job), '已锁定，请先核对新实例', '任务')
         if (!locked(job) || (msg.op === 'pause' && !busy(job))) return
         job.phase = msg.op === 'pause' ? 'PAUSED' : 'STOPPED'
-        job.next = 0
+        if (msg.op === 'stop') job.next = 0
         job.reason = msg.op === 'pause' ? '手动暂停' : '已停止，官网实例及订单不受影响'
         return await io.save(job)
       }
@@ -576,6 +582,10 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
       reply(true)
       return
     }
+    if (m.op === 'catalog' && working?.tab === tab && busy(working)) {
+      reply(true)
+      return
+    }
     const signal = m.op === 'changed' || m.op === 'due'
     if (!signal && m.op !== 'loaded' && m.op !== 'catalog') return
     if (
@@ -589,7 +599,8 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
     const token = epoch,
       keyAtLoad = listenerKey
     void queue(async () => {
-      if (token !== epoch || (signal && m.key !== listenerKey)) return
+      if (token !== epoch || (signal && m.key !== listenerKey) || (m.op === 'loaded' && keyAtLoad !== listenerKey))
+        return
       const s = await load(),
         j = s.job
       if (m.op === 'catalog' && catalog(m.item)) {
@@ -605,7 +616,6 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
       }
       if (token !== epoch || !j || j.tab !== tab || !listening(j)) return
       if (m.op === 'loaded') {
-        if (keyAtLoad !== listenerKey) return
         if (!sender.documentId) return observe(j)
         // 用户手动刷新后，站点会还原源型号。仅对刚加载的顶层文档重新配置。
         return new Workflow(ports(s, token, undefined, sender.documentId)).cycle(j, 'page')
@@ -676,7 +686,6 @@ function detached(id: number, replacement = -1) {
     if (isList) j.listTab = replacement
     else j.tab = replacement
     j.phase = 'PAUSED'
-    j.next = 0
     j.reason =
       replacement < 0
         ? '任务依赖的标签页已关闭或已切换。请停止后重新打开实例列表或克隆页'
@@ -699,8 +708,7 @@ async function initialize() {
   if (!(await recoverOrder(s)) && j && busy(j)) {
     if (active !== true || pauseOnRecovery) {
       j.phase = 'PAUSED'
-      j.next = 0
-      j.reason = '浏览器、扩展或存储操作中断，请核对原页面后继续'
+      j.reason = j.tab < 0 ? '未完成导航，请停止后重新开始' : '浏览器、扩展或存储操作中断，请核对原页面后继续'
       log(s, j.reason, '任务', '警告')
       await store(s, 'job')
     } else {

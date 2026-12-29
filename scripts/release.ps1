@@ -55,7 +55,7 @@ $include = [ordered]@{
     'src\panel' = 'index.ts panel.css panel.html sync.ts'
     'tests' = 'catalog.test.ts confirmation.test.ts fixture.ts navigation.test.ts panel.test.ts safety.test.ts watch.test.ts worker.test.ts workflow.test.ts'
     'scripts' = 'build.mjs edge-check.mjs edge-smoke.mjs release.ps1 verify.mjs'
-    'docs' = 'architecture.md maintenance.md preview.png research.md test-report.md user-guide.md'
+    'docs' = 'architecture.md audit.md maintenance.md preview.png research.md test-report.md user-guide.md'
 }
 foreach ($dir in $include.Keys) {
     $expected = $include[$dir].Split(' ')

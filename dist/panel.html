@@ -97,7 +97,7 @@
             <div id="identity"></div>
             <label class="switch" id="copySwitch">
               同时复制数据盘
-              <input type="checkbox" id="copy" />
+              <input type="checkbox" id="copy" autocomplete="off" />
             </label>
             <p id="diskHint" hidden></p>
           </div>
@@ -135,7 +135,7 @@
               <div class="cols">
                 <label>
                   最低 CUDA 版本
-                  <input id="cuda" placeholder="不限" title="包含该版本及更高版本，例如 13.0 允许 13.2" />
+                  <input id="cuda" placeholder="不限" title="仅在镜像有要求时填写，包含所填版本" />
                 </label>
                 <label>
                   最低驱动版本
@@ -197,17 +197,11 @@
             </label>
           </div>
           <div id="scope" aria-live="polite"></div>
-          <label class="limit">
-            整机报价上限 · 元/时
-            <input id="hourLimit" type="text" inputmode="decimal" maxlength="9" autocomplete="off"
-              placeholder="本次必填" aria-describedby="limitHint" />
-          </label>
-          <p id="limitHint"></p>
           <label class="check">
             <input id="payConsent" type="checkbox" autocomplete="off" />
             <span>
               <span id="grantText"></span>
-              已核实镜像兼容，允许自动通过本单已识别的 GPU 兼容提示一次。费用弹窗由我核对。
+              同意按开机时平台价计费至关机，报价可能变化。已核实镜像兼容，允许自动通过一次已识别的 GPU 兼容提示。费用弹窗由我核对。
             </span>
           </label>
         </section>

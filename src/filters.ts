@@ -38,15 +38,15 @@ export function runSettings(input: unknown): RunSettings {
 
 // 金额按分存储，解析时拒绝指数形式、隐式舍入和异常单位。
 export function money(raw: string): number | null {
-  const m = /^(\d{1,6})(?:\.(\d{1,2}))?$/.exec(raw.trim())
-  return m ? Number(m[1]) * 100 + Number((m[2] ?? '').padEnd(2, '0')) : null
+  const m = /^(\d+)(?:\.(\d{1,2}))?$/.exec(raw.trim())
+  if (!m) return null
+  const cents = Number(m[1] + (m[2] ?? '').padEnd(2, '0'))
+  return Number.isSafeInteger(cents) ? cents : null
 }
-export function checkLimit(cents: unknown): asserts cents is number {
-  check(
-    typeof cents === 'number' && Number.isSafeInteger(cents) && cents > 0 && cents <= 99999999,
-    '请填写整机每小时报价上限，范围 0.01 至 999999.99 元',
-    '费用'
-  )
+export function hourly(h: Host, count: number) {
+  if (h.cents === null || !Number.isSafeInteger(h.cents) || h.cents <= 0) return null
+  const total = h.cents * count
+  return Number.isSafeInteger(total) && total > 0 ? total : null
 }
 export const validModel = (x: unknown): x is string =>
   typeof x === 'string' && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>,，、]/u.test(x)
@@ -104,7 +104,7 @@ export function versionOK(v: string, min: string) {
   return true
 }
 export const FRESH = 25000
-export function reasons(h: Host, p: Plan, now: number, hourLimit?: number): string[] {
+export function reasons(h: Host, p: Plan, now: number, sourceDiskGB?: number): string[] {
   const r: string[] = []
   if (!Number.isSafeInteger(h.at) || h.at <= 0 || now < h.at || now - h.at > FRESH) r.push('快照已过期')
   if (!p.models.includes(h.gpu)) r.push('型号不符')
@@ -121,8 +121,8 @@ export function reasons(h: Host, p: Plan, now: number, hourLimit?: number): stri
     r.push('库存无效')
   else if (h.free < p.count) r.push('空闲不足')
   if (!h.enabled) r.push('页面不可选')
-  if (!h.cents || h.cents > 99999999 || !Number.isSafeInteger(h.cents) || h.cents < 0) r.push('单价或单位未知')
-  else if (hourLimit !== undefined && h.cents * p.count > hourLimit) r.push('超过整机报价上限')
+  if (p.copy && sourceDiskGB !== undefined && h.disk !== null && h.disk < sourceDiskGB)
+    r.push('免费盘小于源数据盘 ' + sourceDiskGB + ' GB')
   if (h.vram === null || !Number.isFinite(h.vram) || h.vram <= 0) r.push('显存未知')
   if (!h.cpuModel.trim() || /^[-—]+$|^未知$/.test(h.cpuModel)) r.push('CPU 型号未知')
   for (const [v, name, min] of [
@@ -141,11 +141,10 @@ export function reasons(h: Host, p: Plan, now: number, hourLimit?: number): stri
   if (!/^[A-Za-z0-9-]+机$/.test(h.id)) r.push('主机编号未知')
   return r
 }
-export function sameOffer(a: Host, b: Host) {
+export function sameMachine(a: Host, b: Host) {
   return (
     a.id === b.id &&
     a.gpu === b.gpu &&
-    a.cents === b.cents &&
     a.region === b.region &&
     a.billing === b.billing &&
     a.vram === b.vram &&
@@ -159,6 +158,7 @@ export function sameOffer(a: Host, b: Host) {
     a.total === b.total
   )
 }
+export const sameOffer = (a: Host, b: Host) => sameMachine(a, b) && a.cents === b.cents
 export function verifyQuote(
   h: Host,
   p: Plan,
@@ -170,16 +170,12 @@ export function verifyQuote(
     cpu: string
     memory: string
     disk: string
-    extra: string
-  },
-  hourLimit?: number
-) {
-  if (hourLimit !== undefined) {
-    checkLimit(hourLimit)
-    check(q.hour !== null && q.hour <= hourLimit, '整机报价未知或超过本次授权上限，未继续', '费用')
   }
-  check(!reasons(h, p, now, hourLimit).length && h.selected, '主机已变化，请重新核对', '库存')
-  check(h.cents !== null && q.hour === h.cents * p.count && q.day === 0, '整机报价不符、缺失或有额外日费', '费用')
+) {
+  check(!reasons(h, p, now).length && h.selected, '主机已变化，请重新核对', '库存')
+  check(q.day === 0, '日费非零或无法核实，请核对磁盘及其他费用', '费用')
+  check(q.hour !== null && hourly(h, p.count) !== null, '当前价格或计费单位不明确，请核对网页', '费用')
+  check(q.hour === hourly(h, p.count), '单卡现价和整机报价尚未同步，请重新核价', '费用')
   check(
     h.cpu !== null &&
       h.memory !== null &&
@@ -190,8 +186,7 @@ export function verifyQuote(
     '库存'
   )
   check(
-    (q.extra === '' || q.extra === '0') &&
-      (q.disk === '免费' + h.disk + 'GB' || q.disk === '免费' + h.disk + 'GB SSD'),
+    q.disk === '免费' + h.disk + 'GB' || q.disk === '免费' + h.disk + 'GB SSD',
     '未确认免费数据盘，禁止付费扩容',
     '费用'
   )

@@ -48,11 +48,12 @@ export async function ask(
   sourceList = false
 ): Promise<Page> {
   const { path, tab: info } = await tabInfo(tab, sourceList)
+  if (command.op === 'reloadCheck' && path === LIST)
+    throw new Fault('网页', '此标签仍在实例列表。请在此页从同一来源进入克隆页，核对复制选项后继续')
   if (sourceList && (info.frozen || info.discarded)) {
     check(command.op === 'scan' && path === LIST, '原实例列表已切换，请核对页面后继续')
     await reload(tab, undefined, cancelled, LIST)
   }
-  if (command.op === 'reloadCheck' && info.status === 'loading') await waitTab(tab, 'clone', cancelled)
   if (command.op === 'confirmOnce') {
     check(path === CLONE && (await foreground(info)), '选机页已切换，未发送创建，请核对官网', '任务')
   }

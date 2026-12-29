@@ -20,9 +20,9 @@
     count: 1,
     region: "",
     billing: "按量计费",
-    copy: false,
+    copy: true,
     minExpand: 0,
-    cuda: "13.0",
+    cuda: "",
     driver: "",
     interval: 1,
     minutes: 120,
@@ -104,16 +104,10 @@
     );
     return { interval, minutes, failures };
   }
-  function money(raw) {
-    const m = /^(\d{1,6})(?:\.(\d{1,2}))?$/.exec(raw.trim());
-    return m ? Number(m[1]) * 100 + Number((m[2] ?? "").padEnd(2, "0")) : null;
-  }
-  function checkLimit(cents) {
-    check(
-      typeof cents === "number" && Number.isSafeInteger(cents) && cents > 0 && cents <= 99999999,
-      "请填写整机每小时报价上限，范围 0.01 至 999999.99 元",
-      "费用"
-    );
+  function hourly(h, count) {
+    if (h.cents === null || !Number.isSafeInteger(h.cents) || h.cents <= 0) return null;
+    const total = h.cents * count;
+    return Number.isSafeInteger(total) && total > 0 ? total : null;
   }
   var validModel = (x) => typeof x === "string" && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>,，、]/u.test(x);
   function validate(input2) {
@@ -164,7 +158,7 @@
     return true;
   }
   var FRESH = 25e3;
-  function reasons(h, p, now, hourLimit) {
+  function reasons(h, p, now, sourceDiskGB) {
     const r = [];
     if (!Number.isSafeInteger(h.at) || h.at <= 0 || now < h.at || now - h.at > FRESH) r.push("快照已过期");
     if (!p.models.includes(h.gpu)) r.push("型号不符");
@@ -174,8 +168,8 @@
       r.push("库存无效");
     else if (h.free < p.count) r.push("空闲不足");
     if (!h.enabled) r.push("页面不可选");
-    if (!h.cents || h.cents > 99999999 || !Number.isSafeInteger(h.cents) || h.cents < 0) r.push("单价或单位未知");
-    else if (hourLimit !== void 0 && h.cents * p.count > hourLimit) r.push("超过整机报价上限");
+    if (p.copy && sourceDiskGB !== void 0 && h.disk !== null && h.disk < sourceDiskGB)
+      r.push("免费盘小于源数据盘 " + sourceDiskGB + " GB");
     if (h.vram === null || !Number.isFinite(h.vram) || h.vram <= 0) r.push("显存未知");
     if (!h.cpuModel.trim() || /^[-—]+$|^未知$/.test(h.cpuModel)) r.push("CPU 型号未知");
     for (const [v, name, min] of [
@@ -194,14 +188,14 @@
     if (!/^[A-Za-z0-9-]+机$/.test(h.id)) r.push("主机编号未知");
     return r;
   }
-  function sameOffer(a, b) {
-    return a.id === b.id && a.gpu === b.gpu && a.cents === b.cents && a.region === b.region && a.billing === b.billing && a.vram === b.vram && a.cpu === b.cpu && a.cpuModel === b.cpuModel && a.memory === b.memory && a.disk === b.disk && a.expand === b.expand && a.driver === b.driver && a.cuda === b.cuda && a.total === b.total;
+  function sameMachine(a, b) {
+    return a.id === b.id && a.gpu === b.gpu && a.region === b.region && a.billing === b.billing && a.vram === b.vram && a.cpu === b.cpu && a.cpuModel === b.cpuModel && a.memory === b.memory && a.disk === b.disk && a.expand === b.expand && a.driver === b.driver && a.cuda === b.cuda && a.total === b.total;
   }
+  var sameOffer = (a, b) => sameMachine(a, b) && a.cents === b.cents;
 
   // src/authorization.ts
-  function scope(account2, sourceId, p, wait, hourLimit) {
+  function scope(account2, sourceId, p, wait) {
     validate(p);
-    checkLimit(hourLimit);
     check(account2 && instancePattern.test(sourceId), "请先选择来源并核对完整 ID", "身份");
     return JSON.stringify([
       CREATE_PROMPT,
@@ -221,18 +215,9 @@
       p.failures,
       wait,
       1,
-      hourLimit,
       "开机时平台价",
       0
     ]);
-  }
-  function assertAuthorized(job, now) {
-    const a = job.authorization;
-    check(
-      job.mode === "once" && a && a.task === job.id && a.platformAllowed === true && a.acceptPlatformRate === true && job.hourLimit !== void 0 && a.scope === scope(job.account, job.sourceId, job.plan, job.waitForStock, job.hourLimit) && job.until === a.issued + job.plan.minutes * 6e4 && now >= job.started && now < job.until && job.source.id === job.sourceId && job.source.region === job.plan.region && job.source.status === "已关机" && job.baselineComplete === true && job.baseline.includes(job.sourceId) && job.baseline.every((id2) => instancePattern.test(id2)) && new Set(job.baseline).size === job.baseline.length && Number.isSafeInteger(a.issued) && a.issued <= job.started && job.started - a.issued <= 3e4,
-      "本次任务缺少有效付费授权，请停止后重新开始",
-      "权限"
-    );
   }
 
   // src/workflow.ts
@@ -275,7 +260,7 @@
   var names = (v) => Array.isArray(v) && v.length <= 150 && new Set(v).size === v.length && v.every(validModel);
   var account = (v) => nonempty(v, 64) && /^[\da-f]{64}$/.test(v);
   function source(v) {
-    return object(v) && id(v.id) && text(v.name, 256) && nonempty(v.status) && machine(v.machine) && validModel(v.gpu) && int(v.count, 1, 64) && nonempty(v.region, 32);
+    return object(v) && id(v.id) && text(v.name, 256) && nonempty(v.status) && machine(v.machine) && (v.diskGB === void 0 || int(v.diskGB, 1)) && validModel(v.gpu) && int(v.count, 1, 64) && nonempty(v.region, 32);
   }
   function host(v) {
     return object(v) && machine(v.id) && validModel(v.gpu) && nonempty(v.region, 32) && nonempty(v.billing) && typeof v.enabled === "boolean" && typeof v.selected === "boolean" && int(v.at, 1) && int(v.free) && int(v.total, 1, 64) && v.free <= v.total && text(v.driver) && text(v.cuda) && text(v.cpuModel) && (v.vram === null || typeof v.vram === "number" && Number.isFinite(v.vram) && v.vram > 0) && [v.cpu, v.memory, v.disk, v.expand, v.cents].every((n) => n === null || int(n));
@@ -293,10 +278,39 @@
     return v.kind === "clone" && catalog(v) && (v.loading === void 0 || v.loading === true && Array.isArray(v.hosts) && !v.hosts.length) && id(v.sourceId) && text(v.name, 256) && typeof v.copy === "boolean" && nonempty(v.billing) && int(v.count, 1, 64) && (v.counts === void 0 || Array.isArray(v.counts) && new Set(v.counts).size === v.counts.length && v.counts.every((n) => int(n, 1, 64))) && names(v.models) && v.models.every((x) => v.choices.includes(x)) && rows(v.hosts, host) && v.hosts.every((h) => h.billing === v.billing && h.region === v.region && h.at <= v.at) && v.hosts.filter((h) => h.selected).length <= 1;
   }
   function jobFields(v) {
-    if (!object(v) || !nonempty(v.id) || !text(v.phase) || !Object.hasOwn(phases, v.phase) || v.mode !== "simulate" && v.mode !== "watch" && v.mode !== "once" || !source(v.source) || v.source.id !== v.sourceId || !account(v.account) || !int(v.tab, -1) || !int(v.listTab, -1) || !int(v.started, 1) || !int(v.until, v.started + 1) || !nonempty(v.reason, 512) || !text(v.lastError, 256) || v.ended !== void 0 && !int(v.ended, 1) || v.sourceCheckedAt !== void 0 && !int(v.sourceCheckedAt, 1) || v.nextRefresh !== void 0 && !int(v.nextRefresh, 1) || !int(v.last) || !int(v.next) || !int(v.checks) || !int(v.errors, 0, 100) || typeof v.waitForStock !== "boolean" || !Array.isArray(v.baseline) || v.baseline.length > 2e3 || !v.baseline.includes(v.sourceId) || !v.baseline.every(id) || new Set(v.baseline).size !== v.baseline.length || typeof v.baselineComplete !== "boolean" || !rows(v.hosts, host) || v.picked !== void 0 && !host(v.picked) || v.attempted !== void 0 && !int(v.attempted, v.started, v.until - 1) || v.result !== void 0 && (!object(v.result) || !nonempty(v.result.status) || v.result.id !== void 0 && (!id(v.result.id) || v.baseline.includes(v.result.id))) || v.authorization !== void 0 && (!object(v.authorization) || !nonempty(v.authorization.scope, 2048) || v.authorization.task !== v.id || !int(v.authorization.issued, 1, v.started) || v.authorization.platformAllowed !== true || v.authorization.acceptPlatformRate !== true))
-      return false;
-    validate(v.plan);
-    if (v.hourLimit !== void 0) checkLimit(v.hourLimit);
+    if (!object(v) || !int(v.started, 1) || !int(v.until, v.started + 1) || !Array.isArray(v.baseline)) return false;
+    const a = v.authorization, result = v.result;
+    const fields = {
+      id: nonempty(v.id),
+      phase: text(v.phase) && Object.hasOwn(phases, v.phase),
+      mode: v.mode === "simulate" || v.mode === "watch" || v.mode === "once",
+      source: source(v.source) && v.source.id === v.sourceId,
+      sourceId: id(v.sourceId),
+      account: account(v.account),
+      plan: !!validate(v.plan),
+      tab: int(v.tab, -1),
+      listTab: int(v.listTab, -1),
+      started: int(v.started, 1),
+      until: int(v.until, v.started + 1),
+      ended: v.ended === void 0 || int(v.ended, 1),
+      next: int(v.next),
+      last: int(v.last),
+      sourceCheckedAt: v.sourceCheckedAt === void 0 || int(v.sourceCheckedAt, 1),
+      checks: int(v.checks),
+      errors: int(v.errors, 0, 100),
+      lastError: text(v.lastError, 256),
+      reason: nonempty(v.reason, 512),
+      waitForStock: typeof v.waitForStock === "boolean",
+      baseline: v.baseline.length <= 2e3 && v.baseline.includes(v.sourceId) && v.baseline.every(id) && new Set(v.baseline).size === v.baseline.length,
+      baselineComplete: typeof v.baselineComplete === "boolean",
+      hosts: rows(v.hosts, host),
+      picked: v.picked === void 0 || host(v.picked),
+      attempted: v.attempted === void 0 || int(v.attempted, v.started, v.until - 1),
+      result: result === void 0 || object(result) && nonempty(result.status) && (result.id === void 0 || id(result.id) && !v.baseline.includes(result.id)),
+      authorization: a === void 0 || object(a) && nonempty(a.scope, 2048) && a.task === v.id && int(a.issued, 1, v.started) && a.platformAllowed === true && a.acceptPlatformRate === true
+    };
+    if (!Object.values(fields).every(Boolean)) return false;
+    for (const key of Object.keys(v)) if (!Object.hasOwn(fields, key)) delete v[key];
     return true;
   }
   function storedJob(j) {
@@ -305,15 +319,13 @@
     const paid = mode2 === "once";
     const recorded = phase === "RECORDED";
     const transaction = phase === "CONFIRMING" || phase === "VERIFYING" || phase === "REJECTED" || paid && recorded;
-    if (source2.region !== plan.region || source2.status !== "已关机" || j.tab >= 0 && j.tab === j.listTab || j.checks === 0 !== (j.last === 0) || j.last && j.last < j.started || !j.last && j.hosts.length || j.next && (!continuous(j) || !["MONITORING", "BACKOFF"].includes(phase)) || phase === "BACKOFF" && (!j.next || !j.errors) || j.ended === void 0 !== locked(j) || transaction !== (attempted !== void 0) || transaction && (!paid || !picked2) || recorded !== !!j.result || recorded && (!picked2 || mode2 === "simulate" || !paid && !j.result?.id) || !paid && (authorization || j.waitForStock || j.hourLimit !== void 0) || paid && (!j.baselineComplete || !authorization) || j.hosts.filter((x) => x.selected).length > 1 || !j.hosts.every((h) => h.billing === plan.billing && h.region === plan.region && plan.models.includes(h.gpu)))
+    if (source2.region !== plan.region || source2.status !== "已关机" || j.tab >= 0 && j.tab === j.listTab || j.checks === 0 !== (j.last === 0) || j.last && j.last < j.started || !j.last && j.hosts.length || j.next && (!continuous(j) || !["MONITORING", "BACKOFF", "PAUSED", "LOGIN_REQUIRED"].includes(phase)) || phase === "BACKOFF" && (!j.next || !j.errors) || j.ended === void 0 !== locked(j) || transaction !== (attempted !== void 0) || transaction && (!paid || !picked2) || recorded !== !!j.result || recorded && (!picked2 || mode2 === "simulate" || !paid && !j.result?.id) || !paid && (authorization || j.waitForStock) || paid && (!j.baselineComplete || !authorization || j.until !== authorization.issued + plan.minutes * 6e4 || j.started - authorization.issued > 3e4) || j.hosts.filter((x) => x.selected).length > 1 || !j.hosts.every((h) => h.billing === plan.billing && h.region === plan.region && plan.models.includes(h.gpu)))
       return false;
-    if (paid && (j.hourLimit !== void 0 || !transaction && phase !== "READY" && phase !== "STOPPED"))
-      assertAuthorized(j, j.started);
     if (picked2) {
       const row = j.hosts.find((h) => h.selected);
       if (!transaction && !recorded && !(phase === "READY" && !paid) || !picked2.selected || !row || !sameOffer(row, picked2) || row.free !== picked2.free || row.enabled !== picked2.enabled || !j.checks)
         return false;
-      if (j.hourLimit !== void 0 && reasons(picked2, plan, attempted ?? picked2.at, j.hourLimit).length)
+      if (hourly(picked2, plan.count) === null || reasons(picked2, plan, attempted ?? picked2.at, source2.diskGB).length)
         return false;
     }
     return !attempted || attempted >= j.last;
@@ -419,7 +431,7 @@
   var initialized = false;
   var modelEdits = false;
   var countEdits = false;
-  var copyDraft = false;
+  var copyDraft = defaults.copy;
   var chipKey = "";
   var savedNames = "";
   var editingName = "";
@@ -467,7 +479,7 @@
     const p = {
       ...defaults,
       models: split(val("models")),
-      copy: input("copy").checked,
+      copy: s.bind?.page.kind === "clone" ? s.bind.page.copy : input("copy").checked,
       extraPage: input("extraPage").checked,
       region: val("region"),
       cuda: val("cuda"),
@@ -549,7 +561,11 @@
           new Option((item.name || item.gpu) + " · " + item.machine + " · " + item.status + " · " + item.id, item.id)
         );
       if (page2.sources.some((x) => x.id === before)) box.value = before;
-      else if (!before && page2.sources.length === 1) box.value = page2.sources[0].id;
+      else if (!before && (!lastAccount || page2.account === lastAccount)) {
+        const off = page2.sources.filter((item) => item.status === "已关机");
+        if (off.length === 1) box.value = off[0].id;
+        else if (page2.sources.length === 1) box.value = page2.sources[0].id;
+      }
     } else if (page2?.kind === "clone") {
       box.add(new Option(page2.name || page2.sourceId, page2.sourceId));
     } else box.add(new Option("请打开 AutoDL 实例列表或克隆页", ""));
@@ -575,16 +591,11 @@
   function waitForStock() {
     return mode === "once" ? input("untilStock").checked : mode === "watch" && input("permission").checked;
   }
-  function limitCents() {
-    return money(val("hourLimit")) || void 0;
-  }
-  function grantScope() {
+  function grantScope(plan) {
     if (!s.bind || mode !== "once") return "";
-    const plan = fromForm();
-    const cents = limitCents();
-    return cents ? scope(s.bind.page.account, val("source"), plan, waitForStock(), cents) : "";
+    return scope(s.bind.page.account, val("source"), plan, waitForStock());
   }
-  function draftProblem() {
+  function draft() {
     const p = s.bind?.page;
     if (!p) return "请先打开已登录的实例列表或克隆页";
     if (p.kind === "clone" && p.loading) return "型号已识别，正在等待主机表。若未更新，请点读取当前页";
@@ -604,10 +615,10 @@
         if (p.counts && !p.counts.length) return "官网暂无可选卡数，请检查网页并重新读取";
         if (p.counts && !p.counts.includes(plan.count)) return "单机可选卡数为 " + p.counts.join("、") + "，请调整";
       }
+      return plan;
     } catch (error) {
       return error instanceof Error ? error.message : "请核对任务设置";
     }
-    return "";
   }
   var reviewing = () => mode === "once" && editable(s.job) && !!(s.pendingOrder || unresolved(s.job));
   function drawAuthorization() {
@@ -618,37 +629,33 @@
     const j = s.job;
     const review = reviewing();
     const active = mode === "once" && !locked(j) && !review;
-    const problem = editable(j) && !review ? draftProblem() : "";
+    const value = editable(j) && !review ? draft() : "";
+    const problem = typeof value === "string" ? value : "";
     visible("authorization", active && !problem);
     visible("waitChoice", active && !problem);
     $("start").title = pending || scanning ? "正在读取页面，请稍候" : problem || (active && !input("payConsent").checked ? "请核对并勾选本次授权" : "");
     visible("blocked", !!problem && !!s.bind);
     write("blocked", problem);
     if (active) {
-      const limit = limitCents();
-      disable("hourLimit", pending);
-      input("hourLimit").setAttribute("aria-invalid", String(!limit && !!val("hourLimit")));
-      write(
-        "limitHint",
-        limit ? "单卡价 × 卡数 ≤ " + formatMoney(limit) + "/时。报价不锁价，按开机时平台价计费至关机。" : "请输入本次整机上限，须大于 0，最多两位小数。"
-      );
       write(
         "grantText",
         waitForStock() ? "已确认平台允许每 " + val("interval") + " 秒监测及自动下单。" : "已确认平台允许本轮自动下单。"
       );
-      if (problem) write("scope", problem);
+      if (typeof value === "string") write("scope", problem);
       else {
-        const p = fromForm();
+        const p = value;
         write(
           "scope",
           val("source") + " · " + p.region + " · " + p.models.join(" / ") + " × " + p.count + " · " + (p.copy ? "含数据盘" : "仅系统盘") + "。" + (waitForStock() ? "持续等卡，最长 " + p.minutes + " 分钟" : "只检查一轮，无卡即结束") + "。开机 1 台，按量计费，不扩容。"
         );
       }
-      if (problem || !limit || grantScope() !== consentKey) input("payConsent").checked = false;
-      write("authLink", limit ? "查看并勾选本次授权 ↑" : "填写整机报价上限 ↑");
+      if (typeof value === "string" || input("payConsent").checked && grantScope(value) !== consentKey) {
+        consentKey = "";
+        input("payConsent").checked = false;
+      }
       visible("authLink", !problem && !input("payConsent").checked);
-      disable("payConsent", !limit || !!problem || pending || scanning);
-      disable("start", !limit || pending || scanning || !!problem || !input("payConsent").checked);
+      disable("payConsent", !!problem || pending || scanning);
+      disable("start", pending || scanning || !!problem || !input("payConsent").checked);
       return;
     }
     visible("authLink", false);
@@ -666,16 +673,24 @@
     if (mode === "once") return waitForStock() ? "授权持续等卡并开机 1 台" : "授权只查一轮，匹配即开机";
     return mode === "watch" ? "开始监控" : "开始模拟（仅一轮）";
   }
+  function preferences(p) {
+    return [
+      p.cuda ? "CUDA ≥ " + p.cuda : "",
+      p.driver ? "驱动 ≥ " + p.driver : "",
+      p.minExpand > 0 ? "可扩容 ≥ " + p.minExpand + " GB" : "",
+      p.extraPage ? "多读一批" : ""
+    ].filter(Boolean).join(" · ");
+  }
   function drawControls() {
     write("runSummary", (val("interval") || "—") + " 秒 · " + (val("minutes") || "—") + " 分钟");
     write(
       "filterSummary",
-      [
-        val("cuda") ? "CUDA ≥ " + val("cuda") : "",
-        val("driver") ? "驱动 ≥ " + val("driver") : "",
-        Number(val("minExpand")) > 0 ? "可扩容 ≥ " + val("minExpand") + " GB" : "",
-        input("extraPage").checked ? "多读一批" : ""
-      ].filter(Boolean).join(" · ") || "不限"
+      preferences({
+        cuda: val("cuda"),
+        driver: val("driver"),
+        minExpand: Number(val("minExpand")),
+        extraPage: input("extraPage").checked
+      }) || "不限"
     );
     for (const b of document.querySelectorAll("[data-mode]")) {
       b.classList.toggle("active", b.dataset.mode === mode);
@@ -702,7 +717,7 @@
       const running = busy(j) || resumable(j);
       const end = running ? Math.min(now, j.until) : j.attempted || j.ended || j.last || j.started;
       if (running && now < j.until && !document.hidden && !$("task").hidden)
-        clock = setTimeout(timing, j.next && j.plan.interval < 1 ? 100 : 1e3);
+        clock = setTimeout(timing, busy(j) && j.next && j.plan.interval < 1 ? 100 : 1e3);
       if (resumable(j) && now >= j.until) {
         disable("start", true);
         write("reason", "任务已到期，请停止后重新开始");
@@ -743,26 +758,30 @@
       rows2.length ? description + " · " + source2 + "\n页面加载 " + formatTime(at) + " · 读取 " + formatTime(useJob ? j.last : s.bind?.at ?? 0) + (historical ? " 历史快照" : "") + " · " + rows2.length + " 行 · " + (useJob ? "按任务条件" : plan ? "按当前草稿" : "请补全条件") : ""
     );
     const empty = rows2.length ? "本次没有候选主机" : !useJob && p?.kind === "clone" ? p.loading ? "正在等待主机表与网页筛选同步。" : "当前网页暂未显示主机行，请在加载完成后重读。" : useJob && j.last ? "本轮未读到主机行。" : "读取克隆选机页后，这里会显示已加载的主机。";
-    const limit = useJob ? j.hourLimit : mode === "once" && !reviewing() ? limitCents() : void 0;
-    const key = JSON.stringify([inventoryKey(rows2), plan, limit, input("only").checked, historical, empty]);
+    const diskGB = useJob ? j.source.diskGB : void 0;
+    const key = JSON.stringify([inventoryKey(rows2), plan, diskGB, input("only").checked, historical, empty]);
     if (displayedRows === key) return;
     displayedRows = key;
     box.replaceChildren();
-    const list = rows2.map((h) => ({ h, r: plan ? reasons(h, plan, h.at, limit) : ["未设置条件"] }));
+    const list = rows2.map((h) => ({ h, r: plan ? reasons(h, plan, h.at, diskGB) : ["未设置条件"] }));
     for (const { h, r } of list) {
       if (r.length && input("only").checked) continue;
+      const unpriced = hourly(h, plan?.count ?? 1) === null;
       const div = element("div", "", "card"), head = element("div", "", "row");
       head.append(
         element("b", h.id + " · " + h.gpu),
         element(
           "span",
-          r.length ? "未匹配" : historical ? "当时匹配" : "候选",
-          "tag " + (r.length || historical ? "" : "ok")
+          r.length ? "未匹配" : historical ? "当时匹配" : unpriced ? "待核价" : "候选",
+          "tag " + (r.length || historical || unpriced ? "" : "ok")
         )
       );
       div.append(
         head,
-        element("p", h.region + "　空闲 " + h.free + " / " + h.total + "　" + formatMoney(h.cents) + "/卡/时"),
+        element(
+          "p",
+          h.region + "　空闲 " + h.free + " / " + h.total + "　" + formatMoney(h.cents) + "/卡/时" + (plan && plan.count > 1 ? " · 整机 " + formatMoney(hourly(h, plan.count)) + "/时" : "")
+        ),
         element(
           "div",
           "每卡 " + (h.cpu ?? "—") + " 核 · " + (h.memory ?? "—") + " GB　显存 " + (h.vram ?? "—") + " GB"
@@ -817,10 +836,10 @@
       if (j === s.pendingOrder) $("report").after($("chosen"));
       else parent.append($("chosen"));
     }
-    const total = h.cents === null ? null : h.cents * j.plan.count;
+    const total = hourly(h, j.plan.count);
     write(
       "pick",
-      (order ? j.sourceId + " · " + (j.plan.copy ? "含数据盘" : "仅系统盘") + "\n" : "") + h.id + " · " + h.gpu + " × " + j.plan.count + " · " + j.plan.region + "\n网页报价 " + formatMoney(total) + "/时 · 无额外日费" + (j.hourLimit ? "\n本次报价上限 " + formatMoney(j.hourLimit) + "/时" : "")
+      (order ? j.sourceId + " · " + (j.plan.copy ? "含数据盘" : "仅系统盘") + "\n" : "") + h.id + " · " + h.gpu + " × " + j.plan.count + " · " + j.plan.region + "\n网页整机报价 " + formatMoney(total) + "/时 · 无额外日费"
     );
     if (j.result) write("outcome", j.result.id ? j.result.id + " · " + j.result.status : j.result.status);
     visible("outcome", !!j.result);
@@ -874,12 +893,13 @@
     }
     if (!initialized) {
       initialized = true;
-      if (s.settings)
-        try {
-          fillSettings(runSettings(s.settings));
-        } catch {
-          notice("保存的运行设置无效，已使用默认值");
-        }
+      if (j && !editable(j)) {
+        fill(j.plan);
+        copyDraft = j.plan.copy;
+        modelEdits = countEdits = true;
+        lastAccount = j.account;
+        lastSource = j.sourceId;
+      } else if (s.settings) fillSettings(s.settings);
     }
     const editable2 = editable(j);
     if (j && !editable2) mode = j.mode;
@@ -936,10 +956,10 @@
     if (history) write("pastSource", "来源 " + j.sourceId + " · " + (j.plan.copy ? "含数据盘" : "仅系统盘"));
     write("reason", j?.reason ?? "");
     const h = j?.picked;
-    const result = j?.result?.id ?? (h && j?.phase === "READY" ? h.id + " · " + h.gpu + " × " + j.plan.count + " · " + formatMoney(h.cents === null ? null : h.cents * j.plan.count) + "/时" : j?.phase === "READY" ? "仅查一轮，未提交" : "");
+    const result = j?.result?.id ?? (h && j?.phase === "READY" ? h.id + " · " + h.gpu + " × " + j.plan.count + " · " + formatMoney(hourly(h, j.plan.count)) + "/时" : j?.phase === "READY" ? "仅查一轮，未提交" : "");
     write("brief", history ? [result, formatTime(j.ended || j.last)].filter(Boolean).join(" · ") : "");
     write("checks", j?.checks ?? 0);
-    write("hits", j?.hosts.filter((h2) => !reasons(h2, j.plan, h2.at, j.hourLimit).length).length ?? 0);
+    write("hits", j?.hosts.filter((h2) => !reasons(h2, j.plan, h2.at, j.source.diskGB).length).length ?? 0);
     disable("settings", !editable2 || pending);
     disable("pause", !busy(j));
     disable("stop", !lock || unresolved(j));
@@ -949,11 +969,23 @@
     drawControls();
     visible("diagnosis", !editable2 && !unresolved(j));
     write("jobHeading", "当前任务");
-    if (j && !$("diagnosis").hidden)
+    if (j && !$("diagnosis").hidden) {
+      const p = j.plan;
+      const disk = p.copy ? "含数据盘" + (j.source.diskGB ? " " + j.source.diskGB + " GB" : "") : "仅系统盘";
       write(
         "jobInfo",
-        j.source.id + " · " + j.plan.region + " · " + (j.mode === "once" ? "授权 1 台，整机报价 ≤ " + formatMoney(j.hourLimit ?? null) + "/时，按开机价付费至关机" : "不会自动付费") + "\n" + j.plan.models.join("、") + " × " + j.plan.count + " · " + (j.plan.copy ? "含数据盘" : "仅系统盘") + "\nCUDA " + (j.plan.cuda ? "≥ " + j.plan.cuda : "不限") + " · 驱动 " + (j.plan.driver ? "≥ " + j.plan.driver : "不限") + " · 可扩容 ≥ " + j.plan.minExpand + " GB\n" + (continuous(j) ? "持续等卡 · 每轮读完等 " + j.plan.interval + " 秒 · 最长 " + j.plan.minutes + " 分钟\n连续异常 " + j.errors + "/" + j.plan.failures : "只检查一轮，无卡即结束") + (j.lastError && !j.reason.includes(j.lastError) ? "\n最近异常 · " + j.lastError : "")
+        [
+          [j.sourceId, p.region, j.mode === "once" ? "授权 1 台，按开机时平台价计费至关机" : "不会自动付费"].join(
+            " · "
+          ),
+          p.models.join("、") + " × " + p.count + " · " + disk,
+          preferences(p),
+          continuous(j) ? "持续等卡 · 每轮读完等 " + p.interval + " 秒 · 最长 " + p.minutes + " 分钟" : "只检查一轮，无卡即结束",
+          continuous(j) && j.errors ? "连续异常 " + j.errors + "/" + p.failures : "",
+          j.lastError && !j.reason.includes(j.lastError) ? "最近异常 · " + j.lastError : ""
+        ].filter(Boolean).join("\n")
       );
+    }
     if (editable2) drawModels();
     picked(editable2 && s.pendingOrder ? s.pendingOrder : j);
     timing();
@@ -981,7 +1013,7 @@
       if (mode === b.dataset.mode) return;
       mode = b.dataset.mode;
       resetConsent();
-      if (!$("authorization").hidden) input("hourLimit").scrollIntoView?.({ block: "center" });
+      if (!$("authorization").hidden) $("authorization").scrollIntoView?.({ block: "center" });
     };
   $("settings").addEventListener("input", (event) => {
     if (event.target !== input("presets") && event.target !== input("source")) presetEdited();
@@ -1015,12 +1047,11 @@
     drawAuthorization();
   };
   $("waitChoice").onchange = resetConsent;
-  input("hourLimit").oninput = resetConsent;
   input("payConsent").onchange = (event) => {
     consentKey = "";
     if (event.isTrusted && input("payConsent").checked) {
       try {
-        consentKey = grantScope();
+        consentKey = grantScope(fromForm());
       } catch {
         input("payConsent").checked = false;
       }
@@ -1068,7 +1099,8 @@
       copyDraft = preset.plan.copy;
       modelEdits = countEdits = true;
     } else {
-      modelEdits = countEdits = copyDraft = false;
+      modelEdits = countEdits = false;
+      copyDraft = defaults.copy;
       fill(defaults);
       fillSettings(s.settings ?? defaults);
       updateSource(true);
@@ -1140,10 +1172,10 @@
     try {
       if (resumable(s.job)) return void await send("resume");
       if (!val("source")) throw new Error("请先选择已关机的源实例");
-      const b = s.bind, plan = fromForm(), permission = waitForStock(), hourLimit = mode === "once" ? limitCents() : void 0;
+      const b = s.bind, plan = fromForm(), permission = waitForStock();
       let authorization;
       if (mode === "once") {
-        if (!input("payConsent").checked || !consentKey || grantScope() !== consentKey)
+        if (!input("payConsent").checked || !consentKey || grantScope(plan) !== consentKey)
           throw new Error("请先核对本次授权范围");
         authorization = {
           scope: consentKey,
@@ -1153,17 +1185,15 @@
         };
       }
       resetConsent();
-      const started = await send("start", {
+      await send("start", {
         tab: b.tab,
         documentKey: b.page.documentKey,
         plan,
         mode,
         sourceId: val("source"),
         permission,
-        hourLimit,
         authorization
       });
-      if (started && hourLimit) input("hourLimit").value = "";
     } catch (e) {
       notice(e instanceof Error ? e.message : "请检查任务设置");
     } finally {
@@ -1202,7 +1232,7 @@
     }
   });
   on("authLink", () => {
-    const field = input(limitCents() ? "payConsent" : "hourLimit");
+    const field = input("payConsent");
     field.scrollIntoView?.({ block: "center" });
     field.focus();
   });

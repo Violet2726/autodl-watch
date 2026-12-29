@@ -72,11 +72,10 @@ function mock() {
         mode,
         plan,
         permission,
-        hourLimit: mode === 'once' ? 2000 : undefined,
         authorization:
           mode === 'once' && authorized
             ? {
-                scope: scope(list.account, source.id, plan, permission, 2000),
+                scope: scope(list.account, source.id, plan, permission),
                 issued: env.now,
                 platformAllowed: true,
                 acceptPlatformRate: true
@@ -239,12 +238,13 @@ test('登录失效或清单变化暂停，网络失败指数退避至上限', as
     assert.equal(env.notes.length, 1)
   }
 })
-test('二次核价上涨禁止备单，恢复后再检查', async () => {
+test('同机同配置变价经网页重新核对后，按新报价备单', async () => {
   const { env, start } = mock()
   env.fault = 'price'
   await start()
-  assert.equal(env.job!.phase, 'BACKOFF')
-  assert.equal(env.job!.picked, undefined)
+  assert.equal(env.job!.phase, 'READY')
+  assert.equal(env.job!.picked?.cents, 501)
+  assert.equal(env.notes.length, 1)
 })
 test('重试连续计数，无库存正常读表会清零，身份异常无需等到阈值', async () => {
   const { env, start, resume } = mock()
@@ -422,7 +422,7 @@ test('长间隔睡眠后的库存变化不提前刷新或选机，原截止时�
   await start('watch')
   const j = env.job!
   j.plan.interval = 60
-  j.next = j.nextRefresh = env.now + 60000
+  j.next = env.now + 60000
   env.clone.hosts[0].free = 2
   env.now += 30000
   await resume('change')
@@ -469,17 +469,16 @@ test('长间隔任务暂停超过快照期限，继续不能把旧页中的行�
   await start('watch')
   const j = env.job!
   j.plan.interval = 60
-  j.nextRefresh = j.last + 60000
+  j.next = j.last + 60000
   j.phase = 'PAUSED'
-  j.next = 0
   env.clone.hosts[0].free = 2
   env.now += 31000
   await resume('resume')
   assert.equal(env.job!.phase, 'MONITORING')
-  assert.equal(env.job!.next, j.nextRefresh)
+  assert.equal(env.job!.next, j.next)
   assert.equal(env.job!.last, j.last)
   assert.ok(!env.calls.includes('reload') && !env.calls.includes('select'))
-  env.now = j.nextRefresh
+  env.now = j.next
   await resume()
   assert.ok(env.calls.indexOf('reload') >= 0 && env.calls.indexOf('reload') < env.calls.indexOf('select'))
 })

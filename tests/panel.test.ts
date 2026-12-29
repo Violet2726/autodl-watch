@@ -71,27 +71,14 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
     assert.equal(node('version').textContent, 'v' + manifest.version)
     assert.equal(node('confirmOnce'), null)
     assert.equal(node('interval').value, '1')
-    assert.equal(node('cuda').value, '13.0')
+    assert.equal(node('cuda').value, '')
+    assert.equal(node('copy').checked, true)
     w.document.querySelector<HTMLButtonElement>('[data-mode=once]')!.click()
     assert.ok(node('consent').hidden && !node('waitChoice').hidden)
     assert.ok(!node('authorization').hidden)
-    const price = node('hourLimit')
-    assert.equal(price.value, '')
-    assert.ok(node('payConsent').disabled)
-    for (const v of ['0', '-1', '1.234', 'Infinity', '12e3', '8元', '1000000']) {
-      price.value = v
-      price.dispatchEvent(new w.Event('input'))
-      assert.ok(node('payConsent').disabled && node('start').disabled)
-    }
-    price.value = '6.40'
-    price.dispatchEvent(new w.Event('input'))
-    assert.match(node('limitHint').textContent!, /¥6.40.*不锁价/)
     assert.equal(node('payConsent').disabled, false)
-    node('payConsent').checked = true
-    price.value = '6.41'
-    price.dispatchEvent(new w.Event('input'))
-    assert.ok(!node('payConsent').checked && node('start').disabled)
-    assert.match(node('authorization').textContent!, /允许自动通过本单已识别的 GPU 兼容提示一次/)
+    assert.match(node('authorization').textContent!, /按开机时平台价计费至关机/)
+    assert.match(node('authorization').textContent!, /兼容提示/)
     assert.ok(node('untilStock').checked)
     assert.match(node('scope').textContent!, /持续等卡，最长 120 分钟/)
     assert.match(node('grantText').textContent!, /每 1 秒监测/)
@@ -142,7 +129,7 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
     await new Promise<void>((r) => setTimeout(r, 15))
     assert.equal(sent.length, 1)
     assert.equal((sent[0] as { input: { mode: string } }).input.mode, 'simulate')
-    assert.equal((sent[0] as { input: { hourLimit?: number } }).input.hourLimit, undefined)
+    assert.equal((sent[0] as { input: { plan: { copy: boolean } } }).input.plan.copy, true)
     onChange(
       {
         state: {
@@ -422,10 +409,9 @@ test('运行参数和核对结果独立显示，重新绑定和结束任务不�
       started: 10000,
       last: 10001,
       attempted: 10002,
-      hourLimit: 640,
       authorization: {
         task: 'task',
-        scope: scope(list.account, source.id, plan, false, 640),
+        scope: scope(list.account, source.id, plan, false),
         issued: 10000,
         acceptPlatformRate: true,
         platformAllowed: true
@@ -569,6 +555,7 @@ test('来源暂时不可见时保留同账号选择，拒绝未关机来源、�
   }
   const bind = (b?: State['bind']) =>
     changed({ state: { newValue: { ...state, revision: ++state.revision, bind: b } } }, 'local')
+  assert.equal(node('source').value, source.id)
   bind({ at: 2, tab: 1, page: { ...list, sources: [] } })
   assert.match(node('blocked').textContent!, /当前列表没有实例/)
   assert.ok(node('source').disabled && node('start').disabled)
@@ -806,4 +793,66 @@ test('短暂的空表会补读，页面切换使旧回执失效，退出侧栏�
   await tick(9000)
   assert.equal(calls.length, 7)
   assert.equal(callbacks.size, 0)
+})
+
+test('数据盘默认随系统盘复制。主动取消、页面接管、保存方案及重置各自按来源生效', async (t) => {
+  const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), { runScripts: 'outside-only' }).window
+  t.after(() => w.close())
+  const state: State = {
+    revision: 1,
+    logs: [],
+    presets: [{ name: '只要系统盘', plan: { ...plan, copy: false } }],
+    bind: { tab: 1, at: 10000, page: list }
+  }
+  let changed!: (event: object, area: string) => void
+  const sent: { op: string; input?: { plan: typeof plan } }[] = []
+  Object.assign(w, {
+    chrome: {
+      runtime: {
+        getManifest: () => manifest,
+        sendMessage: async (m: (typeof sent)[number]) => {
+          sent.push(m)
+          return { ok: true }
+        }
+      },
+      storage: {
+        local: { get: async () => ({ state: structuredClone(state) }) },
+        onChanged: { addListener: (f: typeof changed) => (changed = f) }
+      }
+    }
+  })
+  const node = (id: string) => w.document.getElementById(id) as HTMLInputElement
+  const show = (page: NonNullable<State['bind']>['page']) => {
+    state.bind = { tab: page.kind === 'list' ? 1 : 2, at: 10000, page }
+    changed({ state: { newValue: structuredClone(state) } }, 'local')
+  }
+  const preset = (name: string) => {
+    node('presets').value = name
+    node('presets').dispatchEvent(new w.Event('change', { bubbles: true }))
+  }
+  w.eval(readFileSync('dist/panel.js', 'utf8'))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.ok(node('copy').checked)
+  node('copy').click()
+  assert.ok(!node('copy').checked)
+  show({ ...clone, copy: true })
+  assert.ok(node('copy').checked && node('copy').disabled)
+  assert.match(node('diskHint').textContent!, /含数据盘/)
+  show(list)
+  assert.ok(!node('copy').checked && !node('copy').disabled)
+  node('start').click()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(sent.at(-1)?.input?.plan.copy, false)
+  preset('只要系统盘')
+  assert.ok(!node('copy').checked)
+  preset('')
+  assert.ok(node('copy').checked)
+  show({ ...clone, copy: false })
+  assert.match(node('diskHint').textContent!, /仅系统盘/)
+  node('copy').checked = true
+  node('start').click()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(sent.at(-1)?.input?.plan.copy, false)
+  show(list)
+  assert.ok(node('copy').checked)
 })

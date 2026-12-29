@@ -4,7 +4,9 @@
 
 **[下载 Edge 扩展](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-edge.zip)**　[下载源码](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-source.zip)　[使用指南](docs/user-guide.md)　[测试报告](docs/test-report.md)
 
-v1.1.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
+v1.2.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
+
+上方下载链接指向仓库 `main`。完整仓库的 `release/` 存放发行包，`dist/` 可直接加载。仅下载源码 ZIP 时需先构建。
 
 ## 适合谁
 
@@ -15,10 +17,10 @@ v1.1.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 1. 解压 **`AutoDL-Watch-edge.zip`** 到固定目录。如果上方下载链接打不开，进入仓库的 [release 目录](https://github.com/Violet2726/autodl-watch/tree/main/release)，点同名文件，再点下载图标。
 2. 在 Edge 地址栏输入 `edge://extensions`，开启「开发人员模式」，点「加载解压缩的扩展」，选择直接包含 `manifest.json` 和 `worker.js` 的目录。
 3. 登录 AutoDL，打开[容器实例](https://www.autodl.com/console/instance/list)。安装前已打开的页面请刷新。在工具栏的「扩展」里点 **AutoDL Watch**。
-4. 选择已关机的源实例，核对完整 ID。系统盘用作模板。若数据集在数据盘，勾选「同时复制数据盘」。设置型号与卡数，点「开始模拟（仅一轮）」。
+4. 选择已关机的源实例，核对完整 ID。默认克隆系统盘和数据盘，只需要系统盘时取消「同时复制数据盘」。选好 GPU 型号与卡数，点「开始模拟（仅一轮）」。
 5. 打开「主机」查看逐行匹配结果。若已经在克隆页，侧栏会自动读取，来源、地区和磁盘复制选项随网页确定。
 
-<img src="docs/preview.png" width="760" alt="AutoDL Watch 侧栏。左侧多选 RTX 5090 和 4090，右侧显示空闲不足、符合条件和 CUDA 版本不符的主机。">
+<img src="docs/preview.png" width="760" alt="AutoDL Watch 侧栏。左侧多选 RTX 5090 和 4090，右侧显示主机库存、单卡报价及不同驱动能力的候选主机。">
 
 *使用隔离 Edge 渲染本版侧栏，实例、库存和报价均为本机测试数据。*
 
@@ -28,9 +30,9 @@ v1.1.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 | --- | --- | --- |
 | 模拟检查（默认） | 一轮结束 | 选机并核价，不提交 |
 | 监控提醒 | 在设定时限内继续等待 | 停止刷新，尝试发送桌面通知和提示音，由本人决定是否创建 |
-| 单次抢卡（付费） | 默认持续等待，可选只查一轮 | 网页整机报价在本次授权上限内时，最多尝试创建并开机 1 台 |
+| 单次抢卡（付费） | 默认持续等待，可选只查一轮 | 授权后按平台价最多尝试创建并开机 1 台 |
 
-扩展只读网页已加载的主机行，按网页顺序选第一台合格主机。多种型号满足其一即可，卡数须在同一台主机上满足。默认最低 CUDA 为 13.0，13.2 符合。网页标注的是驱动支持能力，镜像兼容性请自行核对。
+扩展只读网页已加载的主机行，按网页顺序选第一台合格主机。多种型号满足其一即可，卡数须在同一台主机上满足。默认不指定最低 CUDA 或驱动版本，有镜像要求时再展开「更多筛选」。网页 CUDA 表示驱动支持能力，不能证明镜像内安装的版本。
 
 > [!IMPORTANT]
 > 请先核实 [AutoDL 服务协议](https://www.autodl.com/docs/agreements/) 及操作许可，确认平台允许监测、所选频率或自动下单后再启用相应操作。扩展不提供平台授权，也不能保证有卡。持续等卡需保留 Edge、实例列表和克隆页，电脑休眠或浏览器关闭时无法监测。
@@ -38,9 +40,10 @@ v1.1.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 ## 费用和订单
 
 > [!WARNING]
-> **单次抢卡须填写整机每小时报价上限。** 扩展只能核对当时的网页报价，无法锁定开机价或限制账单总额。按开机时平台价计费，停止扩展不会关机。用完请到官网关机并核对[计费规则](https://www.autodl.com/docs/price/)。
+> **单次抢卡按开机时平台价计费至关机。** 报价可能变化，扩展不能锁价。停止监控、关闭浏览器和达到时限都不会关机。用完请到官网关机并核对[计费规则](https://www.autodl.com/docs/price/)。
 
-- 上限按整机计算，单卡现价乘卡数不得超过上限，且须与页面配置费用一致。日费必须为零，不允许扩容。提交时请让选机页保持前台。
+- 按网页顺序选机。创建前核实单卡现价乘卡数与整机配置费完全一致，日费为零。变价会重新核对。请让选机页保持前台。
+- 复制数据盘时会读取源实例「查看详情」中的配置容量，只选免费数据盘能容纳该容量的目标。不自动扩容或开启稀疏文件优化。数据盘复制进度需在官网单独核实。
 - 仅自动通过一次[已识别的 GPU 兼容提示](docs/research.md#创建确认与结果)。费用弹窗和未知提示请在官网核对。点击创建本身就可能产生费用。
 - 结果不明时保留记录，阻止本安装再次付费。请先[核对官网订单和新实例](docs/user-guide.md#核对结果)。创建、可用和复制完成需分别确认。重要数据请独立备份。
 - **更新前先核完订单，停止监控。** 在原目录更新文件，在扩展页点「重新加载」，再刷新 AutoDL 页面。不要清除数据、卸载或用其他副本重复尝试。
@@ -63,6 +66,6 @@ v1.1.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 
 `main` 和拉取请求的 Windows 检查还会运行依赖审计，并核对 `dist/` 和 `release/` 与当前提交是否一致。[发行复核](docs/maintenance.md#发行复核)
 
-[架构](docs/architecture.md) · [网页适配](docs/research.md) · [维护指南](docs/maintenance.md#网页适配)
+[质量审计](docs/audit.md) · [架构](docs/architecture.md) · [网页适配](docs/research.md) · [维护指南](docs/maintenance.md#网页适配)
 
 Copyright © 2026 Violet2726，按 [MIT 许可证](LICENSE) 分发。[GitHub 标志](https://brand.github.com/foundations/logo) 属于 GitHub, Inc.，仅用于链接项目仓库。各平台名称及标志归各自权利人所有。

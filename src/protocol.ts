@@ -15,8 +15,7 @@ import {
   type Source,
   type Catalog
 } from './domain'
-import { checkLimit, presets, reasons, runSettings, sameOffer, validModel, validate } from './filters'
-import { assertAuthorized } from './authorization'
+import { hourly, presets, reasons, runSettings, sameOffer, validModel, validate } from './filters'
 import type { Start } from './workflow'
 
 export function object(v: unknown): v is Record<string, unknown> {
@@ -38,6 +37,7 @@ function source(v: unknown): v is Source {
     text(v.name, 256) &&
     nonempty(v.status) &&
     machine(v.machine) &&
+    (v.diskGB === undefined || int(v.diskGB, 1)) &&
     validModel(v.gpu) &&
     int(v.count, 1, 64) &&
     nonempty(v.region, 32)
@@ -105,54 +105,57 @@ export function page(v: unknown): v is Page {
     v.hosts.filter((h) => h.selected).length <= 1
   )
 }
+// 任务记录以这些字段为准。授权凭据原样留作订单证据，不从它反推任务参数。
 function jobFields(v: unknown): v is Job {
-  if (
-    !object(v) ||
-    !nonempty(v.id) ||
-    !text(v.phase) ||
-    !Object.hasOwn(phases, v.phase) ||
-    (v.mode !== 'simulate' && v.mode !== 'watch' && v.mode !== 'once') ||
-    !source(v.source) ||
-    v.source.id !== v.sourceId ||
-    !account(v.account) ||
-    !int(v.tab, -1) ||
-    !int(v.listTab, -1) ||
-    !int(v.started, 1) ||
-    !int(v.until, v.started + 1) ||
-    !nonempty(v.reason, 512) ||
-    !text(v.lastError, 256) ||
-    (v.ended !== undefined && !int(v.ended, 1)) ||
-    (v.sourceCheckedAt !== undefined && !int(v.sourceCheckedAt, 1)) ||
-    (v.nextRefresh !== undefined && !int(v.nextRefresh, 1)) ||
-    !int(v.last) ||
-    !int(v.next) ||
-    !int(v.checks) ||
-    !int(v.errors, 0, 100) ||
-    typeof v.waitForStock !== 'boolean' ||
-    !Array.isArray(v.baseline) ||
-    v.baseline.length > 2000 ||
-    !v.baseline.includes(v.sourceId) ||
-    !v.baseline.every(id) ||
-    new Set(v.baseline).size !== v.baseline.length ||
-    typeof v.baselineComplete !== 'boolean' ||
-    !rows(v.hosts, host) ||
-    (v.picked !== undefined && !host(v.picked)) ||
-    (v.attempted !== undefined && !int(v.attempted, v.started, v.until - 1)) ||
-    (v.result !== undefined &&
-      (!object(v.result) ||
-        !nonempty(v.result.status) ||
-        (v.result.id !== undefined && (!id(v.result.id) || v.baseline.includes(v.result.id))))) ||
-    (v.authorization !== undefined &&
-      (!object(v.authorization) ||
-        !nonempty(v.authorization.scope, 2048) ||
-        v.authorization.task !== v.id ||
-        !int(v.authorization.issued, 1, v.started) ||
-        v.authorization.platformAllowed !== true ||
-        v.authorization.acceptPlatformRate !== true))
-  )
-    return false
-  validate(v.plan)
-  if (v.hourLimit !== undefined) checkLimit(v.hourLimit)
+  if (!object(v) || !int(v.started, 1) || !int(v.until, v.started + 1) || !Array.isArray(v.baseline)) return false
+  const a = v.authorization,
+    result = v.result
+  const fields = {
+    id: nonempty(v.id),
+    phase: text(v.phase) && Object.hasOwn(phases, v.phase),
+    mode: v.mode === 'simulate' || v.mode === 'watch' || v.mode === 'once',
+    source: source(v.source) && v.source.id === v.sourceId,
+    sourceId: id(v.sourceId),
+    account: account(v.account),
+    plan: !!validate(v.plan),
+    tab: int(v.tab, -1),
+    listTab: int(v.listTab, -1),
+    started: int(v.started, 1),
+    until: int(v.until, v.started + 1),
+    ended: v.ended === undefined || int(v.ended, 1),
+    next: int(v.next),
+    last: int(v.last),
+    sourceCheckedAt: v.sourceCheckedAt === undefined || int(v.sourceCheckedAt, 1),
+    checks: int(v.checks),
+    errors: int(v.errors, 0, 100),
+    lastError: text(v.lastError, 256),
+    reason: nonempty(v.reason, 512),
+    waitForStock: typeof v.waitForStock === 'boolean',
+    baseline:
+      v.baseline.length <= 2000 &&
+      v.baseline.includes(v.sourceId) &&
+      v.baseline.every(id) &&
+      new Set(v.baseline).size === v.baseline.length,
+    baselineComplete: typeof v.baselineComplete === 'boolean',
+    hosts: rows(v.hosts, host),
+    picked: v.picked === undefined || host(v.picked),
+    attempted: v.attempted === undefined || int(v.attempted, v.started, v.until - 1),
+    result:
+      result === undefined ||
+      (object(result) &&
+        nonempty(result.status) &&
+        (result.id === undefined || (id(result.id) && !v.baseline.includes(result.id)))),
+    authorization:
+      a === undefined ||
+      (object(a) &&
+        nonempty(a.scope, 2048) &&
+        a.task === v.id &&
+        int(a.issued, 1, v.started) &&
+        a.platformAllowed === true &&
+        a.acceptPlatformRate === true)
+  } satisfies Record<keyof Job, boolean>
+  if (!Object.values(fields).every(Boolean)) return false
+  for (const key of Object.keys(v)) if (!Object.hasOwn(fields, key)) delete v[key]
   return true
 }
 function storedJob(j: unknown): j is Job {
@@ -168,22 +171,24 @@ function storedJob(j: unknown): j is Job {
     (j.checks === 0) !== (j.last === 0) ||
     (j.last && j.last < j.started) ||
     (!j.last && j.hosts.length) ||
-    (j.next && (!continuous(j) || !['MONITORING', 'BACKOFF'].includes(phase))) ||
+    (j.next && (!continuous(j) || !['MONITORING', 'BACKOFF', 'PAUSED', 'LOGIN_REQUIRED'].includes(phase))) ||
     (phase === 'BACKOFF' && (!j.next || !j.errors)) ||
     (j.ended === undefined) !== locked(j) ||
     transaction !== (attempted !== undefined) ||
     (transaction && (!paid || !picked)) ||
     recorded !== !!j.result ||
     (recorded && (!picked || mode === 'simulate' || (!paid && !j.result?.id))) ||
-    (!paid && (authorization || j.waitForStock || j.hourLimit !== undefined)) ||
-    (paid && (!j.baselineComplete || !authorization)) ||
+    (!paid && (authorization || j.waitForStock)) ||
+    (paid &&
+      (!j.baselineComplete ||
+        !authorization ||
+        j.until !== authorization.issued + plan.minutes * 60000 ||
+        j.started - authorization.issued > 30000)) ||
     j.hosts.filter((x) => x.selected).length > 1 ||
     !j.hosts.every((h) => h.billing === plan.billing && h.region === plan.region && plan.models.includes(h.gpu))
   )
     return false
-  // 已尝试的订单只提供核对证据，永远不能从存档恢复创建权限。
-  if (paid && (j.hourLimit !== undefined || (!transaction && phase !== 'READY' && phase !== 'STOPPED')))
-    assertAuthorized(j, j.started)
+  // 存档是核对证据。可执行授权仅由工作流在启动、恢复与提交时核实。
   if (picked) {
     const row = j.hosts.find((h) => h.selected)
     if (
@@ -196,7 +201,7 @@ function storedJob(j: unknown): j is Job {
       !j.checks
     )
       return false
-    if (j.hourLimit !== undefined && reasons(picked, plan, attempted ?? picked.at, j.hourLimit).length)
+    if (hourly(picked, plan.count) === null || reasons(picked, plan, attempted ?? picked.at, source.diskGB).length)
       return false
   }
   return !attempted || attempted >= j.last
@@ -264,21 +269,23 @@ export function reply(v: unknown): v is Reply {
 export function command(v: unknown): asserts v is Command {
   const error = '网页指令不完整，已拒绝'
   check(object(v), error)
-  if (v.op === 'scan' || v.op === 'scanReady') return
+  if (v.op === 'scan') {
+    check(v.diskFor === undefined || id(v.diskFor), error)
+    return
+  }
+  if (v.op === 'scanReady') return
   check(account(v.account) && id(v.sourceId) && int(v.until, 1) && v.plan, error)
   validate(v.plan)
-  if (v.hourLimit !== undefined) checkLimit(v.hourLimit)
-  if (v.op === 'enter' || v.op === 'configure' || v.op === 'inspect' || v.op === 'reloadCheck') return
+  if (v.op === 'configure') {
+    check(v.diskGB === undefined || int(v.diskGB, 1), error)
+    return
+  }
+  if (v.op === 'enter' || v.op === 'inspect' || v.op === 'reloadCheck') return
   check(
     nonempty(v.documentKey, 64) &&
       host(v.expected) &&
-      ((v.op === 'select' &&
-        (v.taskId === undefined ? v.hourLimit === undefined : nonempty(v.taskId) && v.hourLimit !== undefined)) ||
-        (v.op === 'confirmOnce' &&
-          nonempty(v.taskId) &&
-          v.hourLimit !== undefined &&
-          v.expected.selected &&
-          v.prompt === CREATE_PROMPT)),
+      ((v.op === 'select' && (v.taskId === undefined || nonempty(v.taskId))) ||
+        (v.op === 'confirmOnce' && nonempty(v.taskId) && v.expected.selected && v.prompt === CREATE_PROMPT)),
     error
   )
 }
@@ -296,7 +303,6 @@ export function startRequest(v: unknown): asserts v is Start & { tab: number; do
   validate(v.plan)
   const a = v.authorization
   if (v.mode === 'once') {
-    checkLimit(v.hourLimit)
     check(
       object(a) &&
         a.platformAllowed === true &&
@@ -306,5 +312,5 @@ export function startRequest(v: unknown): asserts v is Start & { tab: number; do
       '请确认本次付费授权',
       '权限'
     )
-  } else check(a === undefined && v.hourLimit === undefined, '非付费任务不能携带创建授权', '权限')
+  } else check(a === undefined, '非付费任务不能携带创建授权', '权限')
 }

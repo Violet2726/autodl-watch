@@ -17,7 +17,7 @@ const target = 'testtarget-87654321'
 const rowCount = Number(process.argv[5] || 10)
 assert.ok(Number.isInteger(rowCount) && rowCount > 0 && rowCount <= 2000)
 const orderPlan = { ...plan, models: ['RTX 4090'] }
-const scopeKey = scope(createHash('sha256').update('fixture').digest('hex'), source.id, orderPlan, false, 640)
+const scopeKey = scope(createHash('sha256').update('fixture').digest('hex'), source.id, orderPlan, false)
 const rounds = recovery ? 0 : Number(process.argv[3] || 7)
 assert.ok(recovery || (Number.isInteger(rounds) && rounds >= 3 && rounds <= 1000))
 const edge = ['ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA']
@@ -34,8 +34,8 @@ const id = createHash('sha256')
 const shell =
   '<!doctype html><meta charset="utf-8"><style>body,td{white-space:pre-line}label,span{display:inline-block}</style><body>'
 
-// 第一种型号默认选中。每次切换后，异步返回十行主机。加载途中的库存不算最终结果。
-function website(round, last, prompt, rowCount) {
+// 第一种型号默认选中。每次切换后异步返回主机，加载途中的库存不算最终结果。
+function website(round, last, prompt, rowCount, stall) {
   const table = document.querySelector('.machine-table')
   const row = table.querySelector('tbody tr')
   const controls = document.querySelectorAll('.filter-item input[type=checkbox]')
@@ -48,6 +48,11 @@ function website(round, last, prompt, rowCount) {
   row.querySelector('input').onchange = () => {
     row.querySelector('label').setAttribute('aria-checked', 'true')
     mark('selected')
+    // 先变单卡价，整机费用稍后更新，核价期间不得点击创建。
+    if (prompt) {
+      row.querySelector('.price span').textContent = '￥3.10'
+      setTimeout(() => (document.querySelector('.sum .num').textContent = '6.20'), 180)
+    }
   }
   for (let i = 1; i < rowCount; i++) {
     const copy = row.cloneNode(true)
@@ -61,6 +66,7 @@ function website(round, last, prompt, rowCount) {
       mask.style.cssText = 'width:35px;height:20px'
       mask.className = 'el-loading-mask'
       table.append(mask)
+      if (stall) return mark('stalled')
       setTimeout(() => {
         if (!controls[0].checked) {
           for (const r of table.querySelectorAll('tbody tr')) r.cells[2].textContent = 'RTX 4090\n24GB'
@@ -92,7 +98,8 @@ function website(round, last, prompt, rowCount) {
   )
   const create = document.querySelector('.operation button')
   create.onclick = () => {
-    if (!prompt || round !== last) return mark('unexpected')
+    if (!prompt || round !== last || document.querySelector('.sum .num').textContent !== '6.20')
+      return mark('unexpected')
     mark('create')
     create.disabled = true
     create.classList.add('is-loading')
@@ -105,6 +112,10 @@ function website(round, last, prompt, rowCount) {
 }
 // 列表入口只做无库存的模拟与暂停检查，不能触发交易夹具。
 function sourceMenu(sourceId) {
+  const details = document.querySelector('button[ariadescribedby]')
+  const popup = document.getElementById(details.getAttribute('ariadescribedby'))
+  details.onmouseenter = () => (popup.hidden = false)
+  details.onmouseleave = () => (popup.hidden = true)
   const menu = document.getElementById('dropdown-menu-1')
   const dialog = document.querySelector('.copy-dialog')
   document.querySelector('.el-dropdown').onmouseenter = () => (menu.hidden = false)
@@ -114,7 +125,7 @@ function sourceMenu(sourceId) {
   }
   dialog.querySelector('button:last-child').onclick = () => {
     if (dialog.querySelector('label input:not(:disabled)').checked)
-      location.assign('/cloneInstance?id=' + sourceId + '&copy_data_disk=1&expand_size=0')
+      location.assign('/cloneInstance?id=' + sourceId + '&copy_data_disk=1&expand_size=0&ft_sparse=')
   }
 }
 async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target, recovery) {
@@ -161,7 +172,7 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
       if (id === list.id && change.frozen) freezes++
     })
     const tab = await chrome.tabs.create({
-      url: site + '/cloneInstance?id=' + sourceId + '&copy_data_disk=&expand_size=0',
+      url: site + '/cloneInstance?id=' + sourceId + '&copy_data_disk=1&expand_size=0&ft_sparse=',
       active: true
     })
     const end = Date.now() + timeout
@@ -257,6 +268,42 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
         .job
       if (resumed.id !== last.id || resumed.errors || resumed.attempted) throw Error('恢复后任务异常')
       await stop()
+      // 保留一次真实加载超时的遮罩，等待文档自然过期；由模拟任务的继续操作恢复。
+      const oldKey = (await state()).bind.page.documentKey
+      await network('stall')
+      await chrome.tabs.reload(tab.id)
+      const stale = (
+        await until(
+          (s) => s.bind?.tab === tab.id && s.bind.page.documentKey !== oldKey && s.bind.page.hosts?.length,
+          '未进入延迟加载页面'
+        )
+      ).bind.page
+      document.querySelector('[data-mode=simulate]').click()
+      set('models', model)
+      await until(() => !start.disabled, '模拟检查不可用')
+      start.click()
+      const interrupted = (
+        await until(
+          (s) => s.job?.phase === 'PAUSED' && s.job.mode === 'simulate' && !start.disabled,
+          '未捕获模拟读表超时'
+        )
+      ).job
+      if (interrupted.checks || interrupted.attempted || !interrupted.reason.includes('超时'))
+        throw Error(interrupted.reason)
+      await pause(Math.max(0, stale.documentAt + 26000 - Date.now()))
+      start.click()
+      const single = await until(
+        (s) => s.job?.id === interrupted.id && s.job.phase === 'READY' && s.bind?.tab === tab.id,
+        '单轮未能更换过期文档'
+      )
+      if (
+        single.bind.page.documentKey === stale.documentKey ||
+        single.job.checks !== 1 ||
+        single.job.attempted ||
+        single.job.picked ||
+        single.job.errors
+      )
+        throw Error('单轮恢复结果异常')
       const test = await send('test')
       const notifications = Object.keys(await chrome.notifications.getAll()).length
       if (
@@ -277,6 +324,7 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
         network: broken.phase,
         replaced,
         resumed: resumed.checks,
+        single: [interrupted.phase, single.job.phase, single.job.checks],
         notifications,
         cleanup: true
       })
@@ -308,6 +356,8 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
         listReplacements
       }
       if (orderPlan && j.phase === 'READY') {
+        if (j.picked?.cents !== 310 || j.source.diskGB !== 20 || !j.plan.copy)
+          throw Error('监控命中未核实新报价或源数据盘')
         // 只在回环测试副本中发送本地夹具的授权消息，不模拟真实用户勾选。
         let bound
         do {
@@ -326,7 +376,6 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
             permission: false,
             mode: 'once',
             plan: orderPlan,
-            hourLimit: 640,
             authorization: {
               scope: scopeKey,
               issued: Date.now(),
@@ -338,7 +387,8 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
         const launched = await send('start', request)
         if (!launched.ok) throw Error(launched.message)
         const lock = (await state()).job
-        if (lock.phase !== 'VERIFYING') throw Error(lock.phase + ' ' + lock.reason)
+        if (lock.phase !== 'VERIFYING' || lock.picked?.cents !== 310 || !lock.plan.copy)
+          throw Error(lock.phase + ' ' + lock.reason)
         if ((await send('start', request)).ok) throw Error('重复授权未被拒绝')
         await pause(300)
         await chrome.tabs.update(list.id, { active: true })
@@ -358,7 +408,7 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
         set('source', sourceId)
         set('models', 'TEST GPU')
         set('interval', '60')
-        if (!document.getElementById('copy').checked) click('copy')
+        if (!document.getElementById('copy').checked) throw Error('默认未选择复制数据盘')
         await until(() => !start.disabled, '无法从实例列表模拟')
         start.click()
         const after = await until(
@@ -415,6 +465,7 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
 let round = 0,
   hold
 let disconnected = false,
+  stall = false,
   listLoads = 0
 const events = []
 const server = createServer((req, res) => {
@@ -422,6 +473,7 @@ const server = createServer((req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   if (recovery && u.pathname.startsWith('/network/')) {
     disconnected = u.pathname === '/network/down'
+    stall = u.pathname === '/network/stall'
     return res.end()
   }
   if (disconnected && u.pathname === '/cloneInstance') return req.socket.destroy()
@@ -460,6 +512,7 @@ const server = createServer((req, res) => {
         '<ul hidden class="el-dropdown-menu" id="dropdown-menu-1"><li aria-disabled="false"><span>克隆实例</span></li></ul>' +
         '<div class="copy-dialog" role="dialog" hidden><div class="el-dialog__title">克隆实例</div>克隆后源实例不受影响' +
         '<label><input type="checkbox" checked disabled>系统盘</label><label><input type="checkbox">数据盘</label>' +
+        '<div class="content">优化稀疏文件拷贝：<div class="el-switch" role="switch" aria-checked="false"><input type="checkbox"></div></div>' +
         '<div class="el-dialog__footer">今天剩余克隆次数：1次<button type="button">取消</button><button type="button">继续</button></div></div>' +
         '<script>(' +
         sourceMenu +
@@ -473,13 +526,15 @@ const server = createServer((req, res) => {
       .replace('value="TEST Plus" checked', 'value="TEST Plus"')
       .replaceAll('TEST Plus', orderPlan.models[0])
       .replace('2 / 4', '0 / 4')
-    if (u.searchParams.get('copy_data_disk') === '1')
+    if (order && events.some((e) => e.key === 'continue') && u.searchParams.get('copy_data_disk') === '1')
       return res.end(
         shell +
           rows.replace('2 / 4', '0 / 4') +
           '<script>document.querySelector(".operation button").onclick=()=>new Image().src="/log?key=unexpected"</script>'
       )
     round++
+    const delayTable = stall
+    stall = false
     if (rounds >= 100 && round % 100 === 0) console.log('本机加载选机页', round, '次，实例列表', listLoads, '次')
     return res.end(
       shell +
@@ -494,6 +549,8 @@ const server = createServer((req, res) => {
         JSON.stringify(order ? adaMarkup : null) +
         ',' +
         rowCount +
+        ',' +
+        JSON.stringify(delayTable) +
         ')</script>' +
         (round > 1 && round % 2 === 0 ? '<img src="/slow">' : '')
     )
@@ -504,7 +561,7 @@ const server = createServer((req, res) => {
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 const site = 'http://127.0.0.1:' + server.address().port
-const timeout = recovery ? 165000 : rounds * 4200 + (order ? 45000 : 14000)
+const timeout = recovery ? 210000 : rounds * 4200 + (order ? 45000 : 14000)
 try {
   cpSync(dist, dir, { recursive: true })
   const read = (f) => readFileSync(join(dir, f), 'utf8')
@@ -582,6 +639,8 @@ try {
   assert.ok(raw?.startsWith('{'), raw || '未取得测试结果')
   const r = JSON.parse(raw)
   if (recovery) {
+    assert.equal(events.filter((e) => e.key === 'stalled').length, 1)
+    assert.deepEqual(r.single, ['PAUSED', 'READY', 1])
     assert.ok(r.cleanup && !events.some((e) => ['create', 'continue', 'unexpected'].includes(e.key)))
     console.log(JSON.stringify({ version: man.version, ...r }))
   } else {

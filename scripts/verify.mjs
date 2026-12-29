@@ -70,6 +70,7 @@ assert.deepEqual(
 assert.ok(manifest.content_security_policy.extension_pages.includes("connect-src 'none'"))
 for (const file of [
   'docs/architecture.md',
+  'docs/audit.md',
   'docs/maintenance.md',
   'docs/research.md',
   'docs/test-report.md',

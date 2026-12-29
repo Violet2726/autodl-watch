@@ -22,9 +22,9 @@
     count: 1,
     region: "",
     billing: "按量计费",
-    copy: false,
+    copy: true,
     minExpand: 0,
-    cuda: "13.0",
+    cuda: "",
     driver: "",
     interval: 1,
     minutes: 120,
@@ -84,15 +84,15 @@
     return { interval, minutes, failures };
   }
   function money(raw) {
-    const m = /^(\d{1,6})(?:\.(\d{1,2}))?$/.exec(raw.trim());
-    return m ? Number(m[1]) * 100 + Number((m[2] ?? "").padEnd(2, "0")) : null;
+    const m = /^(\d+)(?:\.(\d{1,2}))?$/.exec(raw.trim());
+    if (!m) return null;
+    const cents = Number(m[1] + (m[2] ?? "").padEnd(2, "0"));
+    return Number.isSafeInteger(cents) ? cents : null;
   }
-  function checkLimit(cents) {
-    check(
-      typeof cents === "number" && Number.isSafeInteger(cents) && cents > 0 && cents <= 99999999,
-      "请填写整机每小时报价上限，范围 0.01 至 999999.99 元",
-      "费用"
-    );
+  function hourly(h, count) {
+    if (h.cents === null || !Number.isSafeInteger(h.cents) || h.cents <= 0) return null;
+    const total = h.cents * count;
+    return Number.isSafeInteger(total) && total > 0 ? total : null;
   }
   var validModel = (x) => typeof x === "string" && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>,，、]/u.test(x);
   function validate(input) {
@@ -130,7 +130,7 @@
     return true;
   }
   var FRESH = 25e3;
-  function reasons(h, p, now, hourLimit) {
+  function reasons(h, p, now, sourceDiskGB) {
     const r = [];
     if (!Number.isSafeInteger(h.at) || h.at <= 0 || now < h.at || now - h.at > FRESH) r.push("快照已过期");
     if (!p.models.includes(h.gpu)) r.push("型号不符");
@@ -140,8 +140,8 @@
       r.push("库存无效");
     else if (h.free < p.count) r.push("空闲不足");
     if (!h.enabled) r.push("页面不可选");
-    if (!h.cents || h.cents > 99999999 || !Number.isSafeInteger(h.cents) || h.cents < 0) r.push("单价或单位未知");
-    else if (hourLimit !== void 0 && h.cents * p.count > hourLimit) r.push("超过整机报价上限");
+    if (p.copy && sourceDiskGB !== void 0 && h.disk !== null && h.disk < sourceDiskGB)
+      r.push("免费盘小于源数据盘 " + sourceDiskGB + " GB");
     if (h.vram === null || !Number.isFinite(h.vram) || h.vram <= 0) r.push("显存未知");
     if (!h.cpuModel.trim() || /^[-—]+$|^未知$/.test(h.cpuModel)) r.push("CPU 型号未知");
     for (const [v, name, min] of [
@@ -160,32 +160,30 @@
     if (!/^[A-Za-z0-9-]+机$/.test(h.id)) r.push("主机编号未知");
     return r;
   }
-  function sameOffer(a, b) {
-    return a.id === b.id && a.gpu === b.gpu && a.cents === b.cents && a.region === b.region && a.billing === b.billing && a.vram === b.vram && a.cpu === b.cpu && a.cpuModel === b.cpuModel && a.memory === b.memory && a.disk === b.disk && a.expand === b.expand && a.driver === b.driver && a.cuda === b.cuda && a.total === b.total;
+  function sameMachine(a, b) {
+    return a.id === b.id && a.gpu === b.gpu && a.region === b.region && a.billing === b.billing && a.vram === b.vram && a.cpu === b.cpu && a.cpuModel === b.cpuModel && a.memory === b.memory && a.disk === b.disk && a.expand === b.expand && a.driver === b.driver && a.cuda === b.cuda && a.total === b.total;
   }
-  function verifyQuote(h, p, now, q, hourLimit) {
-    if (hourLimit !== void 0) {
-      checkLimit(hourLimit);
-      check(q.hour !== null && q.hour <= hourLimit, "整机报价未知或超过本次授权上限，未继续", "费用");
-    }
-    check(!reasons(h, p, now, hourLimit).length && h.selected, "主机已变化，请重新核对", "库存");
-    check(h.cents !== null && q.hour === h.cents * p.count && q.day === 0, "整机报价不符、缺失或有额外日费", "费用");
+  var sameOffer = (a, b) => sameMachine(a, b) && a.cents === b.cents;
+  function verifyQuote(h, p, now, q) {
+    check(!reasons(h, p, now).length && h.selected, "主机已变化，请重新核对", "库存");
+    check(q.day === 0, "日费非零或无法核实，请核对磁盘及其他费用", "费用");
+    check(q.hour !== null && hourly(h, p.count) !== null, "当前价格或计费单位不明确，请核对网页", "费用");
+    check(q.hour === hourly(h, p.count), "单卡现价和整机报价尚未同步，请重新核价", "费用");
     check(
       h.cpu !== null && h.memory !== null && q.gpu === h.gpu + " * " + p.count + "卡" && q.cpu === h.cpu * p.count + "核心" && q.memory === h.memory * p.count + "GB",
       "实例规格与主机行不符",
       "库存"
     );
     check(
-      (q.extra === "" || q.extra === "0") && (q.disk === "免费" + h.disk + "GB" || q.disk === "免费" + h.disk + "GB SSD"),
+      q.disk === "免费" + h.disk + "GB" || q.disk === "免费" + h.disk + "GB SSD",
       "未确认免费数据盘，禁止付费扩容",
       "费用"
     );
   }
 
   // src/authorization.ts
-  function scope(account3, sourceId, p, wait, hourLimit) {
+  function scope(account3, sourceId, p, wait) {
     validate(p);
-    checkLimit(hourLimit);
     check(account3 && instancePattern.test(sourceId), "请先选择来源并核对完整 ID", "身份");
     return JSON.stringify([
       CREATE_PROMPT,
@@ -205,7 +203,6 @@
       p.failures,
       wait,
       1,
-      hourLimit,
       "开机时平台价",
       0
     ]);
@@ -227,13 +224,20 @@
   function command(v) {
     const error = "网页指令不完整，已拒绝";
     check(object(v), error);
-    if (v.op === "scan" || v.op === "scanReady") return;
+    if (v.op === "scan") {
+      check(v.diskFor === void 0 || id(v.diskFor), error);
+      return;
+    }
+    if (v.op === "scanReady") return;
     check(account(v.account) && id(v.sourceId) && int(v.until, 1) && v.plan, error);
     validate(v.plan);
-    if (v.hourLimit !== void 0) checkLimit(v.hourLimit);
-    if (v.op === "enter" || v.op === "configure" || v.op === "inspect" || v.op === "reloadCheck") return;
+    if (v.op === "configure") {
+      check(v.diskGB === void 0 || int(v.diskGB, 1), error);
+      return;
+    }
+    if (v.op === "enter" || v.op === "inspect" || v.op === "reloadCheck") return;
     check(
-      nonempty(v.documentKey, 64) && host(v.expected) && (v.op === "select" && (v.taskId === void 0 ? v.hourLimit === void 0 : nonempty(v.taskId) && v.hourLimit !== void 0) || v.op === "confirmOnce" && nonempty(v.taskId) && v.hourLimit !== void 0 && v.expected.selected && v.prompt === CREATE_PROMPT),
+      nonempty(v.documentKey, 64) && host(v.expected) && (v.op === "select" && (v.taskId === void 0 || nonempty(v.taskId)) || v.op === "confirmOnce" && nonempty(v.taskId) && v.expected.selected && v.prompt === CREATE_PROMPT),
       error
     );
   }
@@ -351,7 +355,7 @@
         gpu: gpu[1],
         count: Number(gpu[2])
       };
-      return { source, actions };
+      return { source, actions, spec };
     });
     check(new Set(result.map((x) => x.source.id)).size === rows.length, "实例 ID 重复");
     return result;
@@ -370,8 +374,8 @@
       (t) => t.querySelector("tbody") && rowsConsistent(t.querySelectorAll("tbody > tr").length, instanceTotal())
     );
   }
-  function readList(account3) {
-    const sources = sourceRows().map((x) => x.source);
+  function readList(account3, rows = sourceRows()) {
+    const sources = rows.map((x) => x.source);
     const count = instanceTotal();
     check(rowsConsistent(sources.length, count), "实例列表行和总数尚未同步，请等待加载完成", "加载");
     const unfiltered = ["搜索实例名称/ID", "筛选标签/子账号"].every((name) => {
@@ -386,6 +390,21 @@
     );
     const complete = count === sources.length && unfiltered && !filtered.length;
     return { kind: "list", account: account3, sources, complete };
+  }
+  function sourceDisk(button) {
+    const id2 = button.getAttribute("ariadescribedby");
+    if (!id2 || !/^el-popper-[\w-]+$/.test(id2)) return;
+    const matches = document.querySelectorAll("#" + id2);
+    check(matches.length <= 1, "源实例详情标识重复，请重新读取", "身份");
+    const popover = matches[0];
+    if (!popover?.matches(".el-popover[role=tooltip]") || !visible(popover)) return;
+    const label = exact(popover, ".config .harDisk > div > span.label", "数据盘:");
+    const value = one(label.parentElement, ":scope > span:not(.label)", "源数据盘容量");
+    const sizes = /^免费:(\d+)GB付费:(\d+)GB$/.exec(compact(value));
+    check(sizes, "无法核实源数据盘容量，请在官网查看详情", "配置");
+    const diskGB = Number(sizes[1]) + Number(sizes[2]);
+    check(Number.isSafeInteger(diskGB) && diskGB > 0, "源数据盘容量无效", "配置");
+    return diskGB;
   }
   function filterGroups() {
     const wrap = one(document, ".create-wrap .select-server", "选机区");
@@ -447,6 +466,16 @@
     const disk = params.getAll("copy_data_disk");
     check(disk.length === 1 && ["1", ""].includes(disk[0]), "无法核实复制数据盘选项", "配置");
     const copy = disk[0] === "1";
+    check(
+      params.getAll("ft_sparse").length === 1 && params.get("ft_sparse") === "",
+      "稀疏文件拷贝选项未核实。请从实例列表重新进入，保持优化开关关闭",
+      "配置"
+    );
+    check(
+      params.getAll("expand_size").length === 1 && params.get("expand_size") === "0",
+      "当前克隆页含扩容或参数不明，请从实例列表按零扩容重新进入",
+      "费用"
+    );
     const billing = txt(one(labeledCard("计费方式:"), "label[role=radio][aria-checked=true]", "计费方式"));
     const filters = filterGroups();
     const region = selected("选择地区", options("选择地区:", false, filters));
@@ -467,11 +496,6 @@
         "身份"
       );
       check(copy === g.plan.copy && billing === g.plan.billing, "磁盘或计费选项与方案不同", "配置");
-      check(
-        params.getAll("expand_size").length === 1 && params.get("expand_size") === "0",
-        "不支持带扩容的克隆配置",
-        "费用"
-      );
       check(Date.now() < g.until, "已超过操作时限", "任务");
     }
     return {
@@ -589,10 +613,25 @@
       if (getComputedStyle(number).textDecorationLine.includes("line-through")) return null;
       return money(txt(number));
     };
-    const inputs = all(document, ".data-disk input:not([type=hidden])");
+    const section = one(document, ".data-disk", "数据盘设置");
+    const inputs = all(section, "input:not([type=hidden])");
+    const toggle = unique(
+      inputs.filter((e) => e.type === "checkbox" && e.closest("label.needExpand")),
+      "扩容开关"
+    );
+    const sizes = inputs.filter((e) => e.matches("input[role=spinbutton]") && e.closest(".disk-size"));
+    const field = sizes[0];
+    const amount = field?.getAttribute("aria-valuenow");
     check(
-      inputs.length === 0 || inputs.length === 1 && inputs[0].matches("[role=spinbutton]") && inputs[0].value === "0",
-      "无法核实零扩容设置",
+      inputs.length === 1 + sizes.length && (!toggle.checked && !sizes.length || sizes.length === 1 && field.getAttribute("aria-valuemin") === "0" && (amount === "undefined" || amount === "0") && (field.value === "" || field.value === "0")),
+      "无法确认零扩容，请核对数据盘设置",
+      "费用"
+    );
+    const free = txt(section).match(/免费\s*(\d+)\s*GB/g);
+    const disk = get("数据盘");
+    check(
+      free?.length === 1 && free[0].replace(/\s/g, "") === disk.replace(/ SSD$/, ""),
+      "免费盘容量与配置摘要不符，请核对官网",
       "费用"
     );
     return {
@@ -601,8 +640,7 @@
       gpu: get("GPU型号"),
       cpu: get("CPU"),
       memory: get("内存"),
-      disk: get("数据盘"),
-      extra: inputs[0]?.value ?? ""
+      disk
     };
   }
 
@@ -629,10 +667,9 @@
       ) && !all(box, "a,input,textarea,select,[role=checkbox],[role=radio],iframe,form,[contenteditable=true]").length && compact(box) === compact(message) + compact(buttons[0]) + "继续" && all(actions, "button.el-button--primary").length === 1 && confirm.matches(".el-button--primary") && enabled(confirm),
       unknown
     );
-    checkLimit(cmd.hourLimit);
     const h = cmd.expected;
     check(
-      h.cents !== null && h.cents > 0 && h.cents * cmd.plan.count <= cmd.hourLimit && cmd.plan.models.includes(h.gpu) && permitted(compact(message), cmd),
+      hourly(h, cmd.plan.count) !== null && cmd.plan.models.includes(h.gpu) && permitted(compact(message), cmd),
       "型号、兼容提示或费用与授权范围不符，请在官网核对，未自动继续",
       "权限"
     );
@@ -804,6 +841,45 @@
     );
     node.click();
   }
+  async function scanList(key, diskFor, signal) {
+    const rows = sourceRows();
+    const initial = rows.find(({ source }) => source.id === diskFor);
+    if (!initial || initial.source.status !== "已关机") return readList(key, rows);
+    const button = exact(initial.spec, "button[type=button]", "查看详情");
+    check(enabled(button), "源实例详情不可用，请在官网核对");
+    const owner = accountLabel();
+    let diskGB;
+    try {
+      for (const type of ["mouseenter", "mouseover"])
+        button.dispatchEvent(new MouseEvent(type, { view: window, bubbles: type === "mouseover" }));
+      await until(
+        () => {
+          inspectSafety();
+          check(button.isConnected && accountLabel() === owner, "来源行或账号已切换，请重新读取", "身份");
+          diskGB = sourceDisk(button);
+          return diskGB !== void 0;
+        },
+        signal,
+        3500,
+        120,
+        document.body,
+        "源数据盘详情"
+      );
+      active(signal);
+      const checked = sourceRows();
+      const current = checked.find((r) => r.source.id === diskFor);
+      check(
+        current && current.spec.contains(button) && current.source.status === "已关机" && accountLabel() === owner && diskGB && sourceDisk(button) === diskGB,
+        "无法确认数据盘属于当前来源，请重新读取",
+        "身份"
+      );
+      current.source.diskGB = diskGB;
+      return readList(key, checked);
+    } finally {
+      for (const type of ["mouseout", "mouseleave"])
+        button.dispatchEvent(new MouseEvent(type, { view: window, bubbles: type === "mouseout" }));
+    }
+  }
   async function enter(g, signal) {
     const find = () => {
       const r = unique(
@@ -865,6 +941,16 @@
         return { label, input };
       };
       const sys = disk("系统盘"), data = disk("数据盘");
+      const sparse = one(root, ".el-switch[role=switch]", "稀疏文件优化开关");
+      const sparseInput = unique(
+        [...sparse.querySelectorAll("input[type=checkbox]")],
+        "稀疏文件优化"
+      );
+      check(
+        txt(root).includes("优化稀疏文件拷贝") && sparse.getAttribute("aria-checked") === "false" && !sparseInput.checked && root.querySelectorAll("input[type=checkbox]").length === 3,
+        "请核对克隆选项，关闭优化稀疏文件拷贝后重新开始",
+        "配置"
+      );
       check(
         sys.input.checked && sys.input.disabled && !data.input.disabled && all(root, "label").length === 2,
         "磁盘选项发生变化"
@@ -955,7 +1041,7 @@
       });
       check(context(g.account, g).models.includes(name) === plan.models.includes(name), "网页未应用型号", "配置");
     }
-    if (plan.extraPage && !hostRows(assertCriteria(g)).some((x) => !reasons(x.host, plan, Date.now(), g.hourLimit).length)) {
+    if (plan.extraPage && !hostRows(assertCriteria(g)).some((x) => !reasons(x.host, plan, Date.now(), g.diskGB).length)) {
       const body = one(document, ".machine-table .el-table__body-wrapper", "主机滚动区域");
       if (body.scrollHeight > body.clientHeight && body.scrollTop + body.clientHeight < body.scrollHeight - 2) {
         active(signal);
@@ -964,42 +1050,28 @@
       }
     }
   }
+  function selectedRow(id2) {
+    const labels = all(document, ".machine-table tbody label[role=radio][aria-checked=true]");
+    if (labels.length !== 1 || !labels[0].querySelector("input[type=radio]:checked")) return;
+    const row = labels[0].closest("tr");
+    if (row && txt(one(row, ".machineId", "已选主机编号")) === id2) return row;
+  }
   async function selectHost(g, h, signal) {
     const c = assertCriteria(g);
     const [target] = hostRows(c, { target: h.id });
     check(target, "候选主机已离开列表，请重新核对库存", "库存");
-    const recheck = (fresh2) => {
-      check(
-        sameOffer(h, fresh2) && !reasons(h, g.plan, Date.now(), g.hourLimit).length && !reasons(fresh2, g.plan, Date.now(), g.hourLimit).length,
-        "库存、型号或价格已变化",
-        "库存"
-      );
-    };
-    recheck(target.host);
+    check(
+      sameMachine(h, target.host) && !reasons(h, g.plan, Date.now()).length && !reasons(target.host, g.plan, Date.now()).length,
+      "库存或配置发生变化",
+      "库存"
+    );
     if (!target.host.selected) {
       safeClick(target.label, signal);
       await settled(signal, 120);
-      await until(
-        () => all(document, ".machine-table tbody label[role=radio][aria-checked=true]").some((label) => {
-          const machine2 = label.closest("tr")?.querySelector(".machineId");
-          return machine2 && txt(machine2) === h.id && label.querySelector("input[type=radio]:checked");
-        }),
-        signal,
-        3e3,
-        70,
-        document.body,
-        "主机选中"
-      );
+      await until(() => !!selectedRow(h.id), signal, 3e3, 70, document.body, "主机选中");
     }
     check(await account2() === g.account, "账号显示发生变化", "身份");
-    inspectSafety();
-    const final = readClone(g.account, g);
-    assertCriteria(g, final);
-    const selected2 = final.hosts.filter((x) => x.id === h.id && x.selected);
-    check(selected2.length === 1, "候选主机已不可选", "库存");
-    const fresh = selected2[0];
-    recheck(fresh);
-    verifyQuote(fresh, g.plan, Date.now(), summary(), g.hourLimit);
+    const { page: final } = await checkedSelection(g, h, signal);
     const action = exact(document, ".pay-wrap .operation button", "创建并开机");
     check(enabled(action), "网页当前不允许创建，请人工检查", "库存");
     return final;
@@ -1013,6 +1085,14 @@
   }
   async function execute(cmd, signal) {
     if (cmd.op === "confirmOnce") return confirmOnce(cmd, signal);
+    if (cmd.op === "reloadCheck" && Date.now() - documentAt() > FRESH) {
+      inspectSafety(false, true);
+      const key2 = await account2();
+      active(signal);
+      inspectSafety(false, true);
+      return { ...context(key2, cmd), hosts: [], at: Date.now() };
+    }
+    if (cmd.op === "reloadCheck") check(document.readyState === "complete", "选机页尚未加载完成", "加载");
     if (cmd.op === "scanReady") {
       inspectSafety();
       check(
@@ -1060,7 +1140,8 @@
     const key = await account2();
     active(signal);
     inspectSafety();
-    if (cmd.op === "scan") return preview(key);
+    if (cmd.op === "scan")
+      return cmd.diskFor && location.pathname === LIST ? scanList(key, cmd.diskFor, signal) : preview(key);
     check(key === cmd.account && Date.now() < cmd.until, "账号发生变化或已超时", "身份");
     if (cmd.op === "enter") {
       check(location.pathname === LIST, "实例列表已切换");
@@ -1116,36 +1197,68 @@
     return settledPage;
   }
   var used = /* @__PURE__ */ new WeakSet();
-  function revalidate(cmd, key, signal, modal) {
-    check(
-      document.readyState === "complete" && document.visibilityState === "visible" && cmd.prompt === CREATE_PROMPT && cmd.taskId,
-      "前台页面或二次确认授权已变化",
-      "任务"
-    );
-    inspectSafety(modal);
+  async function checkedSelection(g, expected, signal, modal) {
+    const owner = accountLabel();
+    function read() {
+      active(signal);
+      inspectSafety(modal);
+      check(owner === accountLabel(), "核价时账号已变化", "身份");
+      const page = readClone(g.account, g);
+      assertCriteria(g, page);
+      const selected2 = unique(
+        page.hosts.filter((x) => x.selected),
+        "当前选中主机"
+      );
+      const now = Date.now();
+      check(
+        sameMachine(expected, selected2) && !reasons(selected2, g.plan, now).length && !reasons(expected, g.plan, now).length,
+        "库存、型号或配置发生变化",
+        "库存"
+      );
+      if (modal) check(sameOffer(expected, selected2), "点击创建后报价变化，请本人核对，不再自动继续", "费用");
+      return { page, selected: selected2, quote: summary() };
+    }
+    let current = read();
+    const total = hourly(current.selected, g.plan.count);
+    if (!modal && total !== null && current.quote.hour !== null && current.quote.day === 0 && (!sameOffer(expected, current.selected) || total !== current.quote.hour)) {
+      let seen = current.selected.cents;
+      await until(
+        () => {
+          inspectSafety();
+          check(owner === accountLabel(), "核价时账号已变化", "身份");
+          const row = selectedRow(expected.id);
+          check(row, "选中主机已变化，请重新核对", "库存");
+          const cents = price(row), quote = summary();
+          check(quote.day === 0 && cents && quote.hour !== null, "日费或价格无法核实，请核对官网", "费用");
+          const stable = seen === cents && cents * g.plan.count === quote.hour;
+          seen = cents;
+          return stable;
+        },
+        signal,
+        1600,
+        80,
+        one(document, ".pay-wrap", "费用区域"),
+        "网页报价同步"
+      );
+      current = read();
+      check(current.selected.cents === seen, "网页报价仍在变化，请重新核价", "库存");
+    }
     active(signal);
-    const page = readClone(key, cmd), p = cmd.plan, h = cmd.expected;
-    assertCriteria(cmd, page);
-    const fresh = unique(
-      page.hosts.filter((x) => x.selected),
-      "当前选中主机"
-    );
-    const now = Date.now();
-    checkLimit(cmd.hourLimit);
-    check(
-      h.selected && !reasons(h, p, now, cmd.hourLimit).length && sameOffer(h, fresh),
-      "已选主机或报价变化",
-      "库存"
-    );
-    verifyQuote(fresh, p, now, summary(), cmd.hourLimit);
-    return page;
+    verifyQuote(current.selected, g.plan, Date.now(), current.quote);
+    return current;
   }
   async function confirmOnce(cmd, signal) {
     const owner = accountLabel();
     const key = await account2();
     check(owner === accountLabel() && key === cmd.account, "账号发生变化，未点击创建", "身份");
     check(!used.has(document), "本页已尝试提交，禁止重复操作", "任务");
-    revalidate(cmd, key, signal);
+    check(cmd.expected.selected && cmd.prompt === CREATE_PROMPT && cmd.taskId, "未核实本次选机凭据", "任务");
+    const { selected: selected2 } = await checkedSelection(cmd, cmd.expected, signal);
+    check(
+      accountLabel() === owner && document.visibilityState === "visible" && document.readyState === "complete",
+      "选机页面已切换或未加载完成",
+      "任务"
+    );
     const button = exact(document, ".pay-wrap .operation button", "创建并开机");
     check(
       button.matches("button[type=button]") && !button.closest("form,a") && enabled(button) && Date.now() < cmd.until,
@@ -1156,10 +1269,10 @@
     const here = location.href;
     const box = await waitForPrompt(signal, deadline, () => safeClick(button, signal));
     check(accountLabel() === owner && location.href === here, "账号或页面发生变化，未自动继续", "身份");
-    const page = revalidate(cmd, key, signal, box);
-    const confirm = continueButton(box, cmd);
+    const { page } = await checkedSelection(cmd, selected2, signal, box);
+    const confirm = continueButton(box, { ...cmd, expected: selected2 });
     check(
-      Date.now() < deadline && button === exact(document, ".pay-wrap .operation button", "创建并开机") && button.matches(".is-loading:disabled"),
+      document.visibilityState === "visible" && document.readyState === "complete" && accountLabel() === owner && location.href === here && Date.now() < deadline && button === exact(document, ".pay-wrap .operation button", "创建并开机") && button.matches(".is-loading:disabled"),
       "创建操作已变化，未自动确认",
       "任务"
     );
@@ -1347,7 +1460,7 @@
     };
   }
   function selectionKey(c) {
-    return c.hourLimit !== void 0 && scope(c.account, c.sourceId, c.plan, false, c.hourLimit);
+    return scope(c.account, c.sourceId, c.plan, false);
   }
   var disconnect;
   function post(message) {
@@ -1410,7 +1523,10 @@
           throw new Fault("任务", "本次选机已失效或被接管，请核对官网");
         const page = await execute(request, controller.signal);
         if (controller.signal.aborted) throw new Fault("任务", "网页操作已取消");
-        if (request.op === "select" && request.taskId) remember(request);
+        if (request.op === "select" && request.taskId && page.kind === "clone") {
+          const selected2 = page.hosts.find((h) => h.selected);
+          if (selected2) remember({ ...request, expected: { ...selected2, at: request.expected.at } });
+        }
         page.documentKey = documentKey;
         page.documentAt = documentAt();
         send({ ok: true, page });

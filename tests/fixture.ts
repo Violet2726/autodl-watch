@@ -8,6 +8,7 @@ export const source: Source = {
   machine: 'T0机',
   status: '已关机',
   gpu: 'TEST GPU',
+  diskGB: 20,
   count: 2
 }
 export const list: InstancePage = { kind: 'list', account: 'f'.repeat(64), complete: true, sources: [source] }
@@ -37,7 +38,7 @@ export const clone: ClonePage = {
   sourceId: source.id,
   name: source.name,
   region: plan.region,
-  copy: false,
+  copy: plan.copy,
   billing: plan.billing,
   count: 2,
   models: plan.models,
@@ -73,11 +74,11 @@ export const listMarkup =
     [
       '<div class="region">测试区 / T0机</div>\n' + source.id + '\n测试来源',
       '已关机',
-      'TEST GPU * 2卡\n查看详情',
+      'TEST GPU * 2卡\n<button type="button" ariadescribedby="el-popper-17">查看详情</button>',
       '<button type="button" aria-controls="dropdown-menu-1">更多</button>'
     ]
   ) +
-  '</div></div><div class="el-pagination__total">共 1 条</div><input placeholder="筛选标签/子账号"><input placeholder="搜索实例名称/ID">'
+  '</div></div><div hidden role="tooltip" class="el-popover" id="el-popper-17"><div class="config"><div class="item"><div class="value harDisk"><div>系统盘:30 GB</div><div><span class="label">数据盘:</span><span>免费:20GB &nbsp; 付费:0GB</span><button type="button">扩容</button><button type="button">缩容</button></div></div></div></div></div><div class="el-pagination__total">共 1 条</div><input placeholder="筛选标签/子账号"><input placeholder="搜索实例名称/ID">'
 const card = (name: string, value: string) =>
   '<div class="card"><div class="label">' + name + ':</div><div class="value">' + value + '</div></div>'
 const filter = (name: string, value: string) =>
@@ -122,6 +123,7 @@ export const markup =
     ]
   ) +
   '</div></div>' +
+  '<div class="data-disk">数据盘: 免费20GB<label class="needExpand"><input type="checkbox" checked value="需要扩容">需要扩容</label><div class="disk-size"><input type="text" role="spinbutton" aria-valuemin="0" aria-valuenow="undefined" placeholder="容量范围:0~80" value=""></div></div>' +
   '<div class="desc-right">' +
   [
     ['GPU型号', 'TEST GPU * 2卡'],
@@ -144,13 +146,12 @@ export function paidCard(gpu = 'RTX 4090', vram = 24) {
     html: markup.replaceAll(host.gpu, gpu).replace('16GB', vram + 'GB'),
     expected: { ...host, gpu, vram, at: Date.now() },
     plan: { ...plan, models: [gpu, plan.models[1]] },
-    hourLimit: 640,
     documentKey: 'fixture'
   }
 }
 export function install(
   html = markup,
-  path = '/cloneInstance?id=' + source.id + '&copy_data_disk=&expand_size=0'
+  path = '/cloneInstance?id=' + source.id + '&copy_data_disk=1&expand_size=0&ft_sparse='
 ) {
   const { window: w } = new JSDOM(html, {
     url: 'https://www.autodl.com' + path,

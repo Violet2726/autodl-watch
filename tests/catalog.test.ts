@@ -214,7 +214,7 @@ test('列表切换到克隆路由时自动发现型号，普通库存数字变�
   try {
     await pause(120)
     assert.equal(found.length, 0)
-    w.history.pushState({}, '', CLONE + '?id=' + source.id + '&copy_data_disk=&expand_size=0')
+    w.history.pushState({}, '', CLONE + '?id=' + source.id + '&copy_data_disk=1&expand_size=0&ft_sparse=')
     document.body.innerHTML = markup
     await pause(180)
     assert.deepEqual(found[0].choices, plan.models)

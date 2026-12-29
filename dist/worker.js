@@ -23,9 +23,9 @@
     count: 1,
     region: "",
     billing: "按量计费",
-    copy: false,
+    copy: true,
     minExpand: 0,
-    cuda: "13.0",
+    cuda: "",
     driver: "",
     interval: 1,
     minutes: 120,
@@ -79,6 +79,7 @@
       h.cents
     ])
   );
+  var formatMoney = (c) => c === null ? "未知" : "¥" + (c / 100).toFixed(2);
   var diagnostic = (message) => message.replace(/https?:\/\/\S+/gi, "[网址]").replace(/[a-z0-9]{10}-[a-z0-9]{8}/gi, "[实例]").replace(/[0-9a-f]{64}/gi, "[账号摘要]").replace(/[\r\n\t]+/g, " ");
   function sameList(a, b) {
     if (a.length !== b.length) return false;
@@ -111,12 +112,10 @@
     );
     return { interval, minutes, failures };
   }
-  function checkLimit(cents) {
-    check(
-      typeof cents === "number" && Number.isSafeInteger(cents) && cents > 0 && cents <= 99999999,
-      "请填写整机每小时报价上限，范围 0.01 至 999999.99 元",
-      "费用"
-    );
+  function hourly(h, count) {
+    if (h.cents === null || !Number.isSafeInteger(h.cents) || h.cents <= 0) return null;
+    const total = h.cents * count;
+    return Number.isSafeInteger(total) && total > 0 ? total : null;
   }
   var validModel = (x) => typeof x === "string" && x.trim() === x && x.length > 0 && x.length <= 64 && !/[\p{C}<>,，、]/u.test(x);
   function validate(input) {
@@ -167,7 +166,7 @@
     return true;
   }
   var FRESH = 25e3;
-  function reasons(h, p, now, hourLimit) {
+  function reasons(h, p, now, sourceDiskGB) {
     const r = [];
     if (!Number.isSafeInteger(h.at) || h.at <= 0 || now < h.at || now - h.at > FRESH) r.push("快照已过期");
     if (!p.models.includes(h.gpu)) r.push("型号不符");
@@ -177,8 +176,8 @@
       r.push("库存无效");
     else if (h.free < p.count) r.push("空闲不足");
     if (!h.enabled) r.push("页面不可选");
-    if (!h.cents || h.cents > 99999999 || !Number.isSafeInteger(h.cents) || h.cents < 0) r.push("单价或单位未知");
-    else if (hourLimit !== void 0 && h.cents * p.count > hourLimit) r.push("超过整机报价上限");
+    if (p.copy && sourceDiskGB !== void 0 && h.disk !== null && h.disk < sourceDiskGB)
+      r.push("免费盘小于源数据盘 " + sourceDiskGB + " GB");
     if (h.vram === null || !Number.isFinite(h.vram) || h.vram <= 0) r.push("显存未知");
     if (!h.cpuModel.trim() || /^[-—]+$|^未知$/.test(h.cpuModel)) r.push("CPU 型号未知");
     for (const [v, name, min] of [
@@ -197,14 +196,14 @@
     if (!/^[A-Za-z0-9-]+机$/.test(h.id)) r.push("主机编号未知");
     return r;
   }
-  function sameOffer(a, b) {
-    return a.id === b.id && a.gpu === b.gpu && a.cents === b.cents && a.region === b.region && a.billing === b.billing && a.vram === b.vram && a.cpu === b.cpu && a.cpuModel === b.cpuModel && a.memory === b.memory && a.disk === b.disk && a.expand === b.expand && a.driver === b.driver && a.cuda === b.cuda && a.total === b.total;
+  function sameMachine(a, b) {
+    return a.id === b.id && a.gpu === b.gpu && a.region === b.region && a.billing === b.billing && a.vram === b.vram && a.cpu === b.cpu && a.cpuModel === b.cpuModel && a.memory === b.memory && a.disk === b.disk && a.expand === b.expand && a.driver === b.driver && a.cuda === b.cuda && a.total === b.total;
   }
+  var sameOffer = (a, b) => sameMachine(a, b) && a.cents === b.cents;
 
   // src/authorization.ts
-  function scope(account2, sourceId, p, wait, hourLimit) {
+  function scope(account2, sourceId, p, wait) {
     validate(p);
-    checkLimit(hourLimit);
     check(account2 && instancePattern.test(sourceId), "请先选择来源并核对完整 ID", "身份");
     return JSON.stringify([
       CREATE_PROMPT,
@@ -224,7 +223,6 @@
       p.failures,
       wait,
       1,
-      hourLimit,
       "开机时平台价",
       0
     ]);
@@ -239,7 +237,7 @@
   function assertAuthorized(job, now) {
     const a = job.authorization;
     check(
-      job.mode === "once" && a && a.task === job.id && a.platformAllowed === true && a.acceptPlatformRate === true && job.hourLimit !== void 0 && a.scope === scope(job.account, job.sourceId, job.plan, job.waitForStock, job.hourLimit) && job.until === a.issued + job.plan.minutes * 6e4 && now >= job.started && now < job.until && job.source.id === job.sourceId && job.source.region === job.plan.region && job.source.status === "已关机" && job.baselineComplete === true && job.baseline.includes(job.sourceId) && job.baseline.every((id2) => instancePattern.test(id2)) && new Set(job.baseline).size === job.baseline.length && Number.isSafeInteger(a.issued) && a.issued <= job.started && job.started - a.issued <= 3e4,
+      job.mode === "once" && a && a.task === job.id && a.platformAllowed === true && a.acceptPlatformRate === true && a.scope === scope(job.account, job.sourceId, job.plan, job.waitForStock) && job.until === a.issued + job.plan.minutes * 6e4 && now >= job.started && now < job.until && job.source.id === job.sourceId && job.source.region === job.plan.region && job.source.status === "已关机" && (!job.plan.copy || job.source.diskGB !== void 0 && job.source.diskGB > 0) && job.baselineComplete === true && job.baseline.includes(job.sourceId) && job.baseline.every((id2) => instancePattern.test(id2)) && new Set(job.baseline).size === job.baseline.length && Number.isSafeInteger(a.issued) && a.issued <= job.started && job.started - a.issued <= 3e4,
       "本次任务缺少有效付费授权，请停止后重新开始",
       "权限"
     );
@@ -372,19 +370,22 @@
       }
     }
     async verifyList(j, beforePayment = false) {
-      const scan = async () => {
-        const page2 = await this.io.ask(j.listTab, { op: "scan" });
+      const scan = async (capacity = false) => {
+        const page2 = await this.io.ask(j.listTab, {
+          op: "scan",
+          diskFor: capacity && j.plan.copy ? j.sourceId : void 0
+        });
         this.alive(j);
         this.checkSource(j, page2);
         return page2;
       };
-      let list = await scan();
+      let list = await scan(beforePayment);
       if (beforePayment) {
         if (list.documentAt && this.io.now() - list.documentAt > FRESH) {
           const previous = list.documentKey;
           await this.io.reload(j.listTab, true);
           this.alive(j);
-          list = await scan();
+          list = await scan(true);
           check(list.documentKey && list.documentKey !== previous, "原实例列表未完成刷新，请核对后继续", "身份");
         }
         const now = this.io.now();
@@ -393,6 +394,14 @@
           "无法核实来源页面时间，请刷新原列表后继续",
           "身份"
         );
+        if (j.plan.copy) {
+          const source2 = getSource(list, j.sourceId, j.plan);
+          check(
+            source2.diskGB && source2.diskGB === j.source.diskGB && j.picked?.disk && j.picked.disk >= source2.diskGB,
+            "源盘容量变化或目标免费容量不足，请核实后重开任务",
+            "配置"
+          );
+        }
         j.baseline = list.sources.map((s) => s.id);
       }
       j.sourceCheckedAt = this.io.now();
@@ -405,7 +414,11 @@
       this.alive(j);
       const now = io.now();
       assertAuthorized(j, now);
-      check(!reasons(h, j.plan, now, j.hourLimit).length, "报价已过期、超限或主机不符，请重查", "费用");
+      check(
+        hourly(h, j.plan.count) !== null && !reasons(h, j.plan, now, j.source.diskGB).length,
+        "报价过期或主机不符，请重新核价",
+        "费用"
+      );
       j.attempted = now;
       j.phase = "CONFIRMING";
       j.reason = "已锁定本次提交，正在核对官网确认流程";
@@ -421,11 +434,11 @@
       }
       const saved = await io.readJob();
       check(
-        saved?.id === j.id && saved.phase === "CONFIRMING" && saved.attempted === now && saved.tab === j.tab && saved.listTab === j.listTab && saved.hourLimit === j.hourLimit && saved.started === j.started && saved.until === j.until && saved.authorization?.scope === j.authorization?.scope && sameList(saved.baseline, j.baseline) && saved.picked?.selected && saved.picked.at === h.at && sameOffer(saved.picked, h),
+        saved?.id === j.id && saved.phase === "CONFIRMING" && saved.attempted === now && saved.tab === j.tab && saved.listTab === j.listTab && saved.source.diskGB === j.source.diskGB && saved.started === j.started && saved.until === j.until && saved.authorization?.scope === j.authorization?.scope && sameList(saved.baseline, j.baseline) && saved.picked?.selected && saved.picked.at === h.at && sameOffer(saved.picked, h),
         "无法核实本次提交记录",
         "任务"
       );
-      if (io.cancelled() || io.now() >= j.until || reasons(h, j.plan, io.now(), j.hourLimit).length) {
+      if (io.cancelled() || io.now() >= j.until || reasons(h, j.plan, io.now(), j.source.diskGB).length) {
         delete j.attempted;
         delete j.picked;
         j.phase = io.now() >= j.until ? "STOPPED" : "PAUSED";
@@ -439,7 +452,6 @@
         await io.ask(j.tab, {
           op: "confirmOnce",
           documentKey,
-          hourLimit: j.hourLimit,
           prompt: CREATE_PROMPT,
           taskId: j.id,
           account: j.account,
@@ -450,12 +462,15 @@
         }),
         j
       );
+      const receipt = submitted.hosts.find((x) => x.selected);
       check(
-        submitted.documentKey === documentKey && submitted.count === j.plan.count && sameList(submitted.models, j.plan.models) && submitted.hosts.some((x) => x.selected && sameOffer(h, x)),
+        submitted.documentKey === documentKey && submitted.count === j.plan.count && sameList(submitted.models, j.plan.models) && receipt && sameMachine(h, receipt) && hourly(receipt, j.plan.count) !== null,
         "创建回执不符，结果未确认",
         "任务"
       );
       j.phase = "VERIFYING";
+      j.hosts = submitted.hosts;
+      j.picked = { ...receipt, at: h.at };
       j.reason = "已点击创建和继续，尚未确认平台受理。请核对官网订单和新实例";
       await io.save(j);
       await this.notify("请核对新实例", h.id + " · " + h.gpu + " × " + j.plan.count + "，请查看官网受理结果和新 ID");
@@ -467,12 +482,11 @@
       const at = this.io.now();
       check(typeof input.permission === "boolean", "请核对监控许可", "权限");
       const wait = input.permission;
-      if (input.mode === "once") {
-        checkLimit(input.hourLimit);
-        checkGrant(input.authorization, scope(bound.page.account, input.sourceId, plan, wait, input.hourLimit), at);
-      }
+      if (input.mode === "once")
+        checkGrant(input.authorization, scope(bound.page.account, input.sourceId, plan, wait), at);
       this.alive();
-      const live = await this.io.ask(bound.tab, { op: "scan" });
+      const scan = { op: "scan", diskFor: plan.copy ? input.sourceId : void 0 };
+      const live = await this.io.ask(bound.tab, bound.page.kind === "list" ? scan : { op: "scan" });
       check(live.documentKey === bound.page.documentKey, "网页已经刷新，请等待读取新页面后再开始", "身份");
       check(live.account === bound.page.account && live.kind === bound.page.kind, "页面已切换，请重新读取", "身份");
       if (live.kind === "clone") {
@@ -489,13 +503,14 @@
         for (const id2 of listTabs) {
           this.alive();
           srcTab = id2;
-          list = await this.io.ask(id2, { op: "scan" });
+          list = await this.io.ask(id2, scan);
           check(list.kind === "list" && list.account === live.account, "请核对实例列表和选机页的登录账号", "身份");
           if (list.complete || input.mode !== "once" && list.sources.some((x) => x.id === input.sourceId)) break;
         }
       }
       check(list.kind === "list" && list.account === live.account, "未找到同账号的实例列表", "身份");
       const source2 = getSource(list, input.sourceId, plan);
+      check(!plan.copy || source2.diskGB, "未取得源数据盘容量，请回到原实例列表查看详情后重试", "配置");
       if (bound.page.kind === "list") {
         const prior = getSource(bound.page, input.sourceId, plan);
         check(
@@ -535,88 +550,88 @@
         check(input.authorization, "缺少本次授权", "权限");
         const { scope: scope2, issued, acceptPlatformRate, platformAllowed } = input.authorization;
         job.authorization = { scope: scope2, issued, acceptPlatformRate, platformAllowed, task: job.id };
-        job.hourLimit = input.hourLimit;
         job.until = job.authorization.issued + plan.minutes * 6e4;
         assertAuthorized(job, this.io.now());
       }
       await this.phase(job, "PRECHECK", "源实例已关机，已记录现有实例");
       await this.cycle(job, "start", live.kind === "clone" ? live : void 0);
     }
-    async cycle(j, why, initial) {
+    // 普通变更只读 DOM。到期先看有没有新候选，只有确实需要时才进行一次导航。
+    async readRound(j, g, why, refreshAt, initial) {
       const io = this.io;
-      const reloaded = why === "page";
-      if (j.attempted !== void 0 || (why === "change" || reloaded) && !listening(j)) return;
+      const routine = why === "alarm" && listening(j);
+      const checking = why === "resume" || why === "alarm";
+      j.next = 0;
+      delete j.picked;
+      if (checking) {
+        check(j.tab >= 0 && j.tab !== j.listTab, "导航未完成，请停止后重新开始");
+        if (!routine) await this.phase(j, "PRECHECK", "重新核对账号与源实例");
+      }
+      const age = io.now() - (j.sourceCheckedAt ?? 0);
+      const required = why === "page" || checking && !routine || !j.sourceCheckedAt || age < 0;
+      if (why !== "start" && (required || age >= 3e4)) {
+        if (!required && j.baselineComplete && await io.listSleeping(j.listTab)) j.sourceCheckedAt = io.now();
+        else await this.verifyList(j);
+      }
+      if (why === "change") {
+        const page3 = await this.inventory(j, { ...g, op: "inspect" });
+        if (page3.expired || page3.received - j.last > FRESH) return;
+        return page3;
+      }
+      let replaced;
+      if (j.tab < 0) {
+        await this.phase(j, "NAVIGATING", "在独立标签页进入克隆设置");
+        j.tab = await io.openList(true);
+        this.alive(j);
+        await io.save(j);
+        this.alive(j);
+        await io.ask(j.tab, { ...g, op: "enter" });
+        await io.waitTab(j.tab, "clone");
+      } else if (initial?.documentAt && io.now() - initial.documentAt > FRESH) {
+        replaced = initial.documentKey;
+      } else if (checking) {
+        const live = await this.inventory(j, { ...g, op: "reloadCheck" });
+        check(!routine || live.configured, "网页筛选条件已变化，请恢复原条件后继续", "配置");
+        const stale = live.expired || j.last > 0 && live.received - j.last > FRESH;
+        if (routine && !stale && live.hosts.some((h) => !reasons(h, j.plan, live.received, j.source.diskGB).length))
+          return live;
+        if (continuous(j) ? io.now() >= refreshAt : live.expired) replaced = live.documentKey;
+        else if (continuous(j) && stale) return;
+      }
+      this.alive(j);
+      if (replaced) {
+        await io.reload(j.tab);
+        this.alive(j);
+      }
+      if (why !== "page" && !routine) await this.phase(j, "MONITORING", "同步网页型号和卡数，读取主机");
+      const page2 = await this.inventory(j, { ...g, op: "configure", diskGB: j.source.diskGB });
+      check(page2.documentKey !== replaced, "页面刷新尚未产生新文档，未采用原表", "加载");
+      check(!page2.expired, "选机文档已过期，请继续任务以重新读取", "加载");
+      return page2;
+    }
+    async cycle(j, why, initial) {
+      const io = this.io, now = io.now();
+      if (j.attempted !== void 0 || (why === "change" || why === "page") && !listening(j)) return;
       if (why === "resume") check(resumable(j), "当前任务不能继续", "任务");
       else if (!busy(j)) return;
-      if (io.now() >= j.until) return this.phase(j, "STOPPED", "已达到最大监控时长");
-      if (why === "alarm" && j.next > io.now() && io.now() >= j.last && io.now() >= j.started) return;
-      const delayed = why === "change" && io.now() - j.last > FRESH;
-      const change = why === "change" && (!delayed || io.now() < j.next);
-      const local = reloaded || change;
-      const routine = (why === "alarm" || delayed) && listening(j);
-      const refreshAt = j.nextRefresh ?? j.next;
+      if (now >= j.until) return this.phase(j, "STOPPED", "已达到最大监控时长");
+      if (why === "alarm" && j.next > now && now >= j.last && now >= j.started) return;
+      const refreshAt = j.next || (continuous(j) && j.last ? j.last + j.plan.interval * 1e3 : 0);
+      if (why === "change" && now >= refreshAt) why = "alarm";
       try {
         this.alive(j);
-        if (j.mode === "once") assertAuthorized(j, io.now());
-        j.next = 0;
-        j.picked = void 0;
-        if (why !== "start" && !local) {
-          check(j.tab >= 0 && j.tab !== j.listTab, "导航未完成，请停止后重新开始", "网页");
-          if (!routine) await this.phase(j, "PRECHECK", "重新核对账号与源实例");
-        }
-        const g = {
-          account: j.account,
-          sourceId: j.sourceId,
-          plan: j.plan,
-          until: j.until,
-          hourLimit: j.hourLimit
-        };
-        const sourceAge = io.now() - (j.sourceCheckedAt ?? 0);
-        const required = reloaded || !local && !routine || !j.sourceCheckedAt || sourceAge < 0;
-        if (why !== "start" && (required || sourceAge >= 3e4)) {
-          if (!required && j.baselineComplete && await io.listSleeping(j.listTab)) j.sourceCheckedAt = io.now();
-          else await this.verifyList(j);
-        }
-        let ready;
-        let replaced;
-        if (j.tab < 0) {
-          await this.phase(j, "NAVIGATING", "在独立标签页进入克隆设置");
-          j.tab = await io.openList(true);
-          this.alive(j);
-          await io.save(j);
-          this.alive(j);
-          await io.ask(j.tab, { ...g, op: "enter" });
-          await io.waitTab(j.tab, "clone");
-        } else if (initial?.documentAt && io.now() - initial.documentAt > FRESH) {
-          replaced = initial.documentKey;
-          await io.reload(j.tab);
-        } else if (why !== "start" && !local) {
-          const existing = await this.inventory(j, { ...g, op: "reloadCheck" });
-          check(!routine || existing.configured, "网页筛选条件已变化，请恢复原条件后继续", "配置");
-          if (routine && !existing.expired && existing.received >= j.last && existing.received - j.last <= FRESH && existing.hosts.some((h2) => !reasons(h2, j.plan, existing.received, j.hourLimit).length)) {
-            ready = existing;
-          } else if (continuous(j) && io.now() >= refreshAt) {
-            this.alive(j);
-            replaced = existing.documentKey;
-            await io.reload(j.tab);
-          } else if (continuous(j) && j.last && (existing.expired || io.now() - j.last > FRESH)) {
-            j.next = refreshAt;
-            return await this.phase(j, "MONITORING", "上次库存已过期，等待原定时间刷新");
-          }
-        }
+        if (j.mode === "once") assertAuthorized(j, now);
+        const g = { account: j.account, sourceId: j.sourceId, plan: j.plan, until: j.until };
+        const page2 = await this.readRound(j, g, why, refreshAt, initial);
         this.alive(j);
-        if (!local && !routine) await this.phase(j, "MONITORING", "同步网页型号和卡数，读取主机");
-        const page2 = ready ?? await this.inventory(j, { ...g, op: change ? "inspect" : "configure" });
-        check(!replaced || page2.documentKey !== replaced, "页面刷新尚未产生新文档，未采用原表", "加载");
-        if (change && (delayed || page2.expired)) {
+        if (!page2) {
           j.next = refreshAt;
           return await this.phase(j, "MONITORING", "库存已过期，等待原定时间刷新");
         }
-        check(!page2.expired, "选机文档已过期，请刷新选机页", "加载");
         j.checks++;
         j.last = page2.received;
         j.hosts = page2.hosts;
-        const first = page2.hosts.find((h2) => !reasons(h2, j.plan, j.last, j.hourLimit).length);
+        const first = page2.hosts.find((h2) => !reasons(h2, j.plan, j.last, j.source.diskGB).length);
         if (!first) {
           j.errors = 0;
           if (!continuous(j)) {
@@ -624,9 +639,7 @@
             const hint = j.mode === "simulate" ? "模拟只查一轮。要持续等卡，请选「监控提醒」或「单次抢卡」。" : "本次只查一轮。需要继续等待，请选「持续等卡」。";
             return await this.phase(j, "READY", result + "，未提交。" + hint);
           }
-          if (change || why === "resume" && refreshAt > j.last) j.nextRefresh = refreshAt;
-          else j.nextRefresh = j.last + j.plan.interval * 1e3;
-          j.next = j.nextRefresh;
+          j.next = why === "change" || why === "resume" && refreshAt > j.last ? refreshAt : j.last + j.plan.interval * 1e3;
           const reason = !j.hosts.length ? "主机表为空" : j.hosts.some((h2) => h2.free >= j.plan.count) ? "有空闲卡，当前配置未匹配，可在「主机」查看原因" : "已读 " + j.hosts.length + " 台，暂无足够的空闲卡";
           return await this.phase(j, "MONITORING", reason + "。继续等卡");
         }
@@ -641,13 +654,14 @@
           taskId: j.mode === "once" ? j.id : void 0
         });
         const h = final.hosts.find(
-          (h2) => h2.selected && sameOffer(first, h2) && !reasons(h2, j.plan, io.now(), j.hourLimit).length
+          (h2) => h2.selected && sameMachine(first, h2) && !reasons(h2, j.plan, io.now(), j.source.diskGB).length
         );
         check(
-          h && !final.expired && !reasons(first, j.plan, io.now(), j.hourLimit).length,
+          h && !final.expired && !reasons(first, j.plan, io.now(), j.source.diskGB).length,
           "复核时库存、报价或配置已变化",
           "库存"
         );
+        check(hourly(h, j.plan.count) !== null, "未核实单卡价及整机报价，请在官网核对", "费用");
         j.hosts = final.hosts;
         j.picked = { ...h, at: first.at };
         j.errors = 0;
@@ -664,7 +678,7 @@
         if (continuous(j))
           await this.notify(
             "发现符合条件的主机",
-            h.id + " · " + h.gpu + " × " + j.plan.count + " · ¥" + (h.cents * j.plan.count / 100).toFixed(2) + "/时，最终由你核价创建"
+            h.id + " · " + h.gpu + " × " + j.plan.count + " · " + formatMoney(hourly(h, j.plan.count)) + "/时，最终由你核价创建"
           );
       } catch (error) {
         if (j.attempted !== void 0) {
@@ -679,6 +693,7 @@
         if (io.cancelled()) return;
         if (io.now() >= j.until) return this.phase(j, "STOPPED", "已达到最大监控时长");
         const e = failure(j, error, io.now());
+        if (continuous(j) && refreshAt > io.now()) j.next = Math.max(j.next, refreshAt);
         if (j.tab < 0) {
           j.phase = "PAUSED";
           j.next = 0;
@@ -706,7 +721,7 @@
   var names = (v) => Array.isArray(v) && v.length <= 150 && new Set(v).size === v.length && v.every(validModel);
   var account = (v) => nonempty(v, 64) && /^[\da-f]{64}$/.test(v);
   function source(v) {
-    return object(v) && id(v.id) && text(v.name, 256) && nonempty(v.status) && machine(v.machine) && validModel(v.gpu) && int(v.count, 1, 64) && nonempty(v.region, 32);
+    return object(v) && id(v.id) && text(v.name, 256) && nonempty(v.status) && machine(v.machine) && (v.diskGB === void 0 || int(v.diskGB, 1)) && validModel(v.gpu) && int(v.count, 1, 64) && nonempty(v.region, 32);
   }
   function host(v) {
     return object(v) && machine(v.id) && validModel(v.gpu) && nonempty(v.region, 32) && nonempty(v.billing) && typeof v.enabled === "boolean" && typeof v.selected === "boolean" && int(v.at, 1) && int(v.free) && int(v.total, 1, 64) && v.free <= v.total && text(v.driver) && text(v.cuda) && text(v.cpuModel) && (v.vram === null || typeof v.vram === "number" && Number.isFinite(v.vram) && v.vram > 0) && [v.cpu, v.memory, v.disk, v.expand, v.cents].every((n) => n === null || int(n));
@@ -724,10 +739,39 @@
     return v.kind === "clone" && catalog(v) && (v.loading === void 0 || v.loading === true && Array.isArray(v.hosts) && !v.hosts.length) && id(v.sourceId) && text(v.name, 256) && typeof v.copy === "boolean" && nonempty(v.billing) && int(v.count, 1, 64) && (v.counts === void 0 || Array.isArray(v.counts) && new Set(v.counts).size === v.counts.length && v.counts.every((n) => int(n, 1, 64))) && names(v.models) && v.models.every((x) => v.choices.includes(x)) && rows(v.hosts, host) && v.hosts.every((h) => h.billing === v.billing && h.region === v.region && h.at <= v.at) && v.hosts.filter((h) => h.selected).length <= 1;
   }
   function jobFields(v) {
-    if (!object(v) || !nonempty(v.id) || !text(v.phase) || !Object.hasOwn(phases, v.phase) || v.mode !== "simulate" && v.mode !== "watch" && v.mode !== "once" || !source(v.source) || v.source.id !== v.sourceId || !account(v.account) || !int(v.tab, -1) || !int(v.listTab, -1) || !int(v.started, 1) || !int(v.until, v.started + 1) || !nonempty(v.reason, 512) || !text(v.lastError, 256) || v.ended !== void 0 && !int(v.ended, 1) || v.sourceCheckedAt !== void 0 && !int(v.sourceCheckedAt, 1) || v.nextRefresh !== void 0 && !int(v.nextRefresh, 1) || !int(v.last) || !int(v.next) || !int(v.checks) || !int(v.errors, 0, 100) || typeof v.waitForStock !== "boolean" || !Array.isArray(v.baseline) || v.baseline.length > 2e3 || !v.baseline.includes(v.sourceId) || !v.baseline.every(id) || new Set(v.baseline).size !== v.baseline.length || typeof v.baselineComplete !== "boolean" || !rows(v.hosts, host) || v.picked !== void 0 && !host(v.picked) || v.attempted !== void 0 && !int(v.attempted, v.started, v.until - 1) || v.result !== void 0 && (!object(v.result) || !nonempty(v.result.status) || v.result.id !== void 0 && (!id(v.result.id) || v.baseline.includes(v.result.id))) || v.authorization !== void 0 && (!object(v.authorization) || !nonempty(v.authorization.scope, 2048) || v.authorization.task !== v.id || !int(v.authorization.issued, 1, v.started) || v.authorization.platformAllowed !== true || v.authorization.acceptPlatformRate !== true))
-      return false;
-    validate(v.plan);
-    if (v.hourLimit !== void 0) checkLimit(v.hourLimit);
+    if (!object(v) || !int(v.started, 1) || !int(v.until, v.started + 1) || !Array.isArray(v.baseline)) return false;
+    const a = v.authorization, result = v.result;
+    const fields = {
+      id: nonempty(v.id),
+      phase: text(v.phase) && Object.hasOwn(phases, v.phase),
+      mode: v.mode === "simulate" || v.mode === "watch" || v.mode === "once",
+      source: source(v.source) && v.source.id === v.sourceId,
+      sourceId: id(v.sourceId),
+      account: account(v.account),
+      plan: !!validate(v.plan),
+      tab: int(v.tab, -1),
+      listTab: int(v.listTab, -1),
+      started: int(v.started, 1),
+      until: int(v.until, v.started + 1),
+      ended: v.ended === void 0 || int(v.ended, 1),
+      next: int(v.next),
+      last: int(v.last),
+      sourceCheckedAt: v.sourceCheckedAt === void 0 || int(v.sourceCheckedAt, 1),
+      checks: int(v.checks),
+      errors: int(v.errors, 0, 100),
+      lastError: text(v.lastError, 256),
+      reason: nonempty(v.reason, 512),
+      waitForStock: typeof v.waitForStock === "boolean",
+      baseline: v.baseline.length <= 2e3 && v.baseline.includes(v.sourceId) && v.baseline.every(id) && new Set(v.baseline).size === v.baseline.length,
+      baselineComplete: typeof v.baselineComplete === "boolean",
+      hosts: rows(v.hosts, host),
+      picked: v.picked === void 0 || host(v.picked),
+      attempted: v.attempted === void 0 || int(v.attempted, v.started, v.until - 1),
+      result: result === void 0 || object(result) && nonempty(result.status) && (result.id === void 0 || id(result.id) && !v.baseline.includes(result.id)),
+      authorization: a === void 0 || object(a) && nonempty(a.scope, 2048) && a.task === v.id && int(a.issued, 1, v.started) && a.platformAllowed === true && a.acceptPlatformRate === true
+    };
+    if (!Object.values(fields).every(Boolean)) return false;
+    for (const key of Object.keys(v)) if (!Object.hasOwn(fields, key)) delete v[key];
     return true;
   }
   function storedJob(j) {
@@ -736,15 +780,13 @@
     const paid = mode === "once";
     const recorded = phase === "RECORDED";
     const transaction = phase === "CONFIRMING" || phase === "VERIFYING" || phase === "REJECTED" || paid && recorded;
-    if (source2.region !== plan.region || source2.status !== "已关机" || j.tab >= 0 && j.tab === j.listTab || j.checks === 0 !== (j.last === 0) || j.last && j.last < j.started || !j.last && j.hosts.length || j.next && (!continuous(j) || !["MONITORING", "BACKOFF"].includes(phase)) || phase === "BACKOFF" && (!j.next || !j.errors) || j.ended === void 0 !== locked(j) || transaction !== (attempted !== void 0) || transaction && (!paid || !picked) || recorded !== !!j.result || recorded && (!picked || mode === "simulate" || !paid && !j.result?.id) || !paid && (authorization || j.waitForStock || j.hourLimit !== void 0) || paid && (!j.baselineComplete || !authorization) || j.hosts.filter((x) => x.selected).length > 1 || !j.hosts.every((h) => h.billing === plan.billing && h.region === plan.region && plan.models.includes(h.gpu)))
+    if (source2.region !== plan.region || source2.status !== "已关机" || j.tab >= 0 && j.tab === j.listTab || j.checks === 0 !== (j.last === 0) || j.last && j.last < j.started || !j.last && j.hosts.length || j.next && (!continuous(j) || !["MONITORING", "BACKOFF", "PAUSED", "LOGIN_REQUIRED"].includes(phase)) || phase === "BACKOFF" && (!j.next || !j.errors) || j.ended === void 0 !== locked(j) || transaction !== (attempted !== void 0) || transaction && (!paid || !picked) || recorded !== !!j.result || recorded && (!picked || mode === "simulate" || !paid && !j.result?.id) || !paid && (authorization || j.waitForStock) || paid && (!j.baselineComplete || !authorization || j.until !== authorization.issued + plan.minutes * 6e4 || j.started - authorization.issued > 3e4) || j.hosts.filter((x) => x.selected).length > 1 || !j.hosts.every((h) => h.billing === plan.billing && h.region === plan.region && plan.models.includes(h.gpu)))
       return false;
-    if (paid && (j.hourLimit !== void 0 || !transaction && phase !== "READY" && phase !== "STOPPED"))
-      assertAuthorized(j, j.started);
     if (picked) {
       const row = j.hosts.find((h) => h.selected);
       if (!transaction && !recorded && !(phase === "READY" && !paid) || !picked.selected || !row || !sameOffer(row, picked) || row.free !== picked.free || row.enabled !== picked.enabled || !j.checks)
         return false;
-      if (j.hourLimit !== void 0 && reasons(picked, plan, attempted ?? picked.at, j.hourLimit).length)
+      if (hourly(picked, plan.count) === null || reasons(picked, plan, attempted ?? picked.at, source2.diskGB).length)
         return false;
     }
     return !attempted || attempted >= j.last;
@@ -780,13 +822,12 @@
     validate(v.plan);
     const a = v.authorization;
     if (v.mode === "once") {
-      checkLimit(v.hourLimit);
       check(
         object(a) && a.platformAllowed === true && a.acceptPlatformRate === true && int(a.issued, 1) && nonempty(a.scope, 2048),
         "请确认本次付费授权",
         "权限"
       );
-    } else check(a === void 0 && v.hourLimit === void 0, "非付费任务不能携带创建授权", "权限");
+    } else check(a === void 0, "非付费任务不能携带创建授权", "权限");
   }
 
   // src/background/browser.ts
@@ -829,11 +870,12 @@
   }
   async function ask(tab, command, documentId, cancelled, sourceList = false) {
     const { path, tab: info } = await tabInfo(tab, sourceList);
+    if (command.op === "reloadCheck" && path === LIST)
+      throw new Fault("网页", "此标签仍在实例列表。请在此页从同一来源进入克隆页，核对复制选项后继续");
     if (sourceList && (info.frozen || info.discarded)) {
       check(command.op === "scan" && path === LIST, "原实例列表已切换，请核对页面后继续");
       await reload(tab, void 0, cancelled, LIST);
     }
-    if (command.op === "reloadCheck" && info.status === "loading") await waitTab(tab, "clone", cancelled);
     if (command.op === "confirmOnce") {
       check(path === CLONE && await foreground(info), "选机页已切换，未发送创建，请核对官网", "任务");
     }
@@ -1029,13 +1071,24 @@
     );
     return task;
   }
+  async function suspendRecovery() {
+    pauseOnRecovery = true;
+    initialized = false;
+    await chrome.storage.session.set({ active: false }).catch(() => {
+    });
+  }
   async function load() {
-    const { state } = await chrome.storage.local.get("state");
-    if (state === void 0 && !lastRevision) return { presets: [], logs: [], revision: 0 };
-    savedState(state);
-    check(state.revision >= lastRevision, "本地记录回退，请先核对官网订单，勿重复启动", "任务");
-    lastRevision = state.revision;
-    return state;
+    try {
+      const { state } = await chrome.storage.local.get("state");
+      if (state === void 0 && !lastRevision) return { presets: [], logs: [], revision: 0 };
+      savedState(state);
+      check(state.revision >= lastRevision, "本地记录回退，请先核对官网订单，勿重复启动", "任务");
+      lastRevision = state.revision;
+      return state;
+    } catch (error) {
+      if (stopping.size) await suspendRecovery();
+      throw error;
+    }
   }
   function log(s, message, kind = "任务", level = "信息") {
     s.logs.unshift({ time: Date.now(), message: diagnostic(message).slice(0, 220), kind, level });
@@ -1066,11 +1119,11 @@
   async function schedule(j) {
     clearTimeout(wakeTimer);
     wakeTimer = void 0;
-    if (j.phase === "CONFIRMING") {
+    if (j?.phase === "CONFIRMING") {
       await chrome.alarms.create(WAKE, { when: Date.now() + 3e4 });
       return;
     }
-    if (!busy(j)) {
+    if (!j || !busy(j)) {
       await Promise.allSettled([chrome.alarms.clear(WAKE), chrome.alarms.clear(WATCHDOG)]);
       return;
     }
@@ -1101,12 +1154,7 @@
       await chrome.storage.local.set({ state: s });
       lastRevision = s.revision;
     } catch {
-      if (change === "job" && j && !busy(j) && !unresolved(j)) {
-        pauseOnRecovery = true;
-        initialized = false;
-        await chrome.storage.session.set({ active: false }).catch(() => {
-        });
-      }
+      if (change === "job" && j && !busy(j) && !unresolved(j)) await suspendRecovery();
       throw new Fault("任务", "本地状态未保存，请检查扩展存储并核对官网订单");
     }
     if (change !== "job") return;
@@ -1117,7 +1165,7 @@
       if (text2) await chrome.action.setBadgeBackgroundColor({ color: text2 === "!" ? "#bf5418" : "#5145ca" });
       badgeText = text2;
     }
-    await Promise.all([j && schedule(j), Promise.allSettled([badge(), j && observe(j)])]);
+    await Promise.all([schedule(j), Promise.allSettled([badge(), j && observe(j)])]);
   }
   function ports(s, token, previousDocument, documentId) {
     working = s.job && !editable(s.job) ? s.job : void 0;
@@ -1157,7 +1205,7 @@
         try {
           const doc = tab === s.job?.tab ? documentId ?? previousDocument : void 0;
           const j = s.job;
-          const sourceList = !!j && busy(j) && continuous(j) && j.baselineComplete && tab === j.listTab && c.op === "scan";
+          const sourceList = !!j && busy(j) && j.baselineComplete && tab === j.listTab && c.op === "scan";
           const page2 = await ask(tab, c, doc, cancelled, sourceList);
           if (c.op === "configure" && page2.kind === "clone" && page2.loading) {
             await waitTab(tab, "clone", cancelled);
@@ -1208,10 +1256,11 @@
   }
   async function tick() {
     const s = await load(), j = s.job;
-    if (await recoverOrder(s) || !j || !busy(j) || unresolved(j)) return;
+    if (await recoverOrder(s)) return;
+    if (!j || !busy(j) || unresolved(j)) return schedule();
     if (!j.next) {
       j.phase = "PAUSED";
-      j.reason = "上次网页操作中断，请核对页面后继续";
+      j.reason = j.tab < 0 ? "未完成导航，请停止后重新开始" : "上次网页操作中断，请核对页面后继续";
       log(s, j.reason, "任务", "警告");
       await store(s, "job");
       return;
@@ -1380,7 +1429,7 @@
           check(!unresolved(job), "已锁定，请先核对新实例", "任务");
           if (!locked(job) || msg.op === "pause" && !busy(job)) return;
           job.phase = msg.op === "pause" ? "PAUSED" : "STOPPED";
-          job.next = 0;
+          if (msg.op === "stop") job.next = 0;
           job.reason = msg.op === "pause" ? "手动暂停" : "已停止，官网实例及订单不受影响";
           return await io.save(job);
         }
@@ -1458,13 +1507,18 @@
         reply2(true);
         return;
       }
+      if (m.op === "catalog" && working?.tab === tab && busy(working)) {
+        reply2(true);
+        return;
+      }
       const signal = m.op === "changed" || m.op === "due";
       if (!signal && m.op !== "loaded" && m.op !== "catalog") return;
       if (signal && (listenerKey && m.key !== listenerKey || !Number.isSafeInteger(m.turn) || typeof m.job !== "string" || m.op === "due" && !Number.isSafeInteger(m.due)))
         return;
       const token2 = epoch, keyAtLoad = listenerKey;
       void queue(async () => {
-        if (token2 !== epoch || signal && m.key !== listenerKey) return;
+        if (token2 !== epoch || signal && m.key !== listenerKey || m.op === "loaded" && keyAtLoad !== listenerKey)
+          return;
         const s = await load(), j = s.job;
         if (m.op === "catalog" && catalog(m.item)) {
           if (j?.tab === tab && !editable(j)) return;
@@ -1478,7 +1532,6 @@
         }
         if (token2 !== epoch || !j || j.tab !== tab || !listening(j)) return;
         if (m.op === "loaded") {
-          if (keyAtLoad !== listenerKey) return;
           if (!sender.documentId) return observe(j);
           return new Workflow(ports(s, token2, void 0, sender.documentId)).cycle(j, "page");
         }
@@ -1537,7 +1590,6 @@
       if (isList) j.listTab = replacement;
       else j.tab = replacement;
       j.phase = "PAUSED";
-      j.next = 0;
       j.reason = replacement < 0 ? "任务依赖的标签页已关闭或已切换。请停止后重新打开实例列表或克隆页" : (isList ? "原实例列表" : "选机页") + "已被浏览器替换，请激活并等待加载后再继续";
       await ports(s, epoch).save(j, "警告", "网页");
       await ports(s, epoch).notify("选机任务暂停", j.reason);
@@ -1557,8 +1609,7 @@
     if (!await recoverOrder(s) && j && busy(j)) {
       if (active !== true || pauseOnRecovery) {
         j.phase = "PAUSED";
-        j.next = 0;
-        j.reason = "浏览器、扩展或存储操作中断，请核对原页面后继续";
+        j.reason = j.tab < 0 ? "未完成导航，请停止后重新开始" : "浏览器、扩展或存储操作中断，请核对原页面后继续";
         log(s, j.reason, "任务", "警告");
         await store(s, "job");
       } else {

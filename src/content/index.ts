@@ -30,7 +30,7 @@ function remember(request: Selection) {
   }
 }
 function selectionKey(c: Selection | Extract<Command, { op: 'confirmOnce' }>) {
-  return c.hourLimit !== undefined && scope(c.account, c.sourceId, c.plan, false, c.hourLimit)
+  return scope(c.account, c.sourceId, c.plan, false)
 }
 let disconnect: (() => void) | undefined
 function post(message: object) {
@@ -115,7 +115,10 @@ chrome.runtime.onMessage.addListener((msg: unknown, sender, send: (r: Reply | bo
         throw new Fault('任务', '本次选机已失效或被接管，请核对官网')
       const page = await execute(request, controller.signal)
       if (controller.signal.aborted) throw new Fault('任务', '网页操作已取消')
-      if (request.op === 'select' && request.taskId) remember(request)
+      if (request.op === 'select' && request.taskId && page.kind === 'clone') {
+        const selected = page.hosts.find((h) => h.selected)
+        if (selected) remember({ ...request, expected: { ...selected, at: request.expected.at } })
+      }
       page.documentKey = documentKey
       page.documentAt = documentAt()
       send({ ok: true, page })
