@@ -46,6 +46,12 @@ import {
   type PendingPage,
   publicKey,
   savedState,
+  compareVersion,
+  updateSettings,
+  updateDue,
+  updateErrors,
+  type Updates,
+  type UpdateReply,
   type EmailReply,
   type EmailStatus
 } from '../protocol'
@@ -1087,6 +1093,7 @@ function render(state: State) {
         .join('\n')
     )
   }
+  if (updateDialog.open) drawUpdate()
   if (editable) drawModels()
   picked(editable && s.pendingOrder ? s.pendingOrder : j)
   timing()
@@ -1269,7 +1276,7 @@ function openDialog(card: HTMLDialogElement) {
   card.showModal()
   card.scrollTop = 0
 }
-for (const id of ['filters', 'runSettings', 'about', 'plans', 'emailDialog']) {
+for (const id of ['filters', 'runSettings', 'about', 'plans', 'emailDialog', 'updates']) {
   const card = $<HTMLDialogElement>(id)
   for (const b of card.querySelectorAll<HTMLButtonElement>('.close,.done'))
     b.onclick = () => {
@@ -1425,6 +1432,159 @@ $('repo').onclick = async () => {
     notice('仓库未打开，请在浏览器访问 github.com/Violet2726/autodl-watch')
   }
 }
+// 侧栏打开时只使用已读的本机摘要。自动检查不参与读表和任务调度。
+const updateDialog = $<HTMLDialogElement>('updates')
+const localVersion = chrome.runtime.getManifest().version
+type VersionOp = 'check' | 'automatic' | 'enable' | 'disable' | 'download' | 'reload'
+let releases: Updates | undefined, versionOp: VersionOp | undefined
+function updateBlocked() {
+  return !initialized || storageInvalid || pending || locked(s.job) || !!s.pendingOrder
+}
+function showUpdate(value: unknown) {
+  releases = updateSettings(value)
+  const newer = !!releases?.version && compareVersion(releases.version, localVersion) > 0
+  const button = $('version')
+  if (newer) button.dataset.new = ''
+  else delete button.dataset.new
+  button.title = newer ? '有新版 v' + releases?.version + ' 可用' : '版本更新'
+  button.setAttribute('aria-label', '当前版本 v' + localVersion + '，' + button.title)
+  if (updateDialog.open) drawUpdate()
+}
+function drawUpdate() {
+  const checkingVersion = versionOp === 'enable' || versionOp === 'check' || versionOp === 'automatic'
+  const latest = releases?.version
+  const newer = !!latest && compareVersion(latest, localVersion) > 0
+  const blocked = updateBlocked()
+  const now = Date.now()
+  const stale = !!releases && (updateDue(releases, now) || (releases.at ?? 0) > now)
+  write(
+    'updateState',
+    checkingVersion
+      ? '正在检查 GitHub 正式版…'
+      : !releases
+        ? '无法识别上次记录，请重新检查。'
+        : releases.error
+          ? updateErrors[releases.error]
+          : !latest
+            ? '尚未检查正式版'
+            : stale
+              ? '上次查到 v' + latest + '，请重新检查'
+              : newer
+                ? '发现新版本 v' + latest
+                : compareVersion(latest, localVersion) < 0
+                  ? '本机版本较新，正式版为 v' + latest
+                  : '已是最新正式版'
+  )
+  if ($('updateFeedback').textContent === $('updateState').textContent) versionNote()
+  $('updateState').classList.toggle('ok', newer && !stale && !checkingVersion)
+  write(
+    'lastCheck',
+    releases?.at
+      ? '上次检查 ' +
+          new Date(releases.at).toLocaleString('zh-CN', {
+            month: 'numeric',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false
+          })
+      : '尚无检查记录'
+  )
+  const notes = newer ? releases?.notes : ''
+  visible('releaseNotes', !!notes)
+  $('releaseNotes').replaceChildren(...(notes ? notes.split('\n').map((line) => element('li', line)) : []))
+  input('autoUpdate').checked = versionOp === 'enable' || (versionOp !== 'disable' && !!releases?.auto)
+  disable('autoUpdate', versionOp === 'disable' || (!releases?.auto && (blocked || !!versionOp)))
+  visible('updateGuard', blocked)
+  write(
+    'updateGuard',
+    s.pendingOrder || unresolved(s.job)
+      ? '先核对待处理订单，期间暂停更新。'
+      : '请先结束任务并核对本机状态，再操作更新。'
+  )
+  const canInstall = newer && !stale
+  visible('downloadUpdate', canInstall)
+  visible('reloadUpdate', canInstall)
+  $('checkUpdate').classList.toggle('primary', !canInstall)
+  for (const id of ['checkUpdate', 'downloadUpdate', 'reloadUpdate']) disable(id, blocked || !!versionOp)
+  disable('releasePage', blocked)
+}
+function versionNote(message = '', error = false) {
+  write('updateFeedback', message)
+  visible('updateFeedback', !!message)
+  $('updateFeedback').classList.toggle('bad', error)
+}
+let versionAction = 0
+async function versionCommand(op: VersionOp) {
+  if (op !== 'disable' && (versionOp || updateBlocked())) return
+  const current = ++versionAction
+  const install = op === 'download' || op === 'reload'
+  versionOp = op
+  if (updateDialog.open) {
+    versionNote()
+    drawUpdate()
+  }
+  try {
+    const reply: UpdateReply = await chrome.runtime.sendMessage({
+      channel: 'watch-update',
+      op,
+      revision: s.revision,
+      ...(install && { version: releases?.version })
+    })
+    if (current !== versionAction || closed || !updateDialog.open) return
+    if (!reply?.ok) {
+      if (op !== 'automatic' && reply?.message !== $('updateState').textContent)
+        versionNote(reply?.message || '检查未完成，请稍后重试。', true)
+    } else if (op === 'download') {
+      $<HTMLDetailsElement>('updateHow').open = true
+      versionNote('已发起下载。请在 Edge 下载记录中确认完成，再解压覆盖原目录。')
+    }
+  } catch {
+    if (current === versionAction && op !== 'automatic' && updateDialog.open)
+      versionNote(op === 'reload' ? '请重开侧栏核对版本。' : '操作未完成，请重新打开侧栏检查。', true)
+  } finally {
+    if (current === versionAction) {
+      versionOp = undefined
+      if (updateDialog.open) drawUpdate()
+    }
+  }
+}
+function checkOnOpen() {
+  if (
+    releases?.auto &&
+    updateDue(releases, Date.now()) &&
+    !updateBlocked() &&
+    document.visibilityState === 'visible'
+  )
+    void versionCommand('automatic')
+}
+$('version').onclick = () => {
+  versionNote()
+  write('currentVersion', 'v' + localVersion)
+  $<HTMLDetailsElement>('updateHow').open = false
+  drawUpdate()
+  openDialog(updateDialog)
+}
+$('checkUpdate').onclick = () => void versionCommand('check')
+input('autoUpdate').onchange = () => void versionCommand(input('autoUpdate').checked ? 'enable' : 'disable')
+$('downloadUpdate').onclick = (event) => {
+  if (event.isTrusted) void versionCommand('download')
+}
+$('reloadUpdate').onclick = (event) => {
+  if (
+    event.isTrusted &&
+    !updateBlocked() &&
+    confirm('确认已将新版文件完整覆盖到原扩展目录？重新加载会关闭侧栏，未保存的输入可能丢失。')
+  )
+    void versionCommand('reload')
+}
+$('releasePage').onclick = () => {
+  if (!updateBlocked())
+    void chrome.tabs
+      .create({ url: 'https://github.com/Violet2726/autodl-watch/releases/latest', active: true })
+      .catch(() => versionNote('发布页未能打开。', true))
+}
+
 // 邮箱为扩展级设置，不读写方案、任务或授权。
 const emailDialog = $<HTMLDialogElement>('emailDialog')
 let mail: EmailStatus | undefined
@@ -1715,7 +1875,7 @@ on('clipboard', async () => {
 })
 on('exportLog', () => download('AutoDL-Watch-log.txt', logText()))
 fill(defaults)
-write('version', 'v' + chrome.runtime.getManifest().version)
+write('version', 'v' + localVersion)
 let deferred: unknown
 function acceptState(value: unknown) {
   if (closed) return
@@ -1763,7 +1923,7 @@ let initial: Record<string, chrome.storage.StorageChange> | undefined = {}
 function stateChanged(changes: Record<string, chrome.storage.StorageChange>, area: string) {
   if (area !== 'local' || closed) return
   if (initial) {
-    for (const k of ['lastDraft', 'email', 'state'])
+    for (const k of ['lastDraft', 'email', 'updates', 'state'])
       if (changes[k]) {
         if (k === 'state') {
           const prev = initial.state?.newValue as State | undefined,
@@ -1780,16 +1940,18 @@ function stateChanged(changes: Record<string, chrome.storage.StorageChange>, are
   }
   if (changes.state) acceptState(changes.state.newValue)
   if (changes.email) showEmail(changes.email.newValue)
+  if (changes.updates) showUpdate(changes.updates.newValue)
 }
 chrome.storage.onChanged.addListener(stateChanged)
 void chrome.storage.local
-  .get(['state', 'email', 'lastDraft'])
+  .get(['state', 'email', 'lastDraft', 'updates'])
   .then((data) => {
     if (closed) return
     const updates = initial!
     initial = undefined
     remembered = readDraft(updates.lastDraft ? updates.lastDraft.newValue : data.lastDraft)
     showEmail(updates.email ? updates.email.newValue : data.email)
+    showUpdate(updates.updates ? updates.updates.newValue : data.updates)
     const change = updates.state
     const fresh = change?.newValue as State | undefined
     const stored = data.state as State | undefined
@@ -1800,6 +1962,7 @@ void chrome.storage.local
           ? s
           : stored
     )
+    checkOnOpen()
     if (chrome.tabs?.onActivated) {
       pageSync = followActivePage(
         () => {
@@ -1859,6 +2022,7 @@ function refreshVisible() {
     if (deferred) acceptState(deferred)
     else render(s)
     if (!scanning) pageSync?.schedule()
+    checkOnOpen()
   } else {
     rememberDraft()
     clearTimeout(clock)

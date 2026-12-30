@@ -176,8 +176,97 @@ header strong {
   white-space: nowrap;
 }
 #version {
-  font-size: 12px;
+  position: relative;
+  font-size: 13px;
   color: var(--muted);
+  font-weight: 400;
+  min-height: 30px;
+  padding: 2px 5px;
+  white-space: nowrap;
+  background: transparent;
+  border-color: transparent;
+}
+#version[data-new] {
+  background: var(--tint);
+  color: var(--accent);
+  font-weight: 600;
+}
+#version[data-new]::after {
+  content: '有新版';
+  margin-left: 5px;
+  font-size: 12px;
+}
+@media (max-width: 355px) {
+  #version[data-new]::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    right: -1px;
+    width: 7px;
+    height: 7px;
+    background: var(--accent);
+    border-radius: 50%;
+  }
+}
+#updateState.ok {
+  background: transparent;
+  font-weight: 500;
+}
+#updateFeedback {
+  overflow-wrap: anywhere;
+}
+.updateVersion {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.updateVersion img {
+  flex: none;
+}
+#currentVersion,
+.updateMeta {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+}
+#releaseNotes,
+#updateHow ol {
+  margin: 0;
+  padding-left: 20px;
+  font-size: 13px;
+  line-height: 1.65;
+}
+#releaseNotes li + li,
+#updateHow li + li {
+  margin-top: 5px;
+}
+#updatePrivacy {
+  margin-top: 5px;
+}
+.updateMeta {
+  flex-wrap: wrap;
+}
+#updateHow {
+  border-top: 1px solid var(--line);
+  padding-top: 9px;
+}
+#updateHow summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-size: 13px;
+}
+#updateHow[open] summary {
+  margin-bottom: 8px;
+}
+#reloadUpdate {
+  width: 100%;
+  margin-top: 10px;
+}
+#updateActions {
+  flex-wrap: wrap;
+}
+#updateActions button {
+  min-height: 36px;
 }
 .link,
 .icon,
@@ -1041,7 +1130,10 @@ code {
   }
 }
 @media (max-width: 305px) {
-  #version,
+  header {
+    gap: 4px;
+  }
+  header > img,
   em {
     display: none;
   }

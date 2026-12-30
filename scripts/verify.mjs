@@ -62,7 +62,11 @@ assert.deepEqual(await readFile('dist/github.svg'), await readFile('src/github.s
 const downloads = 'https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release'
 assert.ok(readme.includes('v' + manifest.version + ' '), 'README 版本与清单不一致')
 for (const name of ['AutoDL-Watch-edge.zip', 'AutoDL-Watch-source.zip']) {
-  assert.ok(readme.includes(`](${downloads}/${name})`), name + ' 下载地址不正确')
+  assert.ok(readme.includes('](' + downloads + '/' + name + ')'), name + ' 主分支下载地址不正确')
+  assert.ok(
+    readme.includes('](https://github.com/Violet2726/autodl-watch/releases/latest/download/' + name + ')'),
+    name + ' 正式版下载地址不正确'
+  )
 }
 assert.deepEqual(manifest, JSON.parse(await readFile('manifest.json', 'utf8')))
 assert.equal(manifest.background.service_worker, 'worker.js')
@@ -71,11 +75,20 @@ assert.deepEqual(manifest.content_scripts, [
   { matches: ['https://www.autodl.com/*'], js: ['content.js'], run_at: 'document_end' }
 ])
 const endpoint = 'https://api.emailjs.com/api/v1.0/email/send'
+const updateEndpoint = 'https://api.github.com/repos/Violet2726/autodl-watch/releases/latest'
+const releases = 'https://github.com/Violet2726/autodl-watch/releases'
 assert.deepEqual(manifest.content_security_policy, {
-  extension_pages: "default-src 'self'; script-src 'self'; object-src 'none'; connect-src " + endpoint
+  extension_pages:
+    "default-src 'self'; script-src 'self'; object-src 'none'; connect-src " + endpoint + ' ' + updateEndpoint
 })
 assert.deepEqual(manifest.optional_host_permissions, ['https://api.emailjs.com/*'])
-for (const key of ['optional_permissions', 'web_accessible_resources', 'externally_connectable', 'sandbox'])
+for (const key of [
+  'optional_permissions',
+  'web_accessible_resources',
+  'externally_connectable',
+  'sandbox',
+  'update_url'
+])
   assert.ok(!Object.hasOwn(manifest, key), key)
 for (const file of [
   'docs/architecture.md',
@@ -125,7 +138,11 @@ for (const name of ['panel.html', 'audio.html']) {
           assert.ok(ids.includes(id), '无效的可访问性引用 ' + id)
       }
     if (name === 'panel.html') {
-      assert.equal(nodes('dialog').length, 5)
+      assert.equal(nodes('dialog').length, 6)
+      assert.equal(nodes('header button#version[aria-controls="updates"][aria-haspopup="dialog"]').length, 1)
+      assert.equal(nodes('#updates input#autoUpdate:not([checked])').length, 1)
+      for (const id of ['downloadUpdate', 'reloadUpdate'])
+        assert.equal(nodes('#updates #' + id + '[hidden]').length, 1)
       for (const card of nodes('dialog')) {
         assert.ok(card.hasAttribute('aria-labelledby') && card.querySelector('button.close[aria-label]'))
         assert.ok(!card.querySelector('dialog'))
@@ -144,7 +161,7 @@ for (const name of names.filter((n) => n.endsWith('.js'))) {
     /127\.0\.0\.1|localhost|testtarget-|pricesRead|bench-armed|measure-armed|candidateTime|traceSend|showState|measureRows|lockTime|markContent|executeProbe|observeProbe|readBench|storageSpans|measureStorage|measureApi|comparePeer|collectMailStats|prepareMail|uiSnapshot|draftTimes|uiTimes|service_mock|template_mock/,
     '发行版不得含本地测试代码'
   )
-  // 只扣除工作进程中经过核对的这一处完整调用。第二次 fetch、改址、改参数均失败。
+  // 只扣除后台内两处固定请求。任一新增请求、改址或传参变化都须重新核对。
   let checked = code
   if (name === 'worker.js') {
     const allowed =
@@ -154,8 +171,31 @@ for (const name of names.filter((n) => n.endsWith('.js'))) {
     assert.ok(code.includes(allowed), 'EmailJS 调用已改变，必须重新审查权限与字段')
     checked = code.replace(allowed, '')
     assert.ok(!checked.includes(endpoint))
+    const query =
+      'fetch("' +
+      updateEndpoint +
+      '",{method:"GET",credentials:"omit",redirect:"error",referrerPolicy:"no-referrer",cache:"no-store",signal:request.signal})'
+    assert.ok(checked.includes(query), '正式版检查必须使用无凭据、无参数的固定 GET')
+    checked = checked.replace(query, '')
+    assert.ok(!checked.includes(updateEndpoint))
+    assert.deepEqual(
+      checked.match(/https?:\/\/[^"' )]+/g)?.sort(),
+      ['https://www.autodl.com', 'https://api.emailjs.com/*', releases].sort()
+    )
+    assert.ok(
+      checked.includes(
+        'installer="AutoDL-Watch-edge.zip",zip=version=>releases+"/download/v"+version+"/"+installer'
+      )
+    )
+    assert.match(checked, /chrome\.tabs\.create\(\{url:zip\(\w+\.version\),active:!1\}\)/)
+    assert.equal(checked.match(/chrome\.runtime\.reload\(/g)?.length, 1)
   }
   if (name === 'panel.js') {
+    assert.doesNotMatch(
+      code,
+      /\b(innerHTML|outerHTML|insertAdjacentHTML)\b|chrome\.runtime\.reload/,
+      '侧栏不能解释外部 HTML 或绕开后台重载保护'
+    )
     const links = code.match(/https?:\/\/[^"' )]+/g) || []
     assert.deepEqual(
       links.sort(),
@@ -163,6 +203,7 @@ for (const name of names.filter((n) => n.endsWith('.js'))) {
         'https://www.autodl.com',
         'https://api.emailjs.com/*',
         'https://github.com/Violet2726/autodl-watch',
+        releases + '/latest',
         'https://dashboard.emailjs.com/admin',
         'https://dashboard.emailjs.com/admin/templates',
         'https://dashboard.emailjs.com/admin/account'
@@ -176,7 +217,7 @@ for (const name of names.filter((n) => n.endsWith('.js'))) {
     '禁止读取剪贴板或执行旧版剪贴板命令'
   )
   if (name === 'content.js' || name === 'audio.js')
-    assert.doesNotMatch(code, /emailjs|emailKey|watch-email|chrome\.storage/i)
+    assert.doesNotMatch(code, /emailjs|emailKey|watch-email|watch-update|github\.com|chrome\.storage/i)
   assert.doesNotMatch(
     checked,
     /\b(fetch|XMLHttpRequest|WebSocket|sendBeacon|EventSource|WebTransport|eval|importScripts|requestSubmit)\b|document\.cookie|chrome\.cookies|\.submit\s*\(/,

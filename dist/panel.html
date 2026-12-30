@@ -10,7 +10,7 @@
     <header>
       <img alt="" src="icon128.png" width="27" height="27" />
       <strong>AutoDL Watch</strong>
-      <small id="version"></small>
+      <button id="version" aria-label="版本更新" aria-haspopup="dialog" aria-controls="updates" title="版本更新"></button>
       <button id="emailButton" class="icon" aria-label="邮箱提醒" title="邮箱提醒" aria-haspopup="dialog" aria-controls="emailDialog">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="m4 6 8 6 8-6"/></svg>
       </button>
@@ -232,6 +232,41 @@
         <button id="stop" disabled>停止</button>
       </div>
     </footer>
+    <dialog id="updates" aria-labelledby="updateTitle">
+      <h2 id="updateTitle">版本更新<button class="close" aria-label="关闭版本更新">×</button></h2>
+      <div class="updateVersion">
+        <img alt="" src="icon128.png" width="36" height="36" />
+        <div><strong>AutoDL Watch <span id="currentVersion"></span></strong>
+          <p id="updateState" role="status"></p>
+        </div>
+      </div>
+      <ul id="releaseNotes" hidden></ul>
+      <p id="updateGuard" class="bad" hidden></p>
+      <div class="row" id="updateActions">
+        <button id="checkUpdate" class="primary">检查更新</button>
+        <button id="downloadUpdate" class="primary" hidden>下载新版本</button>
+      </div>
+      <p id="updateFeedback" role="status" hidden></p>
+      <div>
+        <label class="switch" for="autoUpdate">自动检查更新
+          <input id="autoUpdate" type="checkbox" role="switch" aria-describedby="updatePrivacy" autocomplete="off" />
+        </label>
+        <p id="updatePrivacy">开启后，打开侧栏时每 24 小时最多检查一次。只查询 GitHub 正式版，不发送任务数据，不自动安装。</p>
+      </div>
+      <div class="row updateMeta">
+        <span id="lastCheck"></span>
+        <button id="releasePage" class="link">发布页 ↗</button>
+      </div>
+      <details id="updateHow">
+        <summary>如何更新解压版</summary>
+        <ol>
+          <li>先停止任务，在官网核对所有待处理订单。</li>
+          <li>解压安装包，覆盖原扩展目录中的文件。不要卸载或另装一份。</li>
+          <li>在 <code>edge://extensions</code> 重新加载原扩展。再打开侧栏核对版本，在旧网页点一次「读取当前页」。</li>
+        </ol>
+        <button id="reloadUpdate" hidden>已覆盖文件，重新加载扩展</button>
+      </details>
+    </dialog>
     <dialog id="about" aria-labelledby="helpTitle">
       <h2 id="helpTitle">使用与隐私<button class="close" aria-label="关闭使用说明">×</button></h2>
       <h3>使用前</h3>
@@ -240,7 +275,7 @@
       <h3>付费与核对</h3>
       <p>模拟和提醒不自动下单。单次抢卡最多尝试开机 1 台。点击创建就可能计费，停止任务不影响官网计费。提交结果不明时先核对订单，勿重复创建。</p>
       <h3>本机数据</h3>
-      <p>非官方扩展。默认本地运行，保留最近一份有效草稿，不自动勾选授权。仅在启用邮箱后向 EmailJS 提交发信所需信息。本机存储不另行加密。</p>
+      <p>非官方扩展。点顶部版本号检查更新。默认本地运行，保留最近一份有效草稿，不自动勾选授权。启用邮箱后按需向 EmailJS 发信，手动检查或开启自动检查后会向 GitHub 查询版本。本机存储不另行加密。</p>
       <div id="helpNote" role="status"></div>
       <button id="test">测试通知与声音</button>
       <div class="row">

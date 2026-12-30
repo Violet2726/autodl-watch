@@ -17,9 +17,9 @@ const scenarios = ['off', 'ok', 'timeout', 'error']
 const names = ['关闭', '正常受理', '超时', 'HTTP 503']
 const sides = ['before', 'after']
 const baseline = {
-  version: '1.6.1',
-  commit: '457468521665105808772d326d2606fbb44e8a22',
-  edge: 'a6be3e1a95f5743e853ad4a6d6fa3af995e0bf052423bf9e423a2490f4612d84'
+  version: '1.6.2',
+  commit: '907bfd16335fd43d6aabe814d73d133b5b996847',
+  edge: '66acdabee55ce8c68c1fa4b08b2fed0a074715940a17c185df9f1dc1df8774d5'
 }
 const definitions = {
   paid: ['measure', '250', 5, 'normal'],
@@ -216,7 +216,8 @@ function collect(directory) {
     'docs/preview.png',
     'docs/preview-dark.png',
     'docs/preview-order.png',
-    'docs/preview-narrow.png'
+    'docs/preview-narrow.png',
+    'docs/preview-update.png'
   ])
   const steady = sides.map((side) => {
     const prefix = side === 'before' ? 'initial-soak' : 'final-soak'
@@ -251,16 +252,22 @@ function validate(data) {
   const { ui, images } = data
   assert.deepEqual(
     images,
-    hashes(['docs/preview.png', 'docs/preview-dark.png', 'docs/preview-order.png', 'docs/preview-narrow.png'])
+    hashes([
+      'docs/preview.png',
+      'docs/preview-dark.png',
+      'docs/preview-order.png',
+      'docs/preview-narrow.png',
+      'docs/preview-update.png'
+    ])
   )
   assert.deepEqual(ui.errors, [])
   for (const selector of ['nav button', '#copySwitch', '#filterEntry', '#modelOrigin', '#start']) {
     assert.ok(ui.fonts[selector]?.length, '缺少实际字体检查')
   }
-  assert.equal(ui.results.length, 190)
+  assert.equal(ui.results.length, 200)
   const dimensions = new Set(ui.results.map((r) => [r.width, r.height, r.scale, r.theme].join('/')))
   assert.equal(dimensions.size, 10)
-  assert.equal(new Set(ui.results.map((r) => [r.width, r.theme, r.name].join('/'))).size, 190)
+  assert.equal(new Set(ui.results.map((r) => [r.width, r.theme, r.name].join('/'))).size, 200)
   for (const r of ui.results) {
     assert.ok(!r.overflow.length && !r.authorized && r.footer <= r.height + 1)
     assert.ok(
@@ -268,9 +275,11 @@ function validate(data) {
       '面板字体过小'
     )
     if (r.modal) assert.ok(r.inside && r.access)
+    assert.equal(r.versionVisible, true)
+    assert.equal(r.showDownload, r.name === 'updates' && r.theme === 'dark')
     if (r.name === 'order') assert.ok(r.order)
   }
-  assert.equal(ui.results.filter((r) => r.modal).length, 50)
+  assert.equal(ui.results.filter((r) => r.modal).length, 60)
   assert.deepEqual(
     ui.zoom.map((v) => v.factor),
     [1.25, 1.5, 1]
@@ -311,7 +320,7 @@ function validate(data) {
   assert.deepEqual(builds.after, dist(), '受测扩展与发行目录不一致')
   assert.equal(
     sha(JSON.stringify(sorted(builds.before))),
-    '72b0d3ddda380ba4e3ef62adef074ad2aa7ff4506d6d92f5c0ba8a5006e5a9ef'
+    'b36f68137e78396fe1274af1b3123c80c3fc178949579b6550ff3c1f83d4ab9f'
   )
   assert.deepEqual(
     runs.map((r) => [r.task, r.index, r.side, r.mail]),
@@ -370,7 +379,14 @@ function validate(data) {
       assert.equal(r.draft.values.length, 20)
       assert.equal(r.draft.changes.length, 20)
       assert.equal(r.draft.messages, 20)
-      assert.deepEqual(Object.keys(r.dialogs).sort(), ['email', 'filters', 'help', 'plans', 'run'])
+      assert.deepEqual(Object.keys(r.dialogs).sort(), [
+        'email',
+        'filters',
+        'help',
+        'plans',
+        'run',
+        ...(r.side === 'after' ? ['updates'] : [])
+      ])
       for (const xs of Object.values(r.dialogs)) assert.equal(xs.length, 30)
       continue
     }
@@ -448,7 +464,7 @@ function summary(data) {
   const out = [
     '# AutoDL Watch ' + version + ' 性能分布',
     '',
-    '基线为 v1.6.1 本机安装包（提交 `4574685`）。每行比较同一条件下的两个版本，均由[脱敏原始记录](samples.json.gz)复算。详细口径见[测试报告](test-report.md)。',
+    '基线为 v1.6.2 本机安装包（提交 `907bfd1`）。每行比较同一条件下的两个版本，均由[脱敏原始记录](samples.json.gz)复算。详细口径见[测试报告](test-report.md)。',
     '',
     '隔离 Edge 主动延迟了实例列表。侧栏在测试端观测到的 ' +
       data.navigation.waitMs +
@@ -594,7 +610,8 @@ function summary(data) {
         plans: '方案',
         filters: '高级筛选',
         run: '运行设置',
-        help: '使用与隐私'
+        help: '使用与隐私',
+        updates: '版本更新'
       }).flatMap(([key, title]) =>
         ['打开', '关闭'].map((op, i) => [title + op, (r) => (r.dialogs[key] ?? []).map((v) => v[i])])
       )

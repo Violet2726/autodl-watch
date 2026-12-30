@@ -3,7 +3,16 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { EMAIL_ORIGIN, savedState, type EmailStatus } from '../src/protocol'
+import {
+  EMAIL_ORIGIN,
+  savedState,
+  updateDue,
+  updateSettings,
+  releaseVersion,
+  compareVersion,
+  type EmailStatus,
+  type Updates
+} from '../src/protocol'
 import { runInNewContext } from 'node:vm'
 import assert from 'node:assert/strict'
 import { SITE, LIST, CLONE, CREATE_PROMPT, type State } from '../src/domain'
@@ -52,6 +61,13 @@ function worker(initial = code) {
   let replaceTab!: (added: number, removed: number) => void
   const actions: string[] = []
   const mailbox: { email?: EmailStatus; emailKey?: string; emailLimit?: unknown } = {}
+  const upgrade = {
+    saved: undefined as Updates | undefined,
+    writes: 0,
+    downloads: [] as string[],
+    reloads: 0,
+    fail: false
+  }
   const mail = {
     grant: false,
     reads: 0,
@@ -252,6 +268,7 @@ function worker(initial = code) {
           if (mail.denied) throw Error('no storage access')
         },
         get: async (key: string | (keyof typeof mailbox)[]) => {
+          if (key === 'updates') return { updates: structuredClone(upgrade.saved) }
           if (Array.isArray(key)) {
             mail.reads++
             if (mail.fail) throw Error('storage unavailable')
@@ -274,7 +291,13 @@ function worker(initial = code) {
         remove: async (keys: ('email' | 'emailKey')[]) => {
           for (const key of keys) delete mailbox[key]
         },
-        set: async (o: { state: State; lastDraft?: unknown }) => {
+        set: async (o: { state: State; lastDraft?: unknown; updates?: Updates }) => {
+          if (o.updates) {
+            if (upgrade.fail) throw Error('unavailable')
+            upgrade.writes++
+            upgrade.saved = structuredClone(o.updates)
+            return
+          }
           if ('lastDraft' in o && !o.state) {
             if (env.holdDraft) {
               reached()
@@ -322,6 +345,10 @@ function worker(initial = code) {
     runtime: {
       id: 'test',
       getURL: () => testURL,
+      getManifest: () => ({ version: '1.7.0' }),
+      reload: () => {
+        upgrade.reloads++
+      },
       onInstalled: stub,
       onStartup: stub,
       onMessage: {
@@ -389,6 +416,11 @@ function worker(initial = code) {
         }
       },
       create: async (options: { active: boolean; url: string; windowId?: number }) => {
+        if (options.url.startsWith('https://github.com/')) {
+          assert.equal(options.active, false)
+          upgrade.downloads.push(options.url)
+          return { id: 9 }
+        }
         actions.push('openList')
         if (options.windowId !== undefined) {
           assert.equal(state.job?.reopenedList, true)
@@ -605,6 +637,19 @@ function worker(initial = code) {
     env,
     mail,
     mailbox,
+    upgrade,
+    update(op: string, fields: Record<string, unknown> = {}, sender: Partial<Sender> = {}) {
+      return new Promise<Result>((resolve) => {
+        if (
+          !receive(
+            { op, channel: 'watch-update', revision: state.revision, ...fields },
+            { frameId: 0, id: 'test', url: testURL, ...sender },
+            resolve
+          )
+        )
+          resolve({})
+      })
+    },
     configure(op: string, fields: Record<string, unknown> = {}, sender: Partial<Sender> = {}) {
       return new Promise<Result>((resolve) => {
         if (
@@ -2386,7 +2431,8 @@ if (priorDist)
     const version = JSON.parse(readFileSync(join(priorDist, 'manifest.json'), 'utf8')).version as string
     const known: Record<string, string> = {
       '1.5.1': '3ef53ea568984c33ea181f07a0246d03e8498e9f46c2d346ce2aee1e38a20959',
-      '1.6.1': '2a1ec7d62251fe9aa15f7edb33eeae145ac8aafa789f3d126f86c832fb229b8a'
+      '1.6.1': '2a1ec7d62251fe9aa15f7edb33eeae145ac8aafa789f3d126f86c832fb229b8a',
+      '1.6.2': 'e52888aea4dd0f578df0dd9f972940bb29f41bc54b28427bd33d042e2339d446'
     }
     assert.equal(createHash('sha256').update(prior).digest('hex'), known[version])
     const results = []
@@ -3508,4 +3554,326 @@ test('首次打开即遇慢列表，收到等待结果不写入业务状态，�
   assert.equal((w.state.bind as State['bind'])?.tab, 2)
   assert.deepEqual(w.actions, ['scanReady'])
   assert.equal(w.paid(), 0)
+})
+
+const projectReleases = 'https://github.com/Violet2726/autodl-watch/releases'
+function publish(version = '1.10.0') {
+  const name = 'AutoDL-Watch-edge.zip'
+  return {
+    tag_name: 'v' + version,
+    html_url: projectReleases + '/tag/v' + version,
+    draft: false,
+    prerelease: false,
+    assets: [
+      {
+        name,
+        state: 'uploaded',
+        size: 90000,
+        browser_download_url: projectReleases + '/download/v' + version + '/' + name
+      }
+    ],
+    body: '## 更新内容\n- 改进读取\n- 示例第二条\n## 安装\n- 不采集此段'
+  }
+}
+const resultJSON = (data: unknown) => Response.json(data)
+test('正式数字版本按段比较，拒绝异常标签与损坏的本机记录', () => {
+  assert.ok(compareVersion('1.10.0', '1.9.9') > 0)
+  assert.ok(compareVersion('1.9.9', '1.10.0') < 0)
+  assert.equal(compareVersion('1.7.0.0', '1.7.0'), 0)
+  assert.ok(releaseVersion('65535.0.0.1'))
+  for (const v of [
+    '1.2',
+    '1.3.0-beta',
+    '1.3.0+1',
+    '1.3.00',
+    '1.3.1/',
+    '1.3.2\n',
+    '1.65536.0',
+    '0.0.0',
+    'v1.2.3',
+    '1.2.3.4.5',
+    null
+  ])
+    assert.equal(releaseVersion(v), false, String(v))
+  for (const raw of [
+    null,
+    {},
+    { auto: 1 },
+    { auto: true, at: -1 },
+    { auto: true, version: '1.2.0' },
+    { auto: true, at: 1, version: '2.1.0', url: 'bad' },
+    { auto: false, at: 1, error: 'constructor' },
+    { auto: true, at: 1, version: '2.0.0', notes: 'x'.repeat(481) }
+  ])
+    assert.equal(updateSettings(raw), undefined)
+  assert.deepEqual(updateSettings(undefined), { auto: false })
+  assert.equal(updateDue({ auto: true, at: 1000 }, 500), false)
+})
+test('更新默认关闭，手动查询不订阅，只向本项目发无凭据 GET，不能自选地址', async () => {
+  const w = worker()
+  const initial = structuredClone(w.state)
+  await w.update('automatic')
+  assert.equal(w.mail.requests.length, 0)
+  assert.equal(w.upgrade.writes, 0)
+  for (const sender of [
+    { frameId: 3 },
+    { documentLifecycle: 'cached' },
+    { id: 'foreign' },
+    { url: SITE + LIST, tab: { id: 1 } }
+  ]) {
+    assert.equal((await w.update('check', {}, sender)).ok, undefined)
+  }
+  assert.equal((await w.update('check', { url: 'https://invalid.example/' })).ok, false)
+  assert.equal((await w.update('external')).ok, false)
+  assert.equal(w.mail.requests.length, 0)
+  w.mail.respond = async () => resultJSON(publish())
+  assert.ok((await w.update('check')).ok)
+  assert.equal(w.upgrade.saved?.auto, false)
+  assert.equal(w.upgrade.saved?.notes, '改进读取\n示例第二条')
+  assert.equal(w.mail.requests.length, 1)
+  const r = w.mail.requests[0]
+  assert.equal(r.url, 'https://api.github.com/repos/Violet2726/autodl-watch/releases/latest')
+  assert.deepEqual(Object.keys(r.options).sort(), [
+    'cache',
+    'credentials',
+    'method',
+    'redirect',
+    'referrerPolicy',
+    'signal'
+  ])
+  assert.deepEqual(
+    [r.options.method, r.options.cache, r.options.credentials, r.options.redirect, r.options.referrerPolicy],
+    ['GET', 'no-store', 'omit', 'error', 'no-referrer']
+  )
+  assert.equal(w.upgrade.reloads, 0)
+  assert.deepEqual(w.upgrade.downloads, [])
+  assert.deepEqual(w.state, initial)
+  assert.deepEqual(w.mailbox, {})
+  assert.equal(w.env.writes, 0)
+})
+test('同一安装多面板同时开启仅查一次，后台重启保持完整间隔，手动可立即复查', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  const w = worker()
+  let finish!: (v: Response) => void
+  w.mail.respond = () => new Promise((resolve) => (finish = resolve))
+  const first = w.update('enable'),
+    other = w.update('automatic'),
+    manual = w.update('check')
+  await flush()
+  assert.equal(w.mail.requests.length, 1)
+  finish(resultJSON(publish()))
+  assert.ok((await Promise.all([first, other, manual])).every((r) => r.ok))
+  assert.equal(w.upgrade.writes, 2)
+  assert.ok(w.upgrade.saved?.auto)
+  w.restart()
+  t.mock.timers.tick(86399999)
+  await w.update('automatic')
+  assert.equal(w.mail.requests.length, 1)
+  w.mail.respond = async () => resultJSON(publish())
+  t.mock.timers.tick(1)
+  await w.update('automatic')
+  assert.equal(w.mail.requests.length, 2)
+  await w.update('check')
+  assert.equal(w.mail.requests.length, 3)
+  await w.update('disable')
+  t.mock.timers.tick(86400000)
+  await w.update('automatic')
+  assert.equal(w.mail.requests.length, 3)
+  assert.equal(w.upgrade.saved?.auto, false)
+  assert.equal(w.alarms.size, 0)
+})
+test('异源发布、缺安装包、预发布、重复或异常资源均不提供升级', async () => {
+  const w = worker()
+  const release = publish(),
+    file = release.assets[0]
+  for (const data of [
+    null,
+    [],
+    { ...release, draft: true },
+    { ...release, prerelease: true },
+    { ...release, tag_name: 'v2.1.0-beta' },
+    { ...release, html_url: release.html_url + '?url=bad' },
+    ...[
+      [],
+      [file, file],
+      [{ ...file, state: 'open' }],
+      [{ ...file, size: 0 }],
+      [{ ...file, name: 'AutoDL-Watch-source.zip' }],
+      [{ ...file, browser_download_url: 'https://invalid.example/' }],
+      [{ ...file, browser_download_url: file.browser_download_url + '?x=1' }]
+    ].map((assets) => ({ ...release, assets }))
+  ]) {
+    w.mail.respond = async () => resultJSON(data)
+    assert.equal((await w.update('check')).ok, false)
+    assert.equal(w.upgrade.saved?.error, 'unavailable')
+    assert.equal((await w.update('download', { version: '1.10.0' })).ok, false)
+  }
+  assert.deepEqual(w.upgrade.downloads, [])
+})
+test('只下载本次查到的更高正式版本，过期、回拨、更换版本或修订号不符时拒绝重载', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100000 })
+  const w = worker()
+  for (const version of ['1.5.1', '1.7.0', '1.7.0.0', '1.10.0']) {
+    w.mail.respond = async () => resultJSON(publish(version))
+    assert.ok((await w.update('check')).ok)
+    assert.equal((await w.update('download', { version })).ok, version === '1.10.0')
+    assert.equal((await w.update('reload', { version, revision: 123 })).ok, false)
+  }
+  assert.deepEqual(w.upgrade.downloads, [projectReleases + '/download/v1.10.0/AutoDL-Watch-edge.zip'])
+  assert.equal(w.upgrade.reloads, 0)
+  assert.ok((await w.update('reload', { version: '1.10.0' })).ok)
+  for (const version of ['1.11.0', '1.10.0/../../other']) {
+    assert.equal((await w.update('reload', { version })).ok, false)
+  }
+  t.mock.timers.setTime(99000)
+  assert.equal((await w.update('reload', { version: '1.10.0' })).ok, false)
+  t.mock.timers.setTime(100000 + 86400000)
+  assert.equal((await w.update('download', { version: '1.10.0' })).ok, false)
+  assert.equal(w.upgrade.reloads, 1)
+})
+test('检查不会拖住任务。关闭、启动监控均取消在途检查，迟到回信不能覆盖设置', async () => {
+  for (const op of ['disable', 'start']) {
+    const w = worker()
+    let finish!: (v: Response) => void
+    w.mail.respond = () => new Promise((resolve) => (finish = resolve))
+    const inflight = w.update('enable')
+    await flush()
+    if (op === 'disable') await w.update('disable')
+    else {
+      await w.start()
+      assert.equal(w.state.job?.phase, 'MONITORING')
+      await w.send('stop')
+    }
+    assert.equal(w.mail.requests[0].options.signal?.aborted, true)
+    finish(resultJSON(publish()))
+    assert.equal((await inflight).ok, false)
+    assert.equal(w.upgrade.saved?.version, undefined)
+    assert.equal(w.upgrade.saved?.auto, op !== 'disable')
+    assert.equal(w.paid(), 0)
+  }
+})
+test('运行、暂停、待核对订单及其与模拟并存均阻止检查、下载和重载', async () => {
+  for (const phase of ['running', 'paused', 'locked', 'pending']) {
+    const w = worker()
+    const version = '1.10.0'
+    w.upgrade.saved = { auto: true, version, at: Date.now() }
+    if (['pending', 'locked'].includes(phase)) w.env.free = 2
+    await w.start()
+    if (phase === 'paused') await w.send('pause')
+    if (phase === 'pending') {
+      await w.send('autoScan')
+      await w.send('start', w.nonPaid('simulate'))
+      assert.ok(w.state.pendingOrder)
+    }
+    const snapshot = structuredClone(w.state)
+    const writes = w.env.writes
+    for (const op of ['check', 'automatic', 'enable', 'download', 'reload']) {
+      const r = await w.update(op, ['download', 'reload'].includes(op) ? { version } : {})
+      assert.equal(r.ok, false, phase + '/' + op)
+    }
+    assert.deepEqual(w.state, snapshot)
+    assert.equal(w.env.writes, writes)
+    assert.equal(w.mail.requests.length, 0)
+    assert.equal(w.upgrade.reloads, 0)
+    assert.equal(w.upgrade.downloads.length, 0)
+    assert.equal(w.paid(), ['locked', 'pending'].includes(phase) ? 1 : 0)
+  }
+})
+test('更新限流、断网、超时、异常响应或存储失败不影响原任务，也不直接重试', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 2000000 })
+  const w = worker(),
+    state = structuredClone(w.state)
+  w.mail.respond = async () =>
+    new Response('hidden detail', { status: 429, headers: { 'retry-after': '120' } })
+  assert.equal((await w.update('enable')).ok, false)
+  assert.equal(w.upgrade.saved?.error, 'rate')
+  w.restart()
+  t.mock.timers.tick(119999)
+  assert.equal((await w.update('check')).ok, false)
+  assert.equal(w.mail.requests.length, 1)
+  t.mock.timers.tick(1)
+  w.mail.respond = async () => {
+    throw Error('hidden detail')
+  }
+  assert.equal((await w.update('check')).ok, false)
+  assert.equal(w.upgrade.saved?.error, 'network')
+  w.mail.respond = ({ signal }) =>
+    new Promise((_, reject) => signal?.addEventListener('abort', () => reject(Error())))
+  const pending = w.update('check')
+  await flush()
+  t.mock.timers.tick(8000)
+  assert.equal((await pending).ok, false)
+  assert.equal(w.upgrade.saved?.error, 'timeout')
+  await w.update('automatic')
+  assert.equal(w.mail.requests.length, 3)
+  for (const r of [
+    new Response('oops', { status: 503 }),
+    new Response('[]'),
+    new Response('{', { headers: { 'content-type': 'application/json' } }),
+    resultJSON({ ...publish(), body: 'x'.repeat(132000) })
+  ]) {
+    w.mail.respond = async () => r
+    assert.equal((await w.update('check')).ok, false)
+    assert.equal(w.upgrade.saved?.error, 'unavailable')
+  }
+  assert.ok(!JSON.stringify(w.upgrade.saved).includes('hidden detail'))
+  w.upgrade.fail = true
+  const total = w.mail.requests.length
+  assert.equal((await w.update('check')).ok, false)
+  assert.equal(w.mail.requests.length, total)
+  assert.deepEqual(w.state, state)
+  assert.equal(w.env.writes, 0)
+})
+
+test('其他侧栏订阅共享手动查询，回执写入失败或中途重启均不会立刻重发', async () => {
+  const w = worker()
+  let release!: (r: Response) => void
+  w.mail.respond = () => new Promise((resolve) => (release = resolve))
+  const manual = w.update('check')
+  await flush()
+  const enabling = w.update('enable')
+  await flush()
+  assert.equal(w.mail.requests.length, 1)
+  assert.equal(w.upgrade.saved?.auto, true)
+  release(resultJSON(publish()))
+  assert.ok((await Promise.all([manual, enabling])).every((r) => r.ok))
+  assert.equal(w.upgrade.saved?.version, '1.10.0')
+  assert.ok(w.upgrade.saved?.auto)
+  const next = w.update('check')
+  await flush()
+  w.upgrade.fail = true
+  release(resultJSON(publish('1.11.0')))
+  assert.equal((await next).ok, false)
+  assert.equal(w.upgrade.saved?.error, 'interrupted')
+  w.upgrade.fail = false
+  w.restart()
+  await flush()
+  assert.ok((await w.update('automatic')).ok)
+  assert.equal(w.mail.requests.length, 2)
+  assert.equal(w.env.writes, 0)
+  assert.equal(w.upgrade.reloads, 0)
+})
+test('更新仅保存限长的公开摘要，不携带发布者、任意链接字段和服务端错误', async () => {
+  const w = worker()
+  const long = '测试'.repeat(98)
+  const raw = {
+    ...publish(),
+    author: { login: 'not-cached' },
+    body: ['## 更新', '- ' + long, '- **第二条**', '- 第三条', '- not-cached'].join('\n'),
+    url: 'not-cached'
+  }
+  w.mail.respond = async () => resultJSON(raw)
+  assert.equal((await w.update('check')).ok, true)
+  assert.equal(w.upgrade.saved?.notes?.split('\n').length, 3)
+  assert.equal(w.upgrade.saved?.notes?.split('\n')[0].length, 150)
+  assert.ok(w.upgrade.saved?.notes?.includes('第二条'))
+  assert.ok(!JSON.stringify(w.upgrade.saved).includes('not-cached'))
+  assert.deepEqual(Object.keys(w.upgrade.saved!).sort(), ['at', 'auto', 'notes', 'version'])
+  w.mail.respond = async () => new Response('not-cached', { status: 503 })
+  const r = await w.update('check')
+  assert.equal(r.ok, false)
+  assert.ok(!JSON.stringify([r, w.upgrade.saved]).includes('not-cached'))
+  assert.ok(!w.upgrade.saved?.version)
+  assert.equal((await w.update('reload', { version: '1.10.0' })).ok, false)
+  assert.equal(w.upgrade.reloads, 0)
 })

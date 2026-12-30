@@ -1,4 +1,4 @@
-# AutoDL Watch 1.6.2 网页适配
+# AutoDL Watch 1.7.0 网页适配
 
 扩展仅操作 `https://www.autodl.com` 上的可见网页。定位依据是页面路径、控件关系、列名、选中状态和可见文本。表头、身份或费用无法唯一核实时，停止相关操作。
 
@@ -85,7 +85,7 @@
 
 [Chromium 标签 API](https://developer.chrome.com/docs/extensions/reference/api/tabs)中的 `url` 表示最后提交的顶层地址。导航尚未提交时，在拥有相应站点权限的范围内可以同时得到 `pendingUrl`。两者可能相同。不能用地址相同或旧表仍可见来证明刷新已经完成。通过 [onUpdated](https://developer.chrome.com/docs/extensions/reference/api/tabs#event-onUpdated) 接续，并在读页前后核实实际状态。[PerformanceNavigationTiming](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceNavigationTiming) 可区分响应结束、旧文档卸载、文档可交互和加载结束。
 
-本机在一个附有浏览器调试连接的标签上观察到两次长导航。主文档响应均在 100 毫秒内结束，旧文档卸载分别约在 246 秒和 88 秒后才开始。另一次普通刷新在约 1.5 秒内完成。没有证据把长等待全部归于网络、站点或某个扩展。新开的普通标签能自动读取，单次刷新后也可正常使用。原标签恢复与重新连接调试工具的时间接近，这是一条待核实的线索。详见[读页验收](test-report.md#真实页面与操作)。
+本机在一个附有浏览器调试连接的标签上观察到两次长导航。主文档响应均在 100 毫秒内结束，旧文档卸载分别约在 246 秒和 88 秒后才开始。另一次普通刷新在约 1.5 秒内完成。没有证据把长等待全部归于网络、站点或某个扩展。新开的普通标签能自动读取，单次刷新后也可正常使用。原标签恢复与重新连接调试工具的时间接近，这是一条待核实的线索。此处是实机历史观察。本版的慢导航回环验收见[回归与故障注入](test-report.md#回归与故障注入)。
 
 内容脚本在 [document_end](https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run_time) 注入。安装更新不会补发已经完成的加载事件。更新前打开且没有新内容脚本的页面需要刷新一次。使用现有站点权限和侧栏按钮完成，不向任意页面动态注入脚本。
 
@@ -158,4 +158,10 @@
 
 ### 更新解压版
 
-依据 [Chrome 扩展重载说明](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#reload)，更改后台和清单后应重新加载扩展，更改内容脚本后还需重新加载网页。独立 Edge 验收在同一路径写入新文件并重启时，遇到过新清单配旧后台的情况。更新应显式重载。程序不会为了切换版本自动重启正在运行的任务。
+[Edge 本地安装和重载](https://learn.microsoft.com/en-us/microsoft-edge/extensions/getting-started/extension-sideloading#locally-updating-an-extension-reload)要求先更新本地目录，再重新加载。[Edge 自动更新机制](https://learn.microsoft.com/en-us/microsoft-edge/extensions/update/auto-update)针对商店或受支持的已打包分发。本项目提供普通解压版 ZIP，浏览器不会将 GitHub 附件当作已签名的自动更新包。侧栏调用 [runtime.reload](https://developer.chrome.com/docs/extensions/reference/api/runtime#method-reload) 只重载扩展，不能写入用户的安装目录。内容脚本需要在新网页文档中载入，参见[扩展重载说明](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#reload)。
+
+[GitHub 最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)读取公开仓库不需要令牌。它与主分支文件和最近一次代码提交没有必然对应关系。只看本项目 Latest，不遍历历史版本。发布者应把新版本设为正式版并附上名称正确的安装包。按 [Chromium 版本规则](https://developer.chrome.com/docs/extensions/reference/manifest/version)逐段比较，不按字符串比较。项目仅处理三或四段数字标签，例如 `v1.7.0`。预发布、草稿和不合规则的标签不会提供下载。
+
+GitHub REST API 的 [CORS 策略](https://docs.github.com/en/rest/using-the-rest-api/using-cors-and-jsonp-to-make-cross-origin-requests)允许普通跨源读取。实测无 GitHub 主机权限时，原连接策略阻止访问，精确允许版本路径后请求成功。查询只使用固定的 HTTPS 地址，省略凭据和引荐信息，不跟随重定向。CORS 或站点策略发生变化时，检查可能失败，不会退回抓取其他网页。[匿名请求有共享额度](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)，自动检查取本机时钟，每 24 小时至多一次。网络或限流异常不重试，接口拒绝或限流时至少等待一分钟，并参考服务端可读取的限流时间。
+
+打开发布页和下载是显式的浏览器导航。GitHub 可将附件请求重定向到其文件服务。运行时核对发布元数据与标准安装包地址，无法替用户验证磁盘上的 ZIP。隔离测试另行核对文件摘要，过程见[版本更新验收](test-report.md#版本更新验收)。

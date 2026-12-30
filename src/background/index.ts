@@ -32,6 +32,7 @@ import {
   tabInfo
 } from './browser'
 import { notify } from './notify'
+import { cancelUpdate, updateCommand } from './updates'
 import { alertByEmail, emailCommand, permissionRemoved } from './email'
 import { addCatalog, pagePath } from '../catalog'
 import {
@@ -626,6 +627,7 @@ async function run(msg: Message, token: number, clicked?: Promise<chrome.tabs.Ta
         const lists = tabs.flatMap((t) =>
           t.id !== undefined && !t.discarded && !t.frozen && pagePath(t.url) === LIST ? [t.id] : []
         )
+        cancelUpdate()
         await new Workflow(io).start(input, s.bind, lists)
         return
       }
@@ -643,6 +645,7 @@ async function run(msg: Message, token: number, clicked?: Promise<chrome.tabs.Ta
         const job = currentJob()
         check(msg.revision === s.revision && !unresolved(job), '状态已变化，请重新核对', '任务')
         if (job.errors >= job.plan.failures) job.errors = 0
+        cancelUpdate()
         await new Workflow(io).cycle(job, 'resume')
         return
       }
@@ -781,6 +784,13 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
     (sender.documentLifecycle && sender.documentLifecycle !== 'active')
   )
     return
+  if (m.channel === 'watch-update') {
+    // 出网仅来自可信侧栏。错误由更新卡片处理，不写入任务状态或日志。
+    void queue(async () => updateCommand(m, await load(), queue))
+      .then((r) => ('done' in r ? r.done : r))
+      .then(reply, () => reply({ ok: false, message: '更新操作未完成，请检查本机存储及扩展状态。' }))
+    return true
+  }
   if (m.channel === 'watch-email') {
     // 邮件设置与回执独立处理。网络等待及服务端错误都不能进入业务队列。
     void emailCommand(m).then(reply, () =>

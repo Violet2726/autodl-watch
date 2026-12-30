@@ -501,3 +501,68 @@ export function emailStatus(v: unknown): v is EmailStatus {
     (v.at === undefined || int(v.at, 0, 8640000000000000))
   )
 }
+
+// 更新只接受本项目使用的正式数字版本，按 Edge 的分段数值顺序比较。
+export function releaseVersion(v: unknown): v is string {
+  if (!text(v, 23)) return false
+  const parts = v.split('.')
+  return (
+    (parts.length === 3 || parts.length === 4) &&
+    parts.every((n) => /^(?:0|[1-9]\d{0,4})$/.test(n) && Number(n) <= 65535) &&
+    parts.some((n) => n !== '0')
+  )
+}
+export function compareVersion(a: string, b: string) {
+  const x = a.split('.'),
+    y = b.split('.')
+  for (let i = 0; i < 4; i++) {
+    const gap = Number(x[i] ?? 0) - Number(y[i] ?? 0)
+    if (gap) return gap
+  }
+  return 0
+}
+export const updateErrors = {
+  interrupted: '上次检查没有完成，可手动重试。',
+  unavailable: '暂时无法确认可下载的正式版，请稍后再试。',
+  network: '无法连接 GitHub，请检查网络后重试。',
+  timeout: '连接 GitHub 超时，请稍后再试。',
+  rate: 'GitHub 请求受限，请稍后再试。'
+}
+export interface Updates {
+  auto: boolean
+  at?: number
+  version?: string
+  notes?: string
+  error?: keyof typeof updateErrors
+  retryAt?: number
+}
+export function updateSettings(v: unknown): Updates | undefined {
+  if (v === undefined) return { auto: false }
+  if (
+    !object(v) ||
+    typeof v.auto !== 'boolean' ||
+    !Object.keys(v).every((k) => ['auto', 'at', 'version', 'notes', 'error', 'retryAt'].includes(k))
+  )
+    return
+  if (v.at === undefined) return Object.keys(v).length === 1 ? { auto: v.auto } : undefined
+  if (!int(v.at, 1, 8640000000000000)) return
+  if (v.error !== undefined) {
+    if (
+      typeof v.error !== 'string' ||
+      !Object.hasOwn(updateErrors, v.error) ||
+      v.version !== undefined ||
+      v.notes !== undefined
+    )
+      return
+    if (v.retryAt !== undefined && (v.error !== 'rate' || !int(v.retryAt, v.at, 8640000000000000))) return
+  } else if (
+    !releaseVersion(v.version) ||
+    v.retryAt !== undefined ||
+    (v.notes !== undefined && !text(v.notes, 480))
+  )
+    return
+  return v as unknown as Updates
+}
+export const updateDue = (v: Updates, now: number) =>
+  !v.at || (now - v.at >= 86400000 && now >= (v.retryAt ?? 0))
+export type UpdateReply = { ok: boolean; message?: string }

@@ -4,14 +4,15 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createHash, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
-import { existsSync, readFileSync, mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs'
+import { existsSync, readFileSync, mkdtempSync, writeFileSync, mkdirSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { list, plan, source, host } from '../tests/fixture.ts'
 import { scope } from '../src/authorization.ts'
 
 const [before, after] = process.argv.slice(2)
-assert.ok(before && after, '依次传入 v1.5.1 或 v1.6.1 的基线目录和当前扩展目录')
+assert.ok(before && after, '依次传入已验证的基线扩展和当前扩展目录')
 const edge = ['ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA']
   .map((k) => join(process.env[k] ?? '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'))
   .find(existsSync)
@@ -58,6 +59,10 @@ async function probe({ setup, list, plan, source, host, scope, site, key, versio
       return
     }
     check(marks.testBuild === version)
+    step = 'unique test panel'
+    check(
+      (await chrome.tabs.query({})).filter((t) => t.url === chrome.runtime.getURL('panel.html')).length === 1
+    )
     const now = Date.now()
     if (setup) {
       await chrome.storage.session.set({ firstStage: true })
@@ -127,7 +132,7 @@ async function probe({ setup, list, plan, source, host, scope, site, key, versio
           at: now,
           ...(version === '1.5.1' ? { next: now + 1100 } : { stamp: 'saved-config' })
         },
-        ...(version === '1.6.1' ? { emailLimit: { until: now + 1100, delay: 1100 } } : {}),
+        ...(version !== '1.5.1' ? { emailLimit: { until: now + 1100, delay: 1100 } } : {}),
         emailKey: key
       })
       await wait(() => $('phase').textContent.includes('核对'))
@@ -163,6 +168,22 @@ async function probe({ setup, list, plan, source, host, scope, site, key, versio
       $('emailButton').click()
       check(!$('emailKey').value && $('emailService').value === 'service_mock' && !$('emailTest').disabled)
       $('emailClose').click()
+      step = 'protected updates'
+      $('version').click()
+      check(
+        $('updates').open && !$('updateGuard').hidden && $('checkUpdate').disabled && $('autoUpdate').disabled
+      )
+      $('updates').close()
+      for (const op of ['check', 'automatic', 'enable', 'download', 'reload']) {
+        const denied = await chrome.runtime.sendMessage({
+          channel: 'watch-update',
+          op,
+          revision: state.revision,
+          ...((op === 'download' || op === 'reload') && { version: '9.0.0' })
+        })
+        check(denied?.ok === false && denied.message.includes('订单'))
+      }
+      check(!(await local.get('updates')).updates)
       step = 'protect'
       const reply = await chrome.runtime.sendMessage({
         channel: 'watch-panel',
@@ -185,7 +206,8 @@ async function run(folder, setup) {
   if (setup) {
     const sha = {
       '1.5.1': '3ef53ea568984c33ea181f07a0246d03e8498e9f46c2d346ce2aee1e38a20959',
-      '1.6.1': '2a1ec7d62251fe9aa15f7edb33eeae145ac8aafa789f3d126f86c832fb229b8a'
+      '1.6.1': '2a1ec7d62251fe9aa15f7edb33eeae145ac8aafa789f3d126f86c832fb229b8a',
+      '1.6.2': 'e52888aea4dd0f578df0dd9f972940bb29f41bc54b28427bd33d042e2339d446'
     }[manifest.version]
     assert.equal(createHash('sha256').update(read('worker.js')).digest('hex'), sha)
   } else assert.equal(manifest.version, JSON.parse(readFileSync('manifest.json', 'utf8')).version)
@@ -231,9 +253,10 @@ async function run(folder, setup) {
     ])
       writeFileSync(join(ext, f), readFileSync(join(folder, f)))
     const entry = 'chrome.storage.session.set({testBuild:' + JSON.stringify(manifest.version) + '});'
+    // 只在显式重载到验收完成之间重开一次。下一次冷启动由外部驱动开页，避免两个测试面板互相写入。
     const reopen = setup
       ? ''
-      : "chrome.runtime.onInstalled.addListener(async()=>{if((await chrome.storage.local.get('reloadRequested')).reloadRequested) await chrome.tabs.create({url:chrome.runtime.getURL('panel.html')})});"
+      : "chrome.runtime.onInstalled.addListener(async()=>{if((await chrome.storage.local.get('cachedBuild')).cachedBuild) await chrome.tabs.create({url:chrome.runtime.getURL('panel.html')})});"
     writeFileSync(join(ext, 'worker.js'), entry + reopen + '\n' + read('worker.js'))
     writeFileSync(join(ext, 'manifest.json'), JSON.stringify(manifest))
     writeFileSync(join(ext, 'panel.html'), read('panel.html'))
@@ -307,5 +330,5 @@ try {
   await run(after, false)
 } finally {
   if (resolve(root, '..') === resolve(tmpdir()) && root.startsWith(join(tmpdir(), 'watch-upgrade-')))
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 })
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
 }

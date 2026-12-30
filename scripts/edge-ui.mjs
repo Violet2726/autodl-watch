@@ -11,7 +11,7 @@ const timing = outputPath === '--timing',
   out = timing ? undefined : outputPath
 if (out) await mkdir(out, { recursive: true })
 const version = JSON.parse(await readFile(join(dist, 'manifest.json'))).version
-const base = version === '1.5.1'
+const hasUpdates = (await readFile(join(dist, 'panel.html'), 'utf8')).includes('id="updates"')
 const widths = [
   [260, 425, 1],
   [320, 540, 1.25],
@@ -19,9 +19,14 @@ const widths = [
   [400, 800, 1.5],
   [520, 880, 1.25]
 ]
-const cards = base
-  ? { email: 'emailButton', plans: 'manage' }
-  : { email: 'emailButton', plans: 'manage', filters: 'filterEntry', run: 'runEntry', help: 'help' }
+const cards = {
+  email: 'emailButton',
+  plans: 'manage',
+  filters: 'filterEntry',
+  run: 'runEntry',
+  help: 'help',
+  ...(hasUpdates && { updates: 'version' })
+}
 const cases = [
   'first',
   'empty',
@@ -119,6 +124,20 @@ function setup({ source, plan, host, list, scope, cards }) {
     }
     if (name === 'task') {
       await chrome.storage.local.set({ lastDraft: { account: list.account, sourceId: source.id, plan } })
+      await frame()
+    }
+    if (cards.updates && name === 'updates' && matchMedia('(prefers-color-scheme: dark)').matches) {
+      await chrome.storage.local.set({
+        updates: {
+          auto: false,
+          at: Date.now(),
+          version: '1.8.0',
+          notes: '调整选择型号时的提示。\n改善窄侧栏中的文字排版。'
+        }
+      })
+      await frame()
+    } else if (cards.updates && (name === 'long' || name === 'first')) {
+      await chrome.storage.local.remove('updates')
       await frame()
     }
     const s = state()
@@ -231,6 +250,10 @@ function setup({ source, plan, host, list, scope, cards }) {
       access: modal ? !!modal.getAttribute('aria-labelledby') : true,
       mode: document.querySelector('[data-mode].active')?.dataset.mode,
       phase: $('phase').textContent,
+      ...(cards.updates && {
+        versionVisible: visible($('version')),
+        showDownload: visible($('downloadUpdate'))
+      }),
       authorized: $('payConsent').checked || $('permission').checked,
       order: visible($('tracking')),
       stop: visible($('stop')),
@@ -380,6 +403,8 @@ async function inspect(profile) {
           const file = width + '-' + theme + '-' + name
           if (
             entry.overflow.length ||
+            (hasUpdates &&
+              (!entry.versionVisible || entry.showDownload !== (theme === 'dark' && name === 'updates'))) ||
             entry.fontSizes.some((v) => v < 13) ||
             entry.fontSizes[0] !== 14 ||
             entry.width !== width ||
@@ -400,8 +425,7 @@ async function inspect(profile) {
             errors.push(file + ' wrong state')
           if (out) await snap(file)
           if (cards[name]) {
-            if (!entry.modal || !entry.inside || (!base && !entry.access))
-              errors.push(file + ' dialog semantics')
+            if (!entry.modal || !entry.inside || !entry.access) errors.push(file + ' dialog semantics')
             await key('Tab', 9)
             if (
               !(await evaluate("!!document.querySelector('dialog[open]')?.contains(document.activeElement)"))

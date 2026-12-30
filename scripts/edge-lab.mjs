@@ -1,7 +1,8 @@
 // 仅用于发行验收和性能实验。浏览器实例、用户目录和回环站点均为本次测试独占。
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -173,6 +174,12 @@ export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [] }
         write(file, local)
       }
     }
+    // 回环验收与性能实验不访问真实 GitHub，即使合成偏好意外开启也由 CSP 阻止。
+    manifest.content_security_policy.extension_pages =
+      manifest.content_security_policy.extension_pages.replace(
+        ' https://api.github.com/repos/Violet2726/autodl-watch/releases/latest',
+        ''
+      )
     const header = prepare({ site, relay, read, write, manifest })
     if (mode) {
       // 授权流程另行验证。吞吐量测量只改变临时副本的本机授权与模拟服务行为。
@@ -260,7 +267,9 @@ export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [] }
   } finally {
     server.close()
     server.closeAllConnections()
-    if (resolve(root, '..') === resolve(tmpdir()) && root.startsWith(join(tmpdir(), 'watch-trial-')))
-      rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 500 })
+    // Windows 上 Edge 子进程释放临时文件可能稍晚。清理只作用于本次创建的目录。
+    assert.equal(resolve(root, '..'), resolve(tmpdir()))
+    assert.ok(root.startsWith(join(tmpdir(), 'watch-trial-')))
+    await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 })
   }
 }

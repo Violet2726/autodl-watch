@@ -35,7 +35,11 @@ const run = spawnSync(
 if (run.error) throw run.error
 assert.equal(run.status, 0, 'Edge 无法启动测试配置')
 assert.ok(run.stdout.includes('<strong>' + manifest.name + '</strong>'), '扩展名称与侧栏不一致')
-assert.ok(run.stdout.includes('id="version">v' + manifest.version + '</small>'), '扩展未加载或面板版本不符')
+assert.equal(
+  run.stdout.match(/<button id="version"[^>]*>v([\d.]+)<\/button>/)?.[1],
+  manifest.version,
+  '扩展未加载或面板版本不符'
+)
 assert.ok(run.stdout.includes('data-mode="simulate" class="active"'), '初次运行未选中模拟模式')
 assert.ok(run.stdout.includes('id="start" disabled'), '未绑定页面时启动操作应不可用')
 console.log('Edge 已加载 ZIP 解压目录并运行侧栏页面，版本 ' + manifest.version)

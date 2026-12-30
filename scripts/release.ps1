@@ -50,12 +50,12 @@ $files = @(
 )
 $include = [ordered]@{
     'src' = 'audio.ts authorization.ts catalog.ts domain.ts filters.ts protocol.ts workflow.ts github.svg icon.svg icon16.png icon32.png icon48.png icon128.png'
-    'src\background' = 'browser.ts email.ts index.ts notify.ts'
+    'src\background' = 'browser.ts email.ts index.ts notify.ts updates.ts'
     'src\content' = 'actions.ts catalog.ts confirmation.ts dom.ts index.ts watch.ts'
     'src\panel' = 'index.ts panel.css panel.html sync.ts'
     'tests' = 'catalog.test.ts confirmation.test.ts fixture.ts navigation.test.ts panel.test.ts safety.test.ts watch.test.ts worker.test.ts workflow.test.ts'
-    'scripts' = 'build.mjs edge-check.mjs edge-email.mjs edge-ui.mjs edge-upgrade.mjs edge-lab.mjs edge-smoke.mjs measure.mjs release.ps1 report.mjs sample.py trace.py verify.mjs'
-    'docs' = 'architecture.md audit.md maintenance.md metrics.md preview.png preview-dark.png preview-order.png preview-narrow.png research.md samples.json.gz test-report.md user-guide.md'
+    'scripts' = 'build.mjs edge-check.mjs edge-email.mjs edge-ui.mjs edge-upgrade.mjs edge-updates.mjs edge-lab.mjs edge-smoke.mjs measure.mjs release.ps1 report.mjs sample.py trace.py verify.mjs'
+    'docs' = 'architecture.md audit.md maintenance.md metrics.md preview.png preview-dark.png preview-order.png preview-narrow.png preview-update.png research.md samples.json.gz test-report.md user-guide.md'
 }
 foreach ($dir in $include.Keys) {
     $expected = $include[$dir].Split(' ')
@@ -90,6 +90,8 @@ try {
     }
     node.exe --import tsx scripts/measure.mjs (Join-Path $stage 'edge') 10 1 latehour --bill
     if ($LASTEXITCODE -ne 0) { throw 'Edge replaced bill with delayed charge failed' }
+    node.exe scripts/edge-updates.mjs (Join-Path $stage 'edge') (Join-Path $stage 'AutoDL-Watch-edge.zip')
+    if ($LASTEXITCODE -ne 0) { throw 'Edge update workflow failed' }
     node.exe scripts/edge-email.mjs (Join-Path $stage 'edge')
     if ($LASTEXITCODE -ne 0) { throw 'Edge email validation failed' }
     node.exe --import tsx scripts/edge-ui.mjs (Join-Path $stage 'edge')

@@ -1480,3 +1480,112 @@ test('已启用邮箱默认显示测试操作，展开引导和复制失败不�
   assert.equal(node('emailKey').value, '')
   assert.equal(requests.length, 0)
 })
+
+test('版本卡片默认静默，手动确认与自动偏好分开，纯文本展示并在任务期间拦截操作', async (t) => {
+  const p = await localPanel({})
+  t.after(() => p.w.close())
+  const { node, w, emit, requests } = p
+  const modal = w.document.querySelector<HTMLDialogElement>('#updates')!
+  modal.showModal = () => {
+    modal.open = true
+  }
+  modal.close = () => {
+    modal.open = false
+  }
+  assert.equal(requests.length, 0)
+  node('version').click()
+  assert.ok(modal.open)
+  assert.ok(!node('autoUpdate').checked)
+  assert.ok(node('downloadUpdate').hidden)
+  node('checkUpdate').click()
+  await nextFrame()
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].channel, 'watch-update')
+  assert.equal(requests[0].op, 'check')
+  assert.equal(node('autoUpdate').checked, false)
+  const entry = { auto: false, at: Date.now(), version: '1.5.1' }
+  emit({ updates: { newValue: entry } }, 'local')
+  assert.match(node('updateState').textContent!, /本机版本较新/)
+  assert.ok(node('downloadUpdate').hidden)
+  emit({ updates: { newValue: { ...entry, version: manifest.version } } }, 'local')
+  assert.match(node('updateState').textContent!, /已是最新/)
+  assert.ok(!node('version').hasAttribute('data-new'))
+  emit(
+    { updates: { newValue: { ...entry, version: '20.0.0', notes: '<img src=x onerror=alert(0)>\n第二条' } } },
+    'local'
+  )
+  assert.equal(node('releaseNotes').children.length, 2)
+  assert.ok(!node('releaseNotes').querySelector('img'))
+  assert.equal(node('downloadUpdate').hidden, false)
+  assert.ok(node('version').hasAttribute('data-new'))
+  node('downloadUpdate').click()
+  node('reloadUpdate').click()
+  assert.equal(requests.length, 1, '脚本合成事件不能下载或重载')
+  node('autoUpdate').click()
+  await nextFrame()
+  assert.equal(requests.at(-1)?.op, 'enable')
+  emit({ updates: { newValue: { ...entry, auto: true, version: '20.0.0' } } }, 'local')
+  assert.ok(node('autoUpdate').checked)
+  emit({ updates: { newValue: { auto: true, at: Date.now() - 86400001, version: '20.0.0' } } }, 'local')
+  assert.ok(node('downloadUpdate').hidden)
+  emit({ updates: { newValue: { auto: true, at: Date.now(), version: 'broken' } } }, 'local')
+  assert.ok(!node('autoUpdate').checked && node('downloadUpdate').hidden)
+  assert.ok(!node('version').hasAttribute('data-new'))
+  emit({ updates: { newValue: { ...entry, auto: true, version: '20.0.0' } } }, 'local')
+  emit({ state: { newValue: { revision: 7, logs: [false] } } }, 'local')
+  node('version').click()
+  assert.ok(node('checkUpdate').disabled && node('reloadUpdate').disabled && node('downloadUpdate').disabled)
+  assert.equal(requests.length, 2)
+})
+test('版本自动检测仅在可见时检查，关闭后不重试，首读与其他面板的开关事件合并', async (t) => {
+  for (const enabled of [true, false]) {
+    const sent: { op: string; channel: string }[] = []
+    const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), { runScripts: 'outside-only' }).window
+    t.after(() => w.close())
+    const visible = (value: string) => {
+      Object.defineProperty(w.document, 'visibilityState', { configurable: true, value })
+      w.document.dispatchEvent(new w.Event('visibilitychange'))
+    }
+    visible('hidden')
+    let changed!: (event: object, area: string) => void
+    const update = (auto: boolean, at?: number) =>
+      changed({ updates: { newValue: at ? { auto, at, version: '1.7.0' } : { auto } } }, 'local')
+    Object.assign(w, {
+      chrome: {
+        runtime: {
+          getManifest: () => manifest,
+          sendMessage: async (m: (typeof sent)[number]) => {
+            sent.push(m)
+            return { ok: true }
+          }
+        },
+        storage: {
+          onChanged: { addListener: (fn: typeof changed) => (changed = fn), removeListener() {} },
+          local: {
+            get: async (keys: string[]) => {
+              assert.ok(keys.includes('updates'))
+              update(enabled)
+              return { updates: { auto: !enabled }, state: { revision: 0, logs: [], presets: [] } }
+            }
+          }
+        }
+      }
+    })
+    w.eval(readFileSync('dist/panel.js', 'utf8'))
+    await nextFrame()
+    assert.equal(sent.length, 0)
+    visible('visible')
+    await nextFrame()
+    assert.equal(sent.length, enabled ? 1 : 0)
+    if (enabled) assert.deepEqual([sent[0].channel, sent[0].op], ['watch-update', 'automatic'])
+    update(enabled, Date.now())
+    visible('hidden')
+    visible('visible')
+    await nextFrame()
+    assert.equal(sent.length, enabled ? 1 : 0)
+    update(false)
+    visible('visible')
+    await nextFrame()
+    assert.equal(sent.length, enabled ? 1 : 0)
+  }
+})
