@@ -17,7 +17,7 @@ import {
   type Source,
   type Catalog
 } from './domain'
-import { hourly, presets, reasons, runSettings, sameOffer, validModel, validate } from './filters'
+import { hourly, matches, presets, reasons, runSettings, sameOffer, validModel, validate } from './filters'
 import type { Start } from './workflow'
 
 export function object(v: unknown): v is Record<string, unknown> {
@@ -197,19 +197,18 @@ function jobFields(v: unknown): v is Job {
     id: nonempty(v.id),
     phase: text(v.phase) && Object.hasOwn(phases, v.phase),
     mode: v.mode === 'simulate' || v.mode === 'watch' || v.mode === 'once',
-    source: source(v.source) && v.source.id === v.sourceId,
+    source: v.source === undefined ? v.mode === 'watch' && v.listTab === -1 && v.baselineComplete === false
+      : source(v.source) && v.source.id === v.sourceId,
     sourceId: id(v.sourceId),
     account: account(v.account),
     plan: !!validate(v.plan),
     tab: int(v.tab, -1),
     listTab: int(v.listTab, -1),
-    reopenedList: v.reopenedList === undefined || (v.reopenedList === true && v.baselineComplete === true),
     started: int(v.started, 1),
     until: int(v.until, v.started + 1),
     ended: v.ended === undefined || int(v.ended, 1),
     next: int(v.next),
     last: int(v.last),
-    sourceCheckedAt: v.sourceCheckedAt === undefined || int(v.sourceCheckedAt, 1),
     checks: int(v.checks),
     errors: int(v.errors, 0, 100),
     lastError: text(v.lastError, 256),
@@ -217,7 +216,7 @@ function jobFields(v: unknown): v is Job {
     waitForStock: typeof v.waitForStock === 'boolean',
     baseline:
       v.baseline.length <= 2000 &&
-      v.baseline.includes(v.sourceId) &&
+      (v.source === undefined ? !v.baseline.length : v.baseline.includes(v.sourceId)) &&
       v.baseline.every(id) &&
       new Set(v.baseline).size === v.baseline.length,
     baselineComplete: typeof v.baselineComplete === 'boolean',
@@ -250,8 +249,7 @@ function storedJob(j: unknown): j is Job {
   const transaction =
     phase === 'CONFIRMING' || phase === 'VERIFYING' || phase === 'REJECTED' || (paid && recorded)
   if (
-    source.region !== plan.region ||
-    source.status !== '已关机' ||
+    (source && (source.region !== plan.region || source.status !== '已关机')) ||
     (j.tab >= 0 && j.tab === j.listTab) ||
     (j.checks === 0) !== (j.last === 0) ||
     (j.last && j.last < j.started) ||
@@ -263,7 +261,7 @@ function storedJob(j: unknown): j is Job {
     (transaction && (!paid || !picked)) ||
     recorded !== !!j.result ||
     (recorded && (!picked || mode === 'simulate' || (!paid && !j.result?.id))) ||
-    (!paid && (authorization || j.waitForStock)) ||
+    (!paid && authorization) || (mode === 'watch' && j.waitForStock) ||
     (paid &&
       (!j.baselineComplete ||
         !authorization ||
@@ -276,10 +274,13 @@ function storedJob(j: unknown): j is Job {
   )
     return false
   // 存档是核对证据。可执行授权仅由工作流在启动、恢复与提交时核实。
+  if (mode === 'watch' && phase === 'READY' && !picked)
+    return j.hosts.length === 1 && matches(j.hosts[0], plan, j.last, undefined, mode)
   if (picked) {
     const row = j.hosts.find((h) => h.selected)
     if (
       (!transaction && !recorded && !(phase === 'READY' && !paid)) ||
+      !source ||
       !picked.selected ||
       !row ||
       !sameOffer(row, picked) ||
@@ -362,7 +363,6 @@ export function command(v: unknown): asserts v is Command {
   if (v.op === 'scan') {
     check(
       (v.diskFor === undefined || id(v.diskFor)) &&
-        (v.freshDisk === undefined || (v.freshDisk === true && id(v.diskFor))) &&
         (v.contextOnly === undefined || (v.contextOnly === true && v.diskFor === undefined)),
       error
     )
@@ -373,8 +373,9 @@ export function command(v: unknown): asserts v is Command {
   validate(v.plan)
   if (v.op === 'configure' || v.op === 'inspect' || v.op === 'reloadCheck') {
     check(v.diskGB === undefined || int(v.diskGB, 1), error)
-    check(v.onStock === undefined || v.onStock === true, error)
+    check(v.mode === undefined || v.mode === 'watch' || v.mode === 'once' || v.mode === 'simulate', error)
     check(v.refresh === undefined || (v.op === 'reloadCheck' && v.refresh === true), error)
+    check(v.documentKey === undefined || (v.op === 'reloadCheck' && nonempty(v.documentKey, 64)), error)
     return
   }
   if (v.op === 'enter') return
@@ -384,7 +385,6 @@ export function command(v: unknown): asserts v is Command {
       ((v.op === 'select' && (v.taskId === undefined || nonempty(v.taskId))) ||
         (v.op === 'recheck' && v.taskId === undefined && v.expected.selected) ||
         (v.op === 'confirmOnce' &&
-          int(v.sourceUntil, 1) &&
           nonempty(v.taskId) &&
           v.expected.selected &&
           v.prompt === CREATE_PROMPT)),

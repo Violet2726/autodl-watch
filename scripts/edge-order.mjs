@@ -1,4 +1,4 @@
-// 在回环页让同一订单分别在两次点击后出现缺货提示。绝不打开真实实例。
+// 回环页分别核对两个非付费入口和两次付费点击后的缺货保护。绝不打开真实实例。
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { runEdgeTrial } from './edge-lab.mjs'
@@ -6,19 +6,88 @@ import { scope } from '../src/authorization.ts'
 import { adaMarkup, listMarkup, paidCard, source } from '../tests/fixture.ts'
 
 const dir = process.argv[2] || 'dist'
+const alerts = process.argv[3] === '--alerts'
+const delayed = process.argv[3] === '--source'
+assert.ok(alerts || delayed || !process.argv[3])
 const card = paidCard()
 const plan = { ...card.plan, interval: 0.1 }
 const auth = scope(createHash('sha256').update('fixture').digest('hex'), source.id, plan, true)
 const shell = '<!doctype html><meta charset="utf-8"><style>td,body{white-space:pre-line}label,span{display:inline-block}</style><body>'
 
-function sourcePage() {
+function sourcePage(id, menu, stockOnly) {
+  const cells = document.querySelector('tbody tr').cells
+  cells[1].innerHTML = '<div class="cell"><div><div class="status"><span>已关机</span></div>' +
+    '<div class="gpuTips"><span>GPU充足</span></div></div></div>'
+  // 打开来源绝不需要实际开机。误点时由动作断言拦截。
+  const power = document.createElement('button')
+  power.type = 'button'
+  power.textContent = '开机'
+  power.onclick = () => { new Image().src = '/event?key=power&t=' + Date.now() }
+  cells[3].prepend(power)
+  // 普通提示可与详情同编号，只有后者具备磁盘结构。
+  const tip = document.createElement('div')
+  tip.className = 'light el-popper is-light'
+  tip.id = 'el-popper-17'
+  tip.setAttribute('role', 'tooltip')
+  tip.hidden = true
+  document.body.prepend(tip)
   const b = document.querySelector('button[ariadescribedby]')
-  const box = document.getElementById(b.getAttribute('ariadescribedby'))
-  b.onmouseenter = () => { box.hidden = false }
+  const box = document.querySelector('.el-popover#' + b.getAttribute('ariadescribedby'))
+  b.onmouseenter = () => {
+    if (stockOnly) new Image().src = '/event?key=unexpectedDisk&t=' + Date.now()
+    box.hidden = false
+  }
   b.onmouseleave = () => { box.hidden = true }
+  if (!menu) return
+  const more = document.querySelector('button[aria-controls]')
+  more.setAttribute('aria-haspopup', 'list')
+  more.outerHTML = '<div class="el-dropdown">' + more.outerHTML + '</div>'
+  document.body.insertAdjacentHTML('beforeend',
+    '<ul hidden class="el-dropdown-menu" id="dropdown-menu-1"><li aria-disabled="false"><span>克隆实例</span></li></ul>' +
+    '<div hidden class="copy-dialog" role="dialog"><div class="el-dialog__title">克隆实例</div>克隆后源实例不受影响' +
+    '<label><input type="checkbox" disabled checked>系统盘</label><label><input type="checkbox">数据盘</label>' +
+    '优化稀疏文件拷贝<div class="el-switch" role="switch" aria-checked="false"><input type="checkbox"></div>' +
+    '<div class="el-dialog__footer">今天剩余克隆次数：1次<button type="button">取消</button><button type="button">继续</button></div></div>')
+  const list = document.querySelector('.el-dropdown-menu')
+  const dialog = document.querySelector('.copy-dialog')
+  document.querySelector('.el-dropdown').onmouseenter = () => { list.hidden = false }
+  list.querySelector('li').onclick = () => { list.hidden = true; dialog.hidden = false }
+  dialog.querySelector('button:last-child').onclick = () => {
+    if (dialog.querySelector('label input:not(:disabled)').checked)
+      location.assign('/cloneInstance?id=' + id + '&copy_data_disk=1&expand_size=0&ft_sparse=')
+  }
 }
 
+// 单独测后台清单的分批渲染。只使用两个版本都能核实的普通表格和账单。
+function delayedSource(html) {
+  const mark = (key) => { new Image().src = '/event?key=' + key + '&t=' + Date.now() }
+  const render = () => {
+    document.body.insertAdjacentHTML('beforeend', html)
+    const button = document.querySelector('button[ariadescribedby]')
+    const box = document.querySelector('.el-popover')
+    button.onmouseenter = () => {
+      box.hidden = false
+      if (!document.getElementById('new-list')) return
+      const amount = box.querySelector('.harDisk > div:last-child span:not(.label)')
+      amount.textContent = '免费:0GB  付费:0GB'
+      mark('hover')
+      setTimeout(() => {
+        amount.textContent = '免费:20GB  付费:0GB'
+        mark('disk')
+      }, 130)
+    }
+    button.onmouseleave = () => { box.hidden = true }
+    if (document.getElementById('new-list')) mark('render')
+  }
+  if (document.getElementById('new-list')) setTimeout(render, 160)
+  else render()
+}
 function clonePage(prompt, stage) {
+  const sum = document.querySelector('.pay-wrap .sum')
+  const [hour, day] = sum.children
+  day.insertAdjacentHTML('beforeend','<span class="iconfont icon-wenhao"></span>')
+  if (stage !== 'source') hour.insertAdjacentHTML('beforeend','<span class="price-tooltip">费用明细</span>')
+  sum.prepend(day)
   const mark = (key) => { new Image().src = '/event?key=' + key + '&t=' + Date.now() }
   const row = document.querySelector('tbody tr')
   const radio = row.querySelector('input')
@@ -45,6 +114,7 @@ function clonePage(prompt, stage) {
       row.cells[3].textContent = '2 / 4'
       mask.remove()
       mark('available')
+      // 全程不给单价。只看库存的任务必须在这一轮提醒，绝不能点选。
     }, 100)
     setTimeout(() => {
       refresh.setAttribute('aria-busy','false')
@@ -76,7 +146,7 @@ function clonePage(prompt, stage) {
   }
 }
 
-async function panel(site, id, plan, scope) {
+async function panel(site, id, plan, scope, entry, mode) {
   const state = async () => (await chrome.storage.local.get('state')).state
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   const wait = async (fn) => {
@@ -90,11 +160,62 @@ async function panel(site, id, plan, scope) {
   }
   const out = (data) => { new Image().src = site + '/done?out=' + encodeURIComponent(JSON.stringify(data)) }
   try {
-    await chrome.tabs.create({ url: site + '/console/instance/list', active: false })
-    const tab = await chrome.tabs.create({
+    const list = await chrome.tabs.create({ url: site + '/console/instance/list', active: entry === 'list' })
+    const tab = entry === 'list' ? list : await chrome.tabs.create({
       url: site + '/cloneInstance?id=' + id + '&copy_data_disk=1&expand_size=0&ft_sparse=', active: true
     })
-    const s = await wait((s) => s?.bind?.tab === tab.id && s.bind.page.hosts.length)
+    const s = await wait((s) => s?.bind?.tab === tab.id && (s.bind.page.hosts ?? s.bind.page.sources)?.length)
+    if (mode) {
+      // 走面板控件和实际通知 API。测试页、权限确认及音频文档只存在于临时 Edge。
+      const field = (name) => document.getElementById(name)
+      const change = (name, value) => {
+        field(name).value = value
+        for (const event of ['input', 'change']) field(name).dispatchEvent(new Event(event, { bubbles:true }))
+      }
+      const start = field('start')
+      document.querySelector('[data-mode=' + mode + ']').click()
+      change('models', plan.models.join(', '))
+      change('count', String(plan.count))
+      const notifications = async () => Object.keys(await chrome.notifications.getAll()).length
+      if (mode === 'watch') {
+        if (!start.disabled || field('permission').checked) throw Error('未确认许可却允许监控')
+        field('permission').click()
+      }
+      await wait(() => !start.disabled && field('source').value === id && field('copy').checked)
+      if (entry === 'source' || mode === 'watch') {
+        let captured = false
+        chrome.storage.onChanged.addListener((changes, area) => {
+          if (area !== 'local' || captured || changes.state?.newValue?.job?.phase !== 'READY') return
+          captured = true
+          new Image().src = site + '/event?key=result&t=' + Date.now()
+        })
+      }
+      start.click()
+      if (mode === 'watch') {
+        await wait((s) => s?.job?.phase === 'MONITORING' && s.job.checks === 1 && s.job.next)
+        if (await notifications() || await chrome.offscreen.hasDocument()) throw Error('无库存就提醒')
+      }
+      const {job} = await wait((s) => s?.job?.phase === 'READY' && s.bind?.page.kind === 'clone')
+      // 跨过下一轮刷新时机，确认停止、没有重复通知或付费痕迹。
+      await pause(entry === 'source' ? 200 : 1500)
+      const last = await state()
+      if (entry === 'source') {
+        const remaining = (await chrome.tabs.query({})).filter((t) => t.url === site + '/console/instance/list')
+        if (remaining.length !== 1 || remaining[0].id !== list.id || remaining[0].active ||
+            last.job.listTab !== list.id || (await chrome.tabs.get(tab.id)).active !== true)
+          throw Error('核对结束后未保留原列表、脚本新开了多余标签或转移了焦点')
+      }
+      if (last.job.id !== job.id || last.job.phase !== 'READY' || last.job.next ||
+          last.job.authorization || last.job.attempted || last.job.checks !== job.checks ||
+          !field('stop').hidden || last.logs.some((l) => /提醒失败|未能送达|通知超时/.test(l.message)))
+        throw Error('命中后未停止、派发异常或发生付费尝试')
+      if (mode==='watch' && (job.source || job.listTab!==-1 || job.picked || job.hosts.length!==1 ||
+          job.hosts[0].selected || job.hosts[0].cents!==null || !field('tracking').hidden ||
+          !field('brief').textContent.includes('未选机'))) throw Error('库存提醒不得选机、核价或建立订单记录')
+      out({mode:job.mode, checks:job.checks, phase:job.phase, disk:job.source?.diskGB, cents:job.picked?.cents,
+        selected:!!job.picked?.selected, notices:await notifications(), audio:await chrome.offscreen.hasDocument()})
+      return
+    }
     const input = { tab: tab.id, documentKey: s.bind.page.documentKey, sourceId: id, mode: 'once',
       plan, permission: true,
       authorization: { issued: Date.now(), scope, platformAllowed: true, acceptPlatformRate: true } }
@@ -113,35 +234,67 @@ async function panel(site, id, plan, scope) {
   } catch (e) { out({ error: String(e) }) }
 }
 
-for (const stage of ['create','continue']) {
+const cases = delayed ? [['source', 'simulate']] : alerts
+  ? [['list','simulate'],['clone','simulate'],['list','watch'],['clone','watch']]
+  : [['create'],['continue']]
+for (const [stage, mode] of cases) {
   const trace = {}
+  let lists = 0
   const result = await runEdgeTrial(dir, {
     timeout: 36000,
     prepare({site, read, write}) {
       for (const name of ['content.js','worker.js']) {
-        const code = read(name).replaceAll('https://www.autodl.com', site)
+        let code = read(name).replaceAll('https://www.autodl.com', site)
           .replaceAll('www.autodl.com','本地站点')
-          .replace(/async function notify\([^)]*\)\s*\{/, '$& return [];')
+        if (!mode) code = code.replace(/async function notify\([^)]*\)\s*\{/, '$& return [];')
+        if (delayed && name === 'content.js') {
+          // 只将首份合成清单的导航时间提前，避免每个样本为过期空等 25 秒。
+          code = code.replace('documentAt=()=>Math.floor(window.performance.timeOrigin)',
+            '$&-(location.pathname.includes("instance/list")&&!document.getElementById("new-list")?30000:0)')
+          assert.ok(code.includes('#new-list') || code.includes('getElementById("new-list")'))
+        }
         assert.ok(code.includes(site) && !code.includes('autodl.com'))
         write(name, code)
       }
       write('panel.js',read('panel.js')+'\n;('+panel+')('+
-        [site,source.id,plan,auth].map((v) => JSON.stringify(v)).join(',')+');')
+        [site,source.id,plan,mode ? null : auth,stage,mode ?? null].map((v) => JSON.stringify(v)).join(',')+');')
     },
     serve(url, res) {
       res.setHeader('Content-Type','text/html; charset=utf-8')
       if (url.pathname === '/event') {
         const key = url.searchParams.get('key')
         ;(trace[key] ??= []).push(Number(url.searchParams.get('t')))
-      } else if (url.pathname === '/console/instance/list')
-        return res.end(shell+listMarkup+'<script>('+sourcePage+')()</script>')
-      else if (url.pathname === '/cloneInstance')
-        return res.end(shell+card.html.replace('2 / 4','0 / 4')+'<script>('+clonePage+')('+
+      } else if (url.pathname === '/console/instance/list') {
+        if (delayed) {
+          if (++lists === 2) trace.reload = [Date.now()]
+          return res.end(shell + (lists === 2 ? '<div id="new-list"></div>' : '') +
+            '<script>(' + delayedSource + ')(' + JSON.stringify(listMarkup) + ')</script>')
+        }
+        return res.end(shell+listMarkup+'<script>('+sourcePage+')('+JSON.stringify(source.id)+','+(stage==='list')+','+(mode==='watch')+')</script>')
+      } else if (url.pathname === '/cloneInstance')
+        return res.end(shell+(mode === 'simulate' ? card.html : card.html.replace('2 / 4','0 / 4'))+'<script>('+clonePage+')('+
           JSON.stringify(adaMarkup)+','+JSON.stringify(stage)+')</script>')
       res.end()
     }
   })
   const data = JSON.parse(result.output)
+  assert.equal(trace.power, undefined)
+  if (mode) {
+    const hit = mode === 'watch'
+    assert.deepEqual(data, {mode, checks:hit ? 2 : 1, phase:'READY', ...(hit ? {} : {disk:20,cents:320}),
+      selected:!hit, notices:Number(hit), audio:hit})
+    if (delayed) {
+      const original = result.version === '1.8.0' || result.version === '1.8.3'
+      assert.equal(lists, original ? 2 : 1)
+      assert.deepEqual(Object.keys(trace).sort(), original
+        ? ['disk','hover','reload','render','result','selected'] : ['result','selected'])
+      assert.ok(trace.result[0] >= trace.selected[0])
+    } else assert.deepEqual(Object.keys(trace).sort(), hit ? ['available','refresh','result'] : ['selected'])
+    if (hit) assert.ok(trace.result[0] >= trace.available[0])
+    for (const entries of Object.values(trace)) assert.equal(entries.length, 1)
+    console.log(JSON.stringify({version:result.version, entry:stage, ...data, trace}))
+    continue
+  }
   assert.deepEqual(data, {phase:'VERIFYING',locked:true,stock:true,clicksProtected:true,checks:2})
   for (const key of ['refresh','available','selected','create','shortage'])
     assert.equal(trace[key]?.length, 1, key)

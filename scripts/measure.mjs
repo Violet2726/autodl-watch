@@ -18,6 +18,7 @@ assert.ok(
   [
     'normal',
     'simulate',
+    'simulateWait',
     'watch',
     'preselected',
     'latefee',
@@ -332,7 +333,7 @@ function workerProbe() {
 async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, launched, fixture, light) {
   if (document.readyState !== 'complete')
     await new Promise((resolve) => window.addEventListener('load', resolve, { once: true }))
-  const readOnly = scenario === 'watch' || scenario === 'simulate'
+  const readOnly = ['watch','simulate','simulateWait'].includes(scenario)
   const time = () => performance.timeOrigin + performance.now()
   const send = async (op, args) => {
     const res = await chrome.runtime.sendMessage({ channel: 'watch-panel', op, ...args })
@@ -596,7 +597,7 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
             documentKey: s.bind.page.documentKey,
             sourceId,
             permission: scenario !== 'simulate',
-            mode: readOnly ? scenario : 'once',
+            mode: readOnly ? (scenario === 'simulateWait' ? 'simulate' : scenario) : 'once',
             plan,
             ...(!readOnly && {
               authorization: { scope, issued: Date.now(), platformAllowed: true, acceptPlatformRate: true }
@@ -641,11 +642,12 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
             throw Error('延迟日费未在提交前拦截')
           continue
         }
+        const stockOnly = scenario === 'watch' && j.listTab === -1
         if (
           j.phase !== (readOnly ? 'READY' : 'VERIFYING') ||
           j.errors ||
-          !j.picked ||
-          j.picked.cents !== (scenario === 'slow' ? 310 : 320)
+          (stockOnly ? j.picked || j.source || j.hosts.length !== 1 || j.hosts[0].cents !== null :
+            j.picked?.cents !== (scenario === 'slow' ? 310 : 320))
         )
           throw Error(j.phase + ' ' + j.reason)
         const { messages, candidate, lock, storage, api } = await measure()
@@ -664,19 +666,12 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
           const select = messages.find((m) => m.op === 'select')
           const last = messages.find((m) => m.op === 'recheck')
           if (
-            !at ||
-            !start ||
-            !select ||
-            j.attempted ||
-            counts.select !== 1 ||
-            counts.create ||
-            counts.continue ||
-            final.job.id !== j.id ||
-            final.job.hosts.length !== n ||
-            !final.job.hosts.some((h) => h.selected && h.id === j.picked.id) ||
-            messages.some((m) => m.op === 'confirmOnce') ||
-            at < select.end ||
-            hidden
+            !at || !start || j.attempted || j.authorization || counts.create || counts.continue ||
+            final.job.id !== j.id || messages.some((m) => m.op === 'confirmOnce') || hidden ||
+            (stockOnly
+              ? select || last || counts.select || messages.some(m=>m.op==='scan' && m.t>=start)
+              : !select || counts.select !== 1 || at < select.end ||
+                !final.job.hosts.some((h) => h.selected && h.id === j.picked.id))
           )
             throw Error('只读任务的最终状态、点击或诊断记录不符')
           const ms = (v) => +v.toFixed(3)
@@ -686,9 +681,10 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
             scenario,
             checks: j.checks,
             ready: ms(at - start),
-            candidate: ms(candidate - start),
-            selected: ms(t.select - start),
-            quote: ms(select.end - start),
+            candidate: stockOnly ? null : ms(candidate - start),
+            selected: stockOnly ? null : ms(t.select - start),
+            quote: stockOnly ? null : ms(select.end - start),
+            preparation: stockOnly ? null : Number(j.reason.match(/提交准备 (\d+) 毫秒/)?.[1] ?? NaN),
             finalRead: last ? ms(last.end - last.t) : 0,
             finalChecks: counts.recheckStart ?? 0,
             bytes: messages.reduce((b, m) => b + m.bytes, 0),
@@ -697,7 +693,7 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
             prices,
             hidden,
             writes: writes.length,
-            clicks: counts.select
+            clicks: counts.select ?? 0
           })
           await chrome.tabs.remove(tab)
           continue
@@ -748,6 +744,7 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
           quote: round(quote - t.stock),
           lock: round(lock - t.stock),
           send: round(last('confirmOnce').t - t.stock),
+          preparation: j.attempted-j.last,
           create: round(t.create - t.stock),
           confirm: round(t.continue - t.stock),
           verify: round(phase('VERIFYING') - t.stock),

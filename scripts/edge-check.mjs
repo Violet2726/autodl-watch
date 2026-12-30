@@ -52,6 +52,10 @@ function website(round, last, prompt, rowCount, stall, tail, race, replay, nativ
   row.querySelector('input').onchange = () => {
     row.querySelector('label').setAttribute('aria-checked', 'true')
     mark('selected')
+    if (race) setTimeout(() => {
+      row.cells[3].textContent = '0 / 4'
+      mark('lost')
+    }, 35)
     // 先变单卡价，整机费用稍后更新，核价期间不得点击创建。
     if (prompt) {
       row.querySelector('.price span').textContent = '￥3.10'
@@ -63,10 +67,11 @@ function website(round, last, prompt, rowCount, stall, tail, race, replay, nativ
     copy.querySelector('.machineId').textContent = 'F' + i + '机'
     row.parentElement.append(copy)
   }
+  let unpriced
   if (tail && round === last && rowCount > 1) {
-    // 命中页第一行库存足够但缺少单价，真正的候选在末行。监控和付费都要越过首行。
+    // 命中页第一行库存足够但缺少单价，模拟和实单都优先末行可核价候选。
     const first = row.nextElementSibling
-    first.cells[3].textContent = '2 / 4'
+    unpriced = first
     first.querySelector('.price span').textContent = '待报价'
     first.querySelector('input').onchange = () => mark('unexpected')
     row.parentElement.append(row)
@@ -160,19 +165,12 @@ function website(round, last, prompt, rowCount, stall, tail, race, replay, nativ
       if (round === last)
         setTimeout(() => {
           mark('available')
+          if (unpriced) unpriced.cells[3].textContent = '2 / 4'
           row.cells[3].textContent = '2 / 4'
         }, 320)
     },
     { once: true }
   )
-  if (race && round === last) {
-    const channel = new BroadcastChannel('stock')
-    channel.onmessage = () => {
-      row.cells[3].textContent = '0 / 4'
-      mark('lost')
-      channel.postMessage('removed')
-    }
-  }
   const create = document.querySelector('.operation button')
   create.onclick = () => {
     if (!prompt || round !== last || document.querySelector('.sum .num').textContent !== '6.20')
@@ -188,7 +186,7 @@ function website(round, last, prompt, rowCount, stall, tail, race, replay, nativ
   }
 }
 // 列表入口只做无库存的模拟与暂停检查，不能触发交易夹具。
-function sourceMenu(sourceId, race, stale, timeline) {
+function sourceMenu(sourceId, stale, timeline) {
   const mark = (key) => {
     if (timeline) new Image().src = '/log?key=' + key + '&time=' + Date.now()
   }
@@ -199,16 +197,7 @@ function sourceMenu(sourceId, race, stale, timeline) {
   let reads = 0
   details.onmouseenter = () => {
     mark('diskHover')
-    if (++reads === 2 && race) {
-      // 由来源复核触发掉卡，目标页确认修改之后才交付容量。
-      const channel = new BroadcastChannel('stock')
-      channel.onmessage = () => {
-        popup.hidden = false
-        channel.close()
-      }
-      channel.postMessage('remove')
-      return
-    }
+    reads++
     if (reads > 1 && stale) {
       new Image().src = '/log?key=expiredDisk'
       return
@@ -248,7 +237,8 @@ async function panel(
   timeline,
   dormant,
   discardBefore,
-  native
+  native,
+  simulate
 ) {
   if (document.readyState !== 'complete')
     await new Promise((resolve) => window.addEventListener('load', resolve, { once: true }))
@@ -279,7 +269,7 @@ async function panel(
   const send = (op, data = {}) => chrome.runtime.sendMessage({ channel: 'watch-panel', op, ...data })
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   chrome.runtime.onMessage.addListener((m) => {
-    if (m.profile) counts.push(m.profile)
+    if (Number.isInteger(m.profile)) counts.push(m.profile)
   })
   const discardOnce = (id) => {
     discardBefore = 0
@@ -437,7 +427,8 @@ async function panel(
       })
       return
     }
-    document.querySelector('[data-mode=watch]').click()
+    if (simulate) click('untilStock')
+    else document.querySelector('[data-mode=watch]').click()
 
     if (recovery) {
       const boot = async () => (await chrome.storage.session.get('boot')).boot
@@ -469,30 +460,17 @@ async function panel(
         throw Error('未观察到工作进程回收及同任务恢复')
       const unloaded = await chrome.tabs.discard(list.id)
       if (!unloaded?.discarded) throw Error('未卸载后台列表')
-      await until((s) => s.job.listTab === unloaded.id && s.job.phase === 'MONITORING', '列表卸载后任务异常')
+      await until((s) => s.job.listTab === -1 && s.job.phase === 'MONITORING', '提醒错误依赖列表')
       click('pause')
       await until((s) => s.job.phase === 'PAUSED' && !start.disabled, '列表卸载后无法暂停')
       start.click()
       const awake = (
-        await until((s) => s.job.phase === 'MONITORING' && s.job.checks === 3, '无法重新核对原列表')
+        await until((s) => s.job.phase === 'MONITORING' && s.job.checks === 3, '无法继续读表')
       ).job
-      const current = await chrome.tabs.get(awake.listTab)
-      const reopened = awake.listTab !== list.id
-      if (
-        awake.id !== first.id ||
-        awake.errors ||
-        current.discarded ||
-        current.frozen ||
-        current.active ||
-        current.status !== 'complete' ||
-        current.windowId !== list.windowId ||
-        !(await chrome.tabs.get(tab.id)).active ||
-        reopened !== !!awake.reopenedList ||
-        reservations !== Number(reopened) ||
-        (reopened && !(await chrome.tabs.get(list.id)).discarded)
-      )
-        throw Error('恢复列表时任务、校验或前台异常')
-      list.id = awake.listTab
+      const reopened = !(await chrome.tabs.get(unloaded.id)).discarded
+      if (awake.id !== first.id || awake.errors || awake.listTab !== -1 || reopened ||
+          !(await chrome.tabs.get(tab.id)).active || reservations) throw Error('监控无故唤醒来源')
+      list.id = unloaded.id
       await stop()
 
       const before = await watch(2)
@@ -608,7 +586,7 @@ async function panel(
         continue
       const observedAt = Date.now()
       if (timeline) {
-        const source = await chrome.tabs.get(j.listTab)
+        const source = await chrome.tabs.get(simulate ? list.id : j.listTab)
         note('result', source)
         note('clone', await chrome.tabs.get(tab.id))
         if (j.reopenedList) {
@@ -640,7 +618,10 @@ async function panel(
         reason: j.reason,
         errors: j.errors,
         checks: j.checks,
-        match: j.picked?.id,
+        match: j.picked?.id ?? (j.mode === 'watch' && j.phase === 'READY' ? j.hosts[0]?.id : undefined),
+        mode: j.mode,
+        stockOnly: j.mode === 'watch' && j.listTab === -1,
+        observedAt,
         attempted: !!j.attempted,
         times: [...times],
         counts: [...counts],
@@ -652,7 +633,7 @@ async function panel(
       }
       if (orderPlan && j.phase === 'READY') {
         if (j.picked?.cents !== 310 || j.source.diskGB !== 20 || !j.plan.copy)
-          throw Error('监控命中未核实新报价或源数据盘')
+          throw Error('模拟命中未核实新报价或源数据盘')
         // 只在回环测试副本中发送本地夹具的授权消息，不模拟真实用户勾选。
         let bound
         do {
@@ -665,7 +646,7 @@ async function panel(
           !bound.bind.page.hosts.some((h) => h.selected && h.id === j.picked.id)
         )
         if (!document.getElementById('stop').hidden || document.getElementById('settings').hidden)
-          throw Error('提醒命中后应允许直接配置下一轮')
+          throw Error('模拟命中后应允许直接配置下一轮')
         const request = {
           revision: bound.revision,
           input: {
@@ -704,6 +685,7 @@ async function panel(
         }
         await until((s) => s.bind?.tab === list.id && s.job.phase === 'RECORDED', '核对后未返回列表')
         document.querySelector('[data-mode=simulate]').click()
+        click('oneRound')
         set('source', sourceId)
         set('models', 'TEST GPU')
         set('interval', '60')
@@ -832,7 +814,7 @@ function serve(u, res, req) {
         '<script>(' +
         sourceMenu +
         ')(' +
-        [JSON.stringify(source.id), race, stale, timeline].join(',') +
+        [JSON.stringify(source.id), stale, timeline].join(',') +
         ')</script>'
     )
   }
@@ -975,7 +957,8 @@ const { output: raw, version } = await runEdgeTrial(dist, {
           timeline,
           dormant,
           discardFrozen ? rounds : discardNow ? -1 : 0,
-          native
+          native,
+          (order || race || native || timeline || stale || tail) && manifest.version !== '1.8.0'
         ]
           .map((v) => JSON.stringify(v))
           .join(',') +
@@ -1058,7 +1041,11 @@ if (replay) {
       r.finalDiskMs = last('diskPainted')
       r.resultMs = r.observedAt - zero
       if (r.phase === 'READY') {
-        assert.ok(r.resultMs >= r.finalHoverMs && r.finalHoverMs >= delta('available', 'selected'))
+        if (r.mode === 'simulate') {
+          assert.equal(r.finalHovers, 0)
+          assert.equal(totalListLoads, 1)
+        } else assert.ok(r.resultMs >= r.finalHoverMs && r.finalHoverMs >= 0 && r.finalHovers === 1)
+        assert.ok(r.resultMs >= delta('available', 'selected'))
         if (r.reopened) assert.ok(r.finalDiskMs >= r.finalHoverMs && r.resultMs >= r.finalDiskMs)
       }
     }
@@ -1080,7 +1067,8 @@ if (replay) {
         round,
         listLoads,
         intervals,
-        selectMs: delta('available', 'selected'),
+        selectMs: r.stockOnly ? null : delta('available', 'selected'),
+        resultMs: r.observedAt - Number(events.find((e) => e.key === 'available')?.time),
         filterMs: events
           .filter((e) => e.key === 'remove')
           .map((e) => e.time - events.find((a) => a.key === 'add' && a.round === e.round).time),
@@ -1090,11 +1078,12 @@ if (replay) {
     if (timeline) {
       assert.equal(r.interval, dormant ? 47 : 1)
       assert.ok(r.lifecycle.findLast((entry) => entry[1] === 'clone')?.[3])
-      assert.equal(r.reused, !r.reopened)
+      if (r.mode !== 'simulate') assert.equal(r.reused, !r.reopened)
       assert.equal(r.reservations, Number(r.reopened))
       if (r.reopened) assert.deepEqual([listLoads, totalListLoads, r.finalHovers], [2, 2, 1])
-      if (discardNow) assert.ok(r.reopened && r.lifecycle.some((x) => x[1] === 'forced' && x[5]))
-      assert.equal(r.writes, rounds + r.listReplacements)
+      if (discardNow) assert.ok((r.reopened || (r.mode==='simulate' && totalListLoads===1)) &&
+        r.lifecycle.some((x) => x[1] === 'forced' && x[5]))
+      assert.equal(r.writes, rounds + (r.mode==='simulate' ? 0 : r.listReplacements))
       assert.equal(r.hiddenRows, 0)
       if (dormant)
         assert.ok(
@@ -1103,7 +1092,7 @@ if (replay) {
         )
     }
     if (stale) {
-      assert.ok(listLoads >= 2)
+      assert.equal(totalListLoads, 1)
       assert.ok(!events.some((e) => e.key === 'expiredDisk'))
     }
     if (timeline && r.phase === 'PAUSED') {
@@ -1136,15 +1125,18 @@ if (replay) {
       assert.equal(round, rounds)
       assert.equal(r.match, 'Z2机')
       assert.equal(r.attempted, false)
-      assert.equal(r.counts.length, rounds)
+      assert.equal(r.counts.length, rounds - Number(r.stockOnly))
       // 空轮只在读取新表时解析价格。首次监听与到期检查均先查库存。
       assert.ok(
         r.counts.slice(1, -1).every((count) => count <= rowCount),
         '无库存页面重复解析报价'
       )
       assert.equal(r.times.length, rounds + 1)
-      assert.equal(events.filter((e) => e.key === 'selected').length, 1)
-      assert.ok(delta('available', 'selected') >= 0)
+      assert.equal(events.filter((e) => e.key === 'selected').length, r.stockOnly ? 0 : 1)
+      if (r.stockOnly) {
+        assert.equal(totalListLoads,1)
+        assert.ok(r.observedAt >= Number(events.find(e=>e.key==='available').time))
+      } else assert.ok(delta('available', 'selected') >= 0)
       assert.ok(!events.some((e) => e.key === 'unexpected'))
       assert.equal(events.filter((e) => e.key === 'unpriced').length, tail && rowCount > 1 ? 1 : 0)
       if (order) assert.equal(r.hiddenRows, 0, '隐藏的主机页发生渲染')

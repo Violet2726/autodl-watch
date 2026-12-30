@@ -3,6 +3,7 @@ import {
   defaults,
   MIN_REFRESH_SECONDS,
   type Host,
+  type Mode,
   type Plan,
   type Preset,
   type RunSettings
@@ -116,7 +117,7 @@ export function versionOK(v: string, min: string) {
   return true
 }
 export const FRESH = 25000
-export function reasons(h: Host, p: Plan, now: number, sourceDiskGB?: number): string[] {
+export function reasons(h: Host, p: Plan, now: number, sourceDiskGB?: number, mode?: Mode): string[] {
   const r: string[] = []
   if (!Number.isSafeInteger(h.at) || h.at <= 0 || now < h.at || now - h.at > FRESH) r.push('快照已过期')
   if (!p.models.includes(h.gpu)) r.push('型号不符')
@@ -133,6 +134,13 @@ export function reasons(h: Host, p: Plan, now: number, sourceDiskGB?: number): s
     r.push('库存无效')
   else if (h.free < p.count) r.push('空闲不足')
   if (!h.enabled) r.push('页面不可选')
+  if (!/^[A-Za-z0-9-]+机$/.test(h.id)) r.push('主机编号未知')
+  if (mode === 'watch') {
+    if (p.minExpand && (h.expand === null || h.expand < p.minExpand)) r.push('可扩容不足或未知')
+    if (p.cuda && (/^99(?:\.|$)/.test(h.cuda) || !versionOK(h.cuda, p.cuda))) r.push('CUDA 不符或未知')
+    if (p.driver && !versionOK(h.driver, p.driver)) r.push('驱动不符或未知')
+    return r
+  }
   if (p.copy && sourceDiskGB !== undefined && h.disk !== null && h.disk < sourceDiskGB)
     r.push('免费盘小于源数据盘 ' + sourceDiskGB + ' GB')
   if (h.vram === null || !Number.isFinite(h.vram) || h.vram <= 0) r.push('显存未知')
@@ -150,12 +158,11 @@ export function reasons(h: Host, p: Plan, now: number, sourceDiskGB?: number): s
   else if (!versionOK(h.cuda, p.cuda))
     r.push(h.cuda && p.cuda ? 'CUDA ' + h.cuda + ' 不满足 ≥ ' + p.cuda : 'CUDA 版本未知')
   if (!versionOK(h.driver, p.driver)) r.push(h.driver && p.driver ? '驱动不符' : '驱动版本未知')
-  if (!/^[A-Za-z0-9-]+机$/.test(h.id)) r.push('主机编号未知')
   return r
 }
 // 热路径先排除空闲不足和禁用行。详细诊断只在需要显示或可能命中时计算。
-export function matches(h: Host, p: Plan, now: number, diskGB?: number) {
-  return h.enabled && h.free >= p.count && !reasons(h, p, now, diskGB).length
+export function matches(h: Host, p: Plan, now: number, diskGB?: number, mode?: Mode) {
+  return h.enabled && h.free >= p.count && !reasons(h, p, now, diskGB, mode).length
 }
 export function quotable(h: Host, p: Plan, now: number, diskGB?: number) {
   return matches(h, p, now, diskGB) && hourly(h, p.count) !== null

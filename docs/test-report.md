@@ -1,227 +1,162 @@
-# AutoDL Watch 1.8.0 测试报告
+# AutoDL Watch 1.8.4 测试报告
 
-2026 年 12 月 30 日，Windows 11 10.0.26300，Intel Core i5-12500H，Microsoft Edge 159.0.4402.78，Node.js 24.15.0，Python 3.12.3 和 psutil 7.2.1。[原始数据](samples.json.gz)支持[分布和逐批结果](metrics.md)复算。设计取舍见[质量审计](audit.md)。
+2026 年 12 月 30 日，Windows 11 10.0.26300，Intel Core i5-12500H，Microsoft Edge 159.0.4402.78，Node.js 24.15.0，Python 3.12.3 与 psutil。见[原始观测](samples.json.gz)、[全部分位数](metrics.md)、[质量审计](audit.md)与[平台依据](research.md)。
 
 ## 测试对象
 
 | 对象 | 标识 |
 | --- | --- |
-| 正式版基线 | [v1.7.0](https://github.com/Violet2726/autodl-watch/releases/tag/v1.7.0)，提交 `b51c790decd1c1f1ced5c5caa492328cc3d081d9` |
-| 基线安装包 SHA-256 | `a14b9888b4e4cb50c25a95450acab9983c548f95b2da8310d5ffb91f82cb917f` |
-| 本版 src/ 的 Git 树 | `3302faaf3fa98b5ed1ef44c35a43bf3b4b52696f` |
-| 本版后台脚本 SHA-256 | `9b07ccd78a41056fc70f0a2b406e14f4ab415eb8ce64b572e4bc7b75fc64a7b6` |
-| 本版安装包 SHA-256 | `1468fa52c11018f47b832367e208f6b6143f1865ce1a6028518431b0161df9da` |
+| 本地基线 | v1.8.0，提交 `394583b7ff0101241ddb620bee6e463672d0f485` |
+| 基线安装包 SHA-256 | `1468fa52c11018f47b832367e208f6b6143f1865ce1a6028518431b0161df9da` |
+| 新版 | v1.8.4，`src/` Git 树 `89d03088d4ef47d81e692da5b0b0550018a34804` |
+| 后台脚本 SHA-256 | `50093ef8f758083e19d9b1830bc835aa8af41178412c945ae6cbdaa8da45abe6` |
+| 安装包 SHA-256 | `39cbeb77a19305f930590e7404cee0cc16b360a4aacb139000ddea1d51826ae1` |
 
-两版均为 14 个安装文件。对照目录与对应安装包逐个文件核实。隔离 Edge 在临时扩展副本与合成账号上运行，测试标记不进入安装包。源码包摘要单独写入本地提交说明，避免把其自身摘要写入归档。
+比较使用本地上次提交附带的安装包及本版安装包解压目录。采样器在临时副本上把站点替换为本机回环页，加入阶段计时。正式文件不带插桩。存档逐文件校验源码、构建、测量脚本和预览图。源码包摘要记录在本地提交信息中，避免在包内自引用。两次个人浏览器调试之间用过的 v1.8.3 仅作为实机慢路径样本和升级来源，不混入主实验。
 
-## 库存刷新和频率
+## 个人 Edge 实机验收
 
-官网只测试了正常选机页面上的三次「刷新库存」。没有选择真实主机或点击创建。两次完整观察都看到主机表已结束加载，刷新按钮仍忙约 0.36 秒。[页面观察记录](research.md#刷新库存)列出具体时序。没有抓取登录信息、调用业务接口或测量服务器内部采集时间。
+只使用真实账号的非付费界面，未点击官网创建、开关机、扩容或修改源实例。以下为人工观察，未将个人截图、网页、订单、邮箱、凭据或访问参数写入样本包。
 
-在隔离 Edge 中让表格在约 400 毫秒结束加载、按钮在约 1 秒恢复。加载途中先给旧行显示假库存，最后一轮才出现有效库存。表格只有 10 行，每组只加载一个选机文档。每组的最后一列只有一次命中。
+| 本机实测 | 观察 |
+| --- | --- |
+| 列表进入克隆页，单轮模拟 | 匹配至提交准备 145 毫秒，未提交 |
+| 直接从克隆页模拟 | 181 毫秒，未提交 |
+| 旧选机页持续模拟 | 179 毫秒，命中后结束，未提交 |
+| 监控提醒 | 发现匹配库存，未执行点选和创建。侧栏显示已受理，本人收件箱出现对应时间和事件的新提醒 |
+| 页面切换与恢复 | 升级后重新连接两张已打开的实例列表。测试结束后恢复原型号、卡数、间隔与时长，侧栏显示已自动保存。只关闭测试创建的选机页 |
 
-| 读完后等待 | 点击 / 完成 | 实际刷新间隔中位数 | 最小–最大 | 末轮有卡至点选 |
-| --- | --- | --- | --- | --- |
-| 0.1 秒 | 31 / 31 | 1,055 ms | 1,046–1,068 ms | 13 ms |
-| 0.5 秒 | 11 / 11 | 1,055.5 ms | 1,048–1,062 ms | 30 ms |
-| 1 秒 | 11 / 11 | 1,426 ms | 1,418–1,431 ms | 12 ms |
+三次均为 RTX PRO 6000 × 1、复制数据盘、同地区、网页每小时报价 9.88 元。v1.8.3 的一次同型号同卡数模拟为 5,527 毫秒，当时同时观察到新开的临时清单页。主机编号、入口、时间与系统负载可能不同。样本只能说明该次等待消失，不能推断真实订单受理速度或抢卡成功率。
 
-在此条件下，把间隔从 1 秒减到 0.5 秒能更早发起下一轮，再降到 0.1 秒几乎无收益。第一次点击至末轮读表约 32 秒，跨过首次导航时限后仍能采用已核实的新库存。刷新未完成、控件错位、筛选变化、账号变化、网页限制或操作取消均不会在同轮追加刷新。
+本轮还在开发阶段验证过运行中来源禁用、文件存储页不刷新、切回列表自动绑定、两种复制方式、同机双卡、额外加载和可扩容下限。官网型号汇总有余量时，实际载入的 10 行也可能全部不可选。实机持续模拟缺货时从小窗暂停，检查次数停在 11。点「打开侧栏」看到同一读表时间与手动暂停。最终包对这两处控制做了隔离回放。
 
-这些数据不能确定 AutoDL 的缓存时长、许可频率或最快有效间隔。调试阶段有一次与其他测试抢占资源的 1 秒设置回放，出现了 4.214 和 4.635 秒的长间隔。该次用的是侧栏布局调整前的测试构建，未混入上表。浏览器调度不提供硬实时保证。
+## 计时口径
 
-## 创建阶段的库存竞争
+- **匹配至提交准备**从后台收到包含可用行的本轮读表回信开始，包含候选判断、选机、官网账单稳定、费用及前台检查，截止于付费锁写入前。模拟无付费授权和提交凭据，计时后使用共用的只读检查确认同页结果，不点击创建。抢卡还需要核实授权、持久化并回读提交锁、再检查选中行和费用，才可能点击。
+- **库存出现至创建**从回环网页修改库存开始，到该页测试按钮处理器被调用为止。含观察器、浏览器调度、进程通信、网页渲染、锁和检查。点击后的确认及网络受理分开记录。该指标只在隔离环境存在。
+- **库存提醒**从回环网页修改数量至面板观察到已保存的结果，不含桌面、声音和邮件投递。监控只看可选库存与用户筛选，未核实迁移和报价。
+- 25 秒只约束目标库存和报价。120 毫秒是点选后的账单稳定期，页面继续改写相关内容会延后读取。现有证据不足以安全删除该保护。来源只在启动时查一次。等卡期间本人需保持来源和磁盘不变、不从其他窗口或设备创建同类实例。未覆盖多设备竞争。
 
-模拟目标初始无卡，点击刷新完成后有卡但尚未显示价格，点选后才出现有效单价。下表从同一回环网页的事件处理器记录时间，均为功能验证。
+## 过期来源的隔离对照
 
-| 模拟报错 | 有卡至点选 | 有卡至模拟创建 | 创建 / 继续 | 结果 |
-| --- | --- | --- | --- | --- |
-| 创建后同步缺货 | 31 ms | 172 ms | 1 / 0 | VERIFYING，原锁保留 |
-| 点继续后异步缺货 | 20 ms | 166 ms | 1 / 1 | VERIFYING，原锁保留 |
+同机交叉运行两对。将首份合成清单的导航起点提前 30 秒，若再次打开清单，页面会延迟填表和补齐配置容量。基线两次点选至模拟结果的中位数为 3,845 毫秒。新版两次为 152 和 160 毫秒，中位数 156 毫秒。新版仅在启动时读取原列表，没有命中后读盘、开表或关表操作。这里只证明删除跨页依赖的效果，不证明源实例在等待期间没有变化。
 
-两次均拒绝再次开始、继续付费及清除。第一种情况不再点击「继续」。第二种情况只允许在同一任务中补充错误分类。创建前明确库存不足可以在持续模式退避。订单结果不明确时只允许核对。没有保留实际故障时的官网提示原文，因此不能把此前的未知消息确认成库存竞争。
+## 主要结果
 
-选中后保留 120 毫秒账单稳定保护，可与来源最终核实重叠。相同金额、选中标志及替换完整账单都不足以排除迟到的日费。单价、整机价和额外费用无法核实时不会创建。这里没有实际扣费实验。
+主实验使用 47 个独立浏览器会话，按任务交叉交换运行顺序。每版每个表规模只有 8 个常规隔离创建样本。另有同一版本两种模式的专项对比，每种 16 次。下表按毫秒列出中位数，括号内为最大值。小样本的 P95、P99 很容易等于最大值。[完整分布](metrics.md)保留不利样本。
 
-## 悬浮窗与界面验收
+| 观测 | v1.8.0 | v1.8.4 |
+| --- | ---: | ---: |
+| 10 行到货至隔离创建 | 162.1（183） | 157.25（168.5） |
+| 250 行到货至隔离创建 | 181.9（208） | 184.5（300.4） |
+| 1,000 行到货至隔离创建 | 254.25（327.7） | 273.8（415.6） |
+| 250 行到货至库存提醒状态 | 211.5（303.4） | 27.15（152.3） |
+| 250 行已有库存，启动至单轮模拟结果 | 218.05（360） | 197.2（321.8） |
+| 重开侧栏文档 | 25.6（54.1） | 22.3（29） |
 
-[展开预览](preview-mini.png)和[收起预览](preview-folded.png)来自加载本版 ZIP 解压副本的隔离 Edge，使用虚构的网页数据。
+**模拟与抢卡的可比性**　同一版、同一张 250 行合成表，首轮缺货，第二轮命中。持续模拟与隔离抢卡的提交准备中位数均为 150 毫秒，最大值分别为 177 和 256 毫秒。网页试选指令一致，最终只读检查与写锁并提交是不同操作。模拟不包括锁写入、最终派发和官网受理。
 
-- 初始无悬浮元素。点入口后展开为 252 × 120 CSS 像素，视口宽度保持 980。将标题向左拖动 180 像素、向下拖动 138 像素，随后收起到 196 × 42。重新加载选机页后仍为收起状态。
-- 调整到 260 × 425 后展开宽度为 229 像素，留出滚动条及两侧边距。点击暂停后实际任务进入 PAUSED。隐藏、打开侧栏和再次收起均未恢复任务，未出现付费尝试。实际侧栏由浏览器上下文和开合事件交叉检查。
-- 测试时发现临时面板的初始化脚本曾在真实侧栏中重复打开第二套夹具页面，造成切换时身份不符。限制首个测试面板才创建夹具后完整复验。没有放宽产品对活动标签的要求。
-- 侧栏的浅色与深色覆盖 260、320、370、400、520 像素五种宽度。200 个画面、60 次弹窗检查未报告溢出或越界，另查 100%、125%、150% 缩放。未实测所有操作系统的显示缩放、辅助技术和多显示器布局。
+250 行监控任务的消息中位数从 10.5 条降至 6 条，消息字节从 66,202.5 降至 33,126，任务写入从 4 次降至 3 次。提醒语义已改变，不能把这段提速用于推断付费下单。常规 250 行及 1,000 行隔离创建主样本变慢，未获得所有场景都更快的证据。
 
-## 版本更新验收
+## 资源与可重复性
 
-在模拟发布站点，首次打开自动查询一次。关闭后使记录过期并重新打开，保持静默。手动查一次仍为关闭。重新启用后，同日不重复请求，模拟超过 24 小时才再次查询。合计三次有效查询、一次下载。
+160 轮每版各一次，250 行，实际加载 160 份选机文档。末轮额外读到一次库存变化。两次都是 161 次检查、160 次监控写入、零异常、零真实创建。基线使用会选机的提醒，新版用持续模拟。到货至点选从 34 毫秒变为 86 毫秒，到结果从 2,271 降至 317 毫秒，命中后源盘悬停由一次变为零。
 
-安装包摘要与上表相符。先取消重载并确认原工作进程仍可用，再覆盖临时扩展目录并确认重载。新进程显示 v1.8.0，运行时长偏好和更新开关保留，没有恢复付费勾选。另用真实 v1.7.0 构建写入待核对订单，更新并再次冷启动，核对了原订单、草稿、预设、邮箱及默认值。待核对期间拒绝检查、下载、重载和清除。
+| 全进程组 | v1.8.0 | v1.8.4 |
+| --- | ---: | ---: |
+| 墙钟秒 | 378.828 | 392.594 |
+| 累计 CPU 秒 | 101 | 117.2969 |
+| CPU 毫秒 / 轮，含冷启动 | 631.25 | 733.11 |
+| 私有内存采样峰值 MiB | 619.32 | 594.01 |
+| 系统 CPU 中位数 | 11.8% | 46.8% |
+| 监控写入字节 | 4,325,601 | 4,317,601 |
 
-实际 GitHub 查询中，当前构建 v1.8.0 看到正式版 v1.7.0 时没有提供降级。将另一份隔离客户端的版本号设为 0.0.1 后，页面自动发现该正式版，点击后下载到真实附件。安装包 SHA-256 与基线相同。未执行网络下载物，未修改个人浏览器配置。
+进程组计算包括浏览器、GPU、渲染器、其他子进程和测试网页。内存每 0.5 秒采样，退出进程保留最后一次 CPU 观测。主实验按顺序运行，但与长测及部分功能验收共享系统。长测累计 CPU 增加约 16.1%，无法排除系统负载影响，也无法据此断言扩展没有退步。
+
+[无并行验收的串行复核](metrics.md#串行交叉复核)按基线、新版、新版、基线运行，每批 8 个 250 行文档及另一个 8 单会话。读表进程组的累计 CPU 依次为 10.84、10.31、9.33、8.19 秒。两版各 16 单，匹配至提交准备中位数均为 140.5 毫秒，到货至模拟创建中位数 159.45 → 161.9 毫秒，最大值 190.1 → 231.9 毫秒。短批没有重现长测的增幅，仍不能排除长期退步。
 
 ## 回归与故障注入
 
-常规自动化覆盖 326 项。升级存档、虚拟时钟和真实 Edge 操作单独验收。
+- 325 项常规测试。包含时钟回拨、配置损坏、草稿乱序、权限变化、来源页面断连、目标库存或费用变化、锁读写失败、创建后断线和重启防重。另用虚拟时钟推进 24 小时，每秒一轮，截止后未补刷。虚拟时间不代表真实浏览器资源测试。
+- 隔离 Edge 观察到后台实际回收并在约 50.3 秒后被重新唤醒。原列表卸载后监控仍能暂停和继续，没有重开清单。模拟断网进入退避，恢复后继续。目标页被卸载时暂停，重新激活后可继续。同一单轮模拟的加载超时与后续恢复依次为 PAUSED、READY。停止后闹钟与离屏文档均清理。
+- 「读取当前页」在原标签内刷新。慢导航回环测试先看到等待提示，随后放行新文档，实例列表和选机页各加载两次，均含首次打开。重复点击无额外重载。切到不支持的页面未刷新，返回列表后旧提示消失。
+- 两入口分别测试模拟与提醒。监控先缺货，再只给库存，不给报价，均只通知一次并建立音频文档。两次到货至状态写入可见均为 20 毫秒。模拟不发命中通知。两种测试均没有点击电源或创建。
+- 按钮禁用期间不叠加刷新，加载遮罩中的临时库存无效。点选后掉卡进入退避。网页预选、晚到日费及整份账单替换后新增收费均在模拟创建前拦截。点击创建后或点击继续后报缺货的两组，测试页各点击创建一次，继续分别为零次、一次。结果保留为 VERIFYING，不重复下单。
+- 邮件测试使用独立浏览器、回环地址和临时值。权限、CSP、配置隔离、慢权限检查、账号额度相关拒绝、429、超时和迟到响应均有检查。延迟权限检查 1,200 毫秒时测试服务观察到 4 个请求，最小间隔约 1,162 毫秒，取消 1 次。接口受理不等于送达。
 
-- 慢导航实验中，测试端在 4,001 毫秒时观察到等待提示，放行后在 7,998 毫秒时观察到新文档。实例列表与选机页各加载两次，含初次打开。重复点击没有触发额外刷新。计时包含工具和后台调度。
-- 覆盖未授权、权限拒绝、身份冲突、源盘变化、重复主机、只有未报价行、创建前掉卡、迟到收费、回读锁失败、网页接管和服务工作进程恢复。
-- 悬浮位置只写会话存储，不改变授权。普通等卡轮次复用监听消息。错误来源、旧任务或错误标签不能暂停。悬浮窗不能发送付费命令。暂停可中断同时进行的选机与来源复核。
-- 从 v1.7.0 后台生成等待、暂停、提交锁、结果不明、待核对订单与新任务并存等 9 类存档，再切换到本版后台。已尝试订单没有发出第二条创建命令。24 小时虚拟时钟执行 86,400 次检查，实耗约 26.3 秒，到期不补刷。另做连续真实浏览器实验，两者衡量不同问题。
-- 隔离 Edge 观察到工作进程空闲回收和恢复，两次唤醒相隔 48.97 秒。卸载原后台清单后只补开一次。断网转到 BACKOFF，选机页替换后暂停。单轮恢复仅查一轮，最后没有残留任务闹钟或离屏音频文档。
-- 邮件生命周期实验在回环站点延迟权限检查 1,200 毫秒。模拟服务观察到 4 次派发、1 次取消，最小派发间隔为 1,124.21 毫秒。没有向真实邮箱发信。
-- npm 审计没有报告已知问题，40 项注册表签名及 19 项来源证明通过。邮箱实验只有回环模拟服务，不使用个人配置。
+## 悬浮窗与界面验收
 
-## 性能对照
+共 200 个浅色与深色场景，含 60 个对话框场景。检查 260、320、370、400、520 像素宽度和不同高度、焦点、键盘、超长内容及横向溢出。额外验证 125%、150% 与还原缩放。脚本未报布局错误。人工检查了主界面、模拟结果、订单核对、邮件、筛选、更新和悬浮窗截图。未覆盖所有系统字体、辅助技术和硬件配置。
 
-模拟付费计时的起点是合成库存写入，终点是模拟页面收到创建动作。计时不包括抢卡开始前的网页载入或服务器受理。样本来自单台正在使用的电脑，系统负载、浏览器回收、后台节流及测量本身都可能造成波动。
+悬浮窗使用实际 Edge 输入验证展开、移动、折叠、恢复、暂停、隐藏和打开侧栏。验证了从列表原地切换到选机页后点击暂停与打开侧栏。退出原地址会移除浮窗。示例为[主界面](preview.png)、[订单](preview-order.png)、[窄栏](preview-narrow.png)、[邮箱](preview-dark.png)、[小窗](preview-mini.png)和[折叠条](preview-folded.png)，均使用测试数据。
 
-### 慢样本与归因
+## 版本更新验收
 
-- 关闭邮件时，模拟创建 P95 从 204.1 ms 升至 242.4 ms。新版第 3 组第 4 个样本中，内容脚本在库存出现 0.4 ms 时发出消息，后台在约 56 ms 记录到该事件。第 4 组第 3 个样本中，后台在 5.1 ms 记录事件，来源请求用了 18 ms，实际点选在 76.4 ms。两次点选到费用复核回信分别为 139.6 和 141.9 ms。主要差异出现在点选前，现有插桩不能把它完全拆成操作系统、浏览器进程通信和扩展执行时间。
-- 邮箱超时主实验中位数从 189.75 降至 181.95 ms，反向追加组则从 169.2 增至 178.8 ms。追加组每版 20 个样本，单独呈现。结果不支持所有场景稳定加速的结论。订单保护、真实费用的最终复核和额外日费拦截优先于中位数。
-- 连续 160 轮的两版场景均走整页导航，以验证没有新按钮时的恢复能力。两次运行时系统负载不同，基线有部分常规回归重叠，新版有独立的虚拟时钟和浏览器恢复验证重叠。采集只统计被测 Edge 进程组，其他进程仍会影响调度和内存压力。原地库存刷新数据、面板功能与长测分开列出。
-
-单位为毫秒，每格依次为 P50 / P95 / P99 / 最大值。每版 80 个主实验创建动作来自四种邮件条件，每种 20 个。追加超时组单列。小样本的 P99 等于最大值。各次实际创建都是本地模拟。
-
-| 250 行，阶段 / 邮件条件 | 每版 n | v1.7.0 | v1.8.0 | 中位数变化 |
-|---|---:|---|---|---:|
-| 库存至点选 | 80 | 30.85 / 50.7 / 86.1 / 86.1 | 30.45 / 51.3 / 88.8 / 88.8 | -0.4 |
-| 点选至费用复核回信 | 80 | 137.6 / 148.9 / 171.7 / 171.7 | 136.55 / 148.6 / 162.1 / 162.1 | -1.05 |
-| 点选指令至最终来源请求发起 | 80 | 148.15 / 160.3 / 181.6 / 181.6 | 1.4 / 5.4 / 9.6 / 9.6 | -146.75 |
-| 两边请求实际重叠 | 80 | 0 / 0 / 0 / 0 | 3.4 / 7.6 / 12.9 / 12.9 | +3.4 |
-| 库存至保护锁回读 | 80 | 179.75 / 214.6 / 257.2 / 257.2 | 175.1 / 201.6 / 232.3 / 232.3 | -4.65 |
-| 库存至模拟创建 | 80 | 189.05 / 223.9 / 265.9 / 265.9 | 184.1 / 211.7 / 244.7 / 244.7 | -4.95 |
-| 模拟创建，邮件关闭 | 20 | 186.35 / 204.1 / 223.6 / 223.6 | 185.25 / 242.4 / 244.7 / 244.7 | -1.1 |
-| 模拟创建，正常受理 | 20 | 196.2 / 223.9 / 256.3 / 256.3 | 184.1 / 217.3 / 223.3 / 223.3 | -12.1 |
-| 模拟创建，服务超时 | 20 | 189.75 / 208.2 / 225.2 / 225.2 | 181.95 / 198.1 / 211.7 / 211.7 | -7.8 |
-| 模拟创建，HTTP 503 | 20 | 189.35 / 226.9 / 265.9 / 265.9 | 183.15 / 196.3 / 211.3 / 211.3 | -6.2 |
-| 模拟创建，反向追加超时组 | 20 | 169.2 / 207.7 / 219.3 / 219.3 | 178.8 / 221.1 / 233.2 / 233.2 | +9.6 |
-
-两边请求有实际时间重叠的样本数为 v1.7.0 的 0/80 与 v1.8.0 的 80/80。重叠量包含浏览器调度。来源请求提前发出不等于整个创建过程能节省同样的时间。库存至模拟创建中位数变化 -4.95 ms，最慢样本从 265.9 ms 变为 244.7 ms。
-
-本批无卡场景使用不含刷新按钮的模拟页，便于与旧版采用相同的加载方式。原地刷新和悬浮窗的实测单列，不能将不同工作量的 CPU 数值互换。更新功能在这些隔离负载下显式关闭，自动检查另做功能验证。
-
-| 连续 160 轮，每轮 250 行 | v1.7.0 | v1.8.0 |
-|---|---:|---:|
-| 墙钟秒 | 372.69 | 378.83 |
-| 进程组累计 CPU 秒 | 80.95 | 101 |
-| 每轮 CPU 毫秒 | 505.96 | 631.25 |
-| CPU 时间 / 墙钟时间（% 单核） | 21.72 | 26.66 |
-| 进程组私有内存峰值 MiB | 602.6 | 619.32 |
-| 系统 CPU 中位数 % | 16 | 11.8 |
-| 检查次数（含末轮变化） | 161 | 161 |
-| 监控写入次数 | 160 | 160 |
-| 监控写入字节 | 4325281 | 4325601 |
-
-进程组包含浏览器、渲染器、GPU、其他子进程和页面。两次长测不是同时运行，基线期间存在短暂的本机回归测试负载。主实验短会话按版本交叉，环境仍有其他进程及终端操作，不能把差值全部归因于扩展。未测真实订单成功率、连续数天运行或服务器库存周期。
-
-侧栏开关、首次渲染、隐藏页、不同负载下的 CPU、内存、任务消息、序列化、写入及每批次运行次序列在[完整分布](metrics.md)。
-
-### 整页重载资源复核
-
-160 轮整页组累计 CPU 增加约 24.8%，峰值私有内存增加 16.72 MiB。按进程角色拆分，浏览器约增加 5.73 CPU 秒，渲染器增加 7.45 秒，GPU 进程增加 6.73 秒。成本分散在多个进程，无法仅凭本次实验归因于某一个扩展函数。
-
-另按正反顺序串行运行[六组短场景](metrics.md#重载与原地刷新短组复核)。相同整页场景中，v1.7.0 两次累计 CPU 为 15.70 和 14.64 秒，v1.8.0 为 15.13 和 15.38 秒。前后次序交换后方向不一致，不能确认或排除长测退步。新版原地刷新两组约为 8.36 和 8.31 秒。原地组只载入一个文档，整页组载入 12 个，加载资源与等待方式都不同，因此不将两组差值直接宣传为节省比例。
+从 v1.8.0 和 v1.8.3 的隔离副本分别升级到 v1.8.4。重载前可观察到旧后台，主动重载和下次冷启动后均是新后台，保留模拟待核对订单、身份信息、预设和用户设置。升级不重放创建。正式版查询使用固定 GitHub 地址，自动检查默认开启，用户已有关闭选择保持不变。仅发布最新正式版并附带正确安装文件后才会提示升级。本次本地交付不更新远端。
 
 ## 复跑与原始数据
 
-准备 Windows、PowerShell 7、Microsoft Edge、Node.js 和 npm。命令在项目根目录运行。单项验证可只执行对应命令。日常构建不会自动启动连续资源测量。
-
-在含正式版提交 `b51c790` 的 Git 仓库中，可按以下方式准备基线。仅有源码包时，将另存的 v1.7.0 安装包解压至 `.tmp/reference`，直接包含 `manifest.json`，并核对上表的安装包摘要。也可从 [v1.7.0 发布页](https://github.com/Violet2726/autodl-watch/releases/tag/v1.7.0) 下载基线安装包。无基线文件仍可完成构建、常规测试和归档复算。
-
-```powershell
-New-Item -ItemType Directory -Path .tmp/ref-zip
-git archive --format=zip --output=.tmp/ref-zip/base.zip b51c790 release/AutoDL-Watch-edge.zip
-Expand-Archive .tmp/ref-zip/base.zip .tmp/ref-zip/package
-Get-FileHash .tmp/ref-zip/package/release/AutoDL-Watch-edge.zip
-Expand-Archive .tmp/ref-zip/package/release/AutoDL-Watch-edge.zip .tmp/reference
-```
+Windows PowerShell 7、Node.js 和 Edge 即可构建及检查归档。重新采集 CPU 与内存另需 Python 与 psutil。命令在仓库根目录运行。只需要日常回归时运行 `npm.cmd run verify`，不会实际等 24 小时或重新采集浏览器长测。
 
 ```powershell
 npm.cmd ci --ignore-scripts --engine-strict
 npm.cmd run verify
-node scripts/report.mjs --check
-node --import tsx scripts/edge-check.mjs dist --refresh
-node scripts/edge-email.mjs dist --lifecycle
-node --import tsx scripts/edge-upgrade.mjs .tmp/reference dist
+node scripts/report.mjs --raw
+node --import tsx scripts/measure.mjs dist 250 8 simulateWait
+node --import tsx scripts/measure.mjs dist 250 8 normal
 node --import tsx scripts/edge-check.mjs dist --recovery
+node scripts/edge-email.mjs dist --lifecycle
+```
+
+在有基线提交的仓库里取回旧安装包。单独使用源码 ZIP 时请自行保留同摘要的基线，或只复算已有报告。不要传入个人浏览器目录。
+
+```powershell
+New-Item -ItemType Directory -Path .tmp/ref-zip, .tmp/results, .tmp/results/control, .tmp/mini
+git archive --format=zip --output=.tmp/ref-zip/base.zip 394583b release/AutoDL-Watch-edge.zip
+Expand-Archive .tmp/ref-zip/base.zip .tmp/ref-zip/package
+Get-FileHash .tmp/ref-zip/package/release/AutoDL-Watch-edge.zip
+Expand-Archive .tmp/ref-zip/package/release/AutoDL-Watch-edge.zip .tmp/reference
+node --import tsx scripts/edge-upgrade.mjs .tmp/reference dist
 $env:AUTODL_WATCH_PREVIOUS = (Resolve-Path .tmp/reference).Path
 $env:AUTODL_WATCH_DAY = '1'
 node --import tsx --test --test-name-pattern '升级存档|虚拟时钟' tests/worker.test.ts
 Remove-Item Env:AUTODL_WATCH_PREVIOUS, Env:AUTODL_WATCH_DAY
 ```
 
-用 `node scripts/report.mjs --raw` 查看 [samples.json.gz](samples.json.gz) 中的 JSON。独立采集资源另需 Python 和 psutil。请选新的输出目录，保持版本、电源计划和浏览器策略一致。一次只运行一份计时会话。不要把自己的浏览器配置交给测试脚本。
+**重采样。** 用空目录，保持电源、浏览器和机器负载尽量一致。归档含两版各一次 160 轮、47 组主实验与 8 组独立串行复核。便于复核，以下命令建议串行运行。本文基线长测取自本轮同机已解压的 v1.8.0，原始时间线保留该次格式。采样组内不得替换受测文件。若出现异常退出，保留失败原件，另用新目录重跑。
 
 ```powershell
-New-Item -ItemType Directory -Path .tmp/results,.tmp/mini
-node --import tsx scripts/edge-mini.mjs dist .tmp/mini | Set-Content .tmp/results/mini.json -Encoding utf8NoBOM
-node --import tsx scripts/edge-order.mjs dist | Set-Content .tmp/results/order.jsonl -Encoding utf8NoBOM
-foreach ($interval in '0.1','0.5','1') {
-  $n = if ($interval -eq '0.1') { 32 } else { 12 }
-  node --import tsx scripts/edge-check.mjs dist $n --inventory 10 $interval |
-    Set-Content ".tmp/results/inventory-$interval.json" -Encoding utf8NoBOM
-}
-Remove-Item Env:WATCH_MAIL -ErrorAction SilentlyContinue
-node --import tsx scripts/edge-check.mjs dist --refresh | Set-Content .tmp/results/refresh.json -Encoding utf8NoBOM
 python scripts/sample.py .tmp/results/initial-soak edge-check .tmp/reference 160 --lifecycle 250
 python scripts/sample.py .tmp/results/final-soak edge-check dist 160 --lifecycle 250
+python scripts/sample.py compare .tmp/results .tmp/reference dist review
+node --import tsx scripts/edge-order.mjs dist --alerts > .tmp/results/alerts.jsonl
+node --import tsx scripts/edge-order.mjs dist > .tmp/results/order.jsonl
+node --import tsx scripts/edge-mini.mjs dist .tmp/mini > .tmp/results/mini.json
+node --import tsx scripts/edge-check.mjs dist --refresh > .tmp/results/refresh.json
 node --import tsx scripts/edge-ui.mjs dist .tmp/screens
 Copy-Item -LiteralPath .tmp/screens/ui.json -Destination .tmp/results/ui.json
-python scripts/sample.py compare .tmp/results .tmp/reference dist mail
-python scripts/sample.py compare .tmp/results .tmp/reference dist ui
-New-Item -ItemType Directory -Path .tmp/results/control
-$i = 0
-foreach ($mode in 'before','after','button','button','after','before') {
+$d='.tmp/results/control'
+$i=0
+foreach ($side in 'before','after','after','before') {
   $i++
-  $out = ".tmp/results/control/$i-$mode"
-  $dir = if ($mode -eq 'before') { '.tmp/reference' } else { 'dist' }
-  if ($mode -eq 'button') {
-    python scripts/sample.py $out edge-check $dir 12 --inventory 250 1
-  } else {
-    python scripts/sample.py $out edge-check $dir 12 --lifecycle 250
-  }
-  $code = $LASTEXITCODE
-  Set-Content -LiteralPath "$out.exit" -Value $code -Encoding ascii
-  if ($code -ne 0) { throw "短组失败 $out" }
-}
-```
-
-发行脚本会对当前 ZIP 运行本机完整升级验收。需要单独核对更新功能时使用以下命令。后两条会访问 GitHub，第三条会下载公开安装包并检查摘要，不会安装网络下载物。仅运行第一条即可离线验证本次 ZIP 的升级流程。
-
-```powershell
-node scripts/edge-updates.mjs dist release/AutoDL-Watch-edge.zip
-node scripts/edge-updates.mjs dist --github
-node scripts/edge-updates.mjs dist --github-download
-```
-
-`inventory` 记录模拟刷新的点击时间、表内加载结束、按钮再次可用和最终点选时间。`orders` 只记录合成页动作、阶段与保护状态。`mini` 为实际悬浮窗尺寸及操作结果。原始记录的 `refresh.json` 需使用无 BOM 的 UTF-8 写入，保留中文测试文字。悬浮窗预览使用 `mini-detail.png` 与 `folded-detail.png` 两张浏览器截图。侧栏预览使用 `400-light-task`、`400-dark-email`、`370-light-order`、`320-dark-filters`、`370-light-updates` 五张截图。本版 160 轮对照的基线取自同日该正式安装包的连续样本，新版另外采集。两版均未开启邮件探针。两版短会话在同一轮重新交叉采集。
-
-追加的四对超时验证交换主实验中的版本先后。每对同一工作量，单独保留每个进程的退出码。
-
-```powershell
-$env:WATCH_MAIL = 'timeout'
-try {
-  foreach ($i in 1..4) {
-    $order = if ($i % 2) { 'after','before' } else { 'before','after' }
-    foreach ($side in $order) {
-      $folder = if ($side -eq 'before') { '.tmp/reference' } else { 'dist' }
-      $prefix = ".tmp/results/repeat-$i-$side"
-      python scripts/sample.py $prefix measure $folder 250 5 normal
-      $code = $LASTEXITCODE
-      Set-Content -LiteralPath "$prefix.exit" -Value $code -Encoding ascii
-      if ($code -ne 0) { throw "本次实验失败 $prefix" }
+  $folder=if($side -eq 'before'){'.tmp/reference'} else {'dist'}
+  foreach ($task in 'cycles','paid') {
+    $prefix="$d/$i-$side-$task"
+    if ($task -eq "cycles") {
+      python scripts/sample.py $prefix edge-check $folder 8 --lifecycle 250 >"$prefix.log" 2>&1
+    } else {
+      python scripts/sample.py $prefix measure $folder 250 8 normal >"$prefix.log" 2>&1
     }
+    $rc=$LASTEXITCODE
+    Set-Content -LiteralPath "$prefix.exit" -Value $rc -Encoding ascii
+    if ($rc){Get-Content -Encoding utf8 "$prefix.log" -Tail 9;throw 'isolated comparison failed'}
+    $mem=Get-Content "$prefix.memory" -Tail 1|ConvertFrom-Json
+    "$i $task $side CPU $($mem[1]) wall $($mem[0])"
   }
-} finally {
-  Remove-Item Env:WATCH_MAIL
 }
 node scripts/report.mjs --directory .tmp/results
 ```
 
-`--directory` 只查看新数据。确认所有批次、版本和口径后，`node scripts/report.mjs --collect .tmp/results` 会替换本机样本和性能分布。修改过代码、截图、测试入口或构建脚本后，应更新对应证据。发行验证运行 `npm.cmd run release`，包括重新构建和解压包复核。测试副本只使用本机模拟站点，不读取用户邮箱配置。
+仅当需要替换归档且已检查完当前预览图时运行 `node scripts/report.mjs --collect .tmp/results`。随后执行 `node scripts/report.mjs --check` 与 `npm.cmd run release`。发行脚本校验文件列表、解压内容和实际运行。复算只检查已有样本，无法替代官网实测。
 
-- `runs` 是按实际时间排序的主实验，`repeat` 为独立补充，`steady` 为连续监控，`control` 是独立短组资源复核，`ui` 为界面记录。`navigation` 为慢导航与重复点击记录，`interrupted` 为退出异常的原始观测。仅本轮出现相应失败才需把 `.info`、`.log`、`.memory` 和 `.jsonl` 原样放在 `interrupted/` 中，并用相同参数重新完成该批。测量目录里的 `.info` 包含当次输入及文件摘要，`.jsonl` 保存计时与计数。校验会检查批次顺序、重叠、锁写入、指令次数和网络时序。
-- `memory` 各列为相对秒、累计 CPU 秒、私有内存 MiB、浏览器/渲染/GPU/其他进程的 CPU 和内存、系统 CPU 百分比、可用内存 MiB、进程数、挂钟毫秒、采样器 CPU 及浏览器设备模型服务统计。最后一项已计入其他进程，不重复相加。
-- `stats.results` 表示终态存储调用完成。实际请求在 `stats.requests` 内按序号和单调时间记载。回环接收与关闭为 `receipts`、`cancelled`。不收集邮件参数和真实网页内容。
+所有付费按钮测试均限定在回环夹具。`node scripts/edge-updates.mjs dist --github` 是独立的公开版本查询，`--github-download` 另下载公开安装包比对，不安装、不发布。没有实测真钱创建、扣费、服务端延迟、数据复制结果或多日连续运行。

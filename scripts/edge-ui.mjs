@@ -184,7 +184,7 @@ function setup({ source, plan, host, list, scope, cards }) {
             }
           })
         } else {
-          Object.assign(j, { phase: 'READY', mode: 'simulate', reason: '模拟核价通过，未提交', ended: now })
+          Object.assign(j, { phase: 'READY', mode: 'simulate', reason: '匹配至提交准备 148 毫秒 · 未提交', ended: now })
         }
       }
     } else if (name === 'hosts') {

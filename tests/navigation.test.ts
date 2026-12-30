@@ -230,47 +230,28 @@ test('源盘占位不消失时超时退出，不能把零当真或点击其他�
   assert.ok(popup.hidden)
 })
 
-test('最终来源核实在过期文档不悬停，只回传可核实的身份和列表完整性', async (t) => {
-  const w = install(listMarkup, '/console/instance/list')
-  t.after(() => w.close())
-  const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
-  let hovers = 0
-  button.onmouseenter = () => hovers++
-  t.mock.timers.enable({ apis: ['Date'], now: Math.floor(w.performance.timeOrigin) + 25000 })
-  const read = () =>
-    execute({ op: 'scan', diskFor: source.id, freshDisk: true }, new AbortController().signal)
-  const page = await read()
-  assert.ok(page.kind === 'list' && page.complete)
-  assert.equal(page.sources[0].diskGB, undefined)
-  document.querySelector('input')!.value = 'filter'
-  const filtered = await read()
-  assert.ok(filtered.kind === 'list' && !filtered.complete)
-  assert.equal(hovers, 0)
-  document.body.insertAdjacentHTML('beforeend', '<div role="alert">访问频繁</div>')
-  await assert.rejects(read(), /限制/)
-})
-
-test('读取详情期间文档跨过期限时放弃浮层值，交给后台判断能否刷新', async (t) => {
+test('启动时从已打开的列表读取当前来源及容量，筛选与限流仍然有效', async (t) => {
   const w = install(listMarkup, '/console/instance/list')
   t.after(() => w.close())
   const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
   const popup = document.getElementById(button.getAttribute('ariadescribedby')!)!
-  const timestamp = Math.floor(w.performance.timeOrigin)
-  t.mock.timers.enable({ apis: ['Date'], now: timestamp + 24999 })
-  button.onmouseenter = () => {
-    popup.hidden = false
-    t.mock.timers.tick(1)
-  }
-  button.onmouseleave = () => (popup.hidden = true)
-  const page = await execute(
-    { op: 'scan', diskFor: source.id, freshDisk: true },
-    new AbortController().signal
-  )
-  assert.ok(page.kind === 'list' && page.complete && page.sources[0].diskGB === undefined)
-  assert.equal(popup.hidden, true)
+  let hovers = 0
+  button.onmouseenter = () => { hovers++; popup.hidden = false }
+  button.onmouseleave = () => { popup.hidden = true }
+  t.mock.timers.enable({ apis: ['Date'], now: Math.floor(w.performance.timeOrigin) + 25000 })
+  const read = () => execute({ op: 'scan', diskFor: source.id }, new AbortController().signal)
+  const page = await read()
+  assert.ok(page.kind === 'list' && page.complete && page.sources[0].diskGB === 20)
+  assert.equal(hovers,1)
+  assert.equal(popup.hidden,true)
+  document.querySelector('input')!.value = 'filter'
+  const filtered = await read()
+  assert.ok(filtered.kind === 'list' && !filtered.complete)
+  document.body.insertAdjacentHTML('beforeend', '<div role="alert">访问频繁</div>')
+  await assert.rejects(read(), /限制/)
 })
 
-test('源盘由双零变为正数后继续补齐付费容量，最终复核不采用中间值', async (t) => {
+test('源盘由双零变为正数后继续补齐付费容量，启动时不采用中间值', async (t) => {
   const w = install(listMarkup, '/console/instance/list')
   t.after(() => w.close())
   const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
@@ -288,7 +269,7 @@ test('源盘由双零变为正数后继续补齐付费容量，最终复核不�
   }
   button.onmouseleave = () => (panel.hidden = true)
   const page = await execute(
-    { op: 'scan', diskFor: source.id, freshDisk: true },
+    { op: 'scan', diskFor: source.id },
     new AbortController().signal
   )
   assert.ok(page.kind === 'list' && page.sources[0].diskGB === 30)
@@ -437,4 +418,32 @@ test('点击仅触发按钮冷却，未观察到主机表真实加载时超时�
   await assert.rejects(pending,/未确认官网库存刷新完成/)
   assert.equal(count,1)
   assert.equal(inventoryAt(),documentAt())
+})
+
+test('官网普通提示与磁盘详情重用同一编号，仍只读唯一可见的本行详情', async (t) => {
+  for (const first of [true, false]) {
+    const w = install(listMarkup, '/console/instance/list')
+    t.after(() => w.close())
+    const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
+    const disk = document.getElementById('el-popper-17')!
+    const hint = document.createElement('div')
+    hint.className = 'light el-popper is-light'
+    hint.id = disk.id
+    hint.setAttribute('role','tooltip')
+    hint.textContent = '主机可扩容 999GB'
+    if (first) disk.before(hint)
+    else disk.after(hint)
+    button.onmouseenter = () => { disk.hidden = false }
+    button.onmouseleave = () => { disk.hidden = true }
+    assert.equal(sourceDisk(button),undefined)
+    const result = await execute({op:'scan',diskFor:source.id},new AbortController().signal)
+    assert.ok(result.kind==='list' && result.sources[0].diskGB===20)
+    assert.ok(disk.hidden)
+    const other = disk.cloneNode(true) as HTMLElement
+    disk.after(other)
+    disk.hidden=false
+    assert.throws(()=>sourceDisk(button), /标识重复/)
+    other.hidden = false
+    assert.throws(()=>sourceDisk(button), /标识重复/)
+  }
 })

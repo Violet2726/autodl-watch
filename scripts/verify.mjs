@@ -158,6 +158,8 @@ for (const name of ['panel.html', 'audio.html']) {
 for (const name of names.filter((n) => n.endsWith('.js'))) {
   const code = await readFile('dist/' + name, 'utf8')
   new Script(code)
+  // 任务不关闭任何网页。只允许用户或浏览器管理标签生命周期。
+  assert.doesNotMatch(code, /chrome\.tabs\.remove\s*\(/)
   assert.doesNotMatch(
     code,
     /127\.0\.0\.1|localhost|testtarget-|pricesRead|bench-armed|measure-armed|candidateTime|traceSend|showState|measureRows|lockTime|markContent|executeProbe|observeProbe|readBench|storageSpans|measureStorage|measureApi|comparePeer|collectMailStats|prepareMail|uiSnapshot|draftTimes|uiTimes|service_mock|template_mock/,

@@ -94,6 +94,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Edge replaced bill with delayed charge failed' }
     node.exe --import tsx scripts/edge-mini.mjs (Join-Path $stage 'edge')
     if ($LASTEXITCODE -ne 0) { throw 'Edge mini window test failed' }
+    node.exe --import tsx scripts/edge-order.mjs (Join-Path $stage 'edge') --alerts
+    if ($LASTEXITCODE -ne 0) { throw 'Edge simulation and stock alert test failed' }
     node.exe --import tsx scripts/edge-order.mjs (Join-Path $stage 'edge')
     if ($LASTEXITCODE -ne 0) { throw 'Edge locked order stock loss test failed' }
     node.exe scripts/edge-updates.mjs (Join-Path $stage 'edge') (Join-Path $stage 'AutoDL-Watch-edge.zip')

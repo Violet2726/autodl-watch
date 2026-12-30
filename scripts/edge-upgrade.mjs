@@ -169,6 +169,7 @@ async function probe({ setup, list, plan, source, host, scope, site, key, versio
       check(!$('emailKey').value && $('emailService').value === 'service_mock' && !$('emailTest').disabled)
       $('emailClose').click()
       step = 'protected updates'
+      const previousUpdate = (await local.get('updates')).updates
       $('version').click()
       check(
         $('updates').open && !$('updateGuard').hidden && $('checkUpdate').disabled && $('autoUpdate').checked && !$('autoUpdate').disabled
@@ -183,7 +184,7 @@ async function probe({ setup, list, plan, source, host, scope, site, key, versio
         })
         check(denied?.ok === false && denied.message.includes('订单'))
       }
-      check(!(await local.get('updates')).updates)
+      check(JSON.stringify((await local.get('updates')).updates) === JSON.stringify(previousUpdate))
       step = 'protect'
       const reply = await chrome.runtime.sendMessage({
         channel: 'watch-panel',
@@ -208,7 +209,11 @@ async function run(folder, setup) {
       '1.5.1': '3ef53ea568984c33ea181f07a0246d03e8498e9f46c2d346ce2aee1e38a20959',
       '1.6.1': '2a1ec7d62251fe9aa15f7edb33eeae145ac8aafa789f3d126f86c832fb229b8a',
       '1.6.2': 'e52888aea4dd0f578df0dd9f972940bb29f41bc54b28427bd33d042e2339d446',
-      '1.7.0': '1fa0be3531ad6d0686b75cabd594614f7d93c936b16be7383ac30eb0a95763ee'
+      '1.7.0': '1fa0be3531ad6d0686b75cabd594614f7d93c936b16be7383ac30eb0a95763ee',
+      '1.8.0': '9b07ccd78a41056fc70f0a2b406e14f4ab415eb8ce64b572e4bc7b75fc64a7b6',
+      '1.8.1': 'f5224b08781aff06e086c637a9d34eb712fd08eb9a0848fe6b89c63e12ab116e',
+      '1.8.2': 'a67a17ccb7357b1a951fa6242ea1f7c9871bca0ca2b933e9642305f556085e67',
+      '1.8.3': '92654d593d9970a110c933bf1a707008b28450663de94e54dfb4ce10a3d03fe7'
     }[manifest.version]
     assert.equal(createHash('sha256').update(read('worker.js')).digest('hex'), sha)
   } else assert.equal(manifest.version, JSON.parse(readFileSync('manifest.json', 'utf8')).version)

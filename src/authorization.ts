@@ -52,7 +52,7 @@ export function assertAuthorized(job: Job, now: number) {
       job.until === a.issued + job.plan.minutes * 60000 &&
       now >= job.started &&
       now < job.until &&
-      job.source.id === job.sourceId &&
+      job.source?.id === job.sourceId &&
       job.source.region === job.plan.region &&
       job.source.status === '已关机' &&
       (!job.plan.copy || (job.source.diskGB !== undefined && job.source.diskGB > 0)) &&

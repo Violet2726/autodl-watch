@@ -38,6 +38,11 @@ function post(message: object) {
   if (chrome.runtime?.id)
     void chrome.runtime.sendMessage({ channel: 'watch-stock', ...message }).catch(() => {})
 }
+function miniSource(source: unknown) {
+  if (location.pathname !== CLONE) return false
+  const ids = new URL(location.href).searchParams.getAll('id')
+  return ids.length === 1 && ids[0] === source
+}
 function cancel() {
   expireSelection()
   disconnect?.()
@@ -54,8 +59,10 @@ chrome.runtime.onMessage.addListener(
     if (sender.id !== chrome.runtime.id || sender.tab || !object(msg) || msg.channel !== 'watch-page') return
     if (msg.op === 'mini') {
       try {
-        if (msg.mini && (location.pathname !== CLONE ||
-            new URL(location.href).searchParams.get('id') !== msg.sourceId)) return send(false)
+        if (msg.mini && !miniSource(msg.sourceId)) {
+          showMini()
+          return send(false)
+        }
         showMini(msg.mini as MiniView | undefined)
         send(true)
       } catch { send(false) }
@@ -92,7 +99,7 @@ chrome.runtime.onMessage.addListener(
         })
       }
       if (msg.mini) {
-        const same = location.pathname === CLONE && new URL(location.href).searchParams.get('id') === msg.sourceId
+        const same = miniSource(msg.sourceId)
         try { showMini(same ? msg.mini as MiniView : undefined) } catch { /* 不影响库存监听。 */ }
       }
       send(msg.op === 'unlisten' || !!disconnect)
@@ -104,7 +111,7 @@ chrome.runtime.onMessage.addListener(
     }
     const controller = (running = new AbortController())
     const release =
-      (msg.op === 'select' || msg.op === 'confirmOnce') && msg.taskId
+      msg.op === 'select' || msg.op === 'recheck' || msg.op === 'confirmOnce'
         ? onTakeover(() => controller.abort())
         : undefined
     void (async () => {

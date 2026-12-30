@@ -98,7 +98,7 @@ export function observeInventory(
         void account().then((key) => {
           if (key !== guard.account) signal()
         }, signal)
-        // 监听只在无可核价候选时启用。接管窗口和整表替换只查是否变得可选，无需回传整表基线。
+        // 监听只在无匹配候选时启用。接管窗口和整表替换只查是否变得可选，无需回传整表基线。
         if (Date.now() >= expires || !hostRows(c, { probe: guard }).length) return
       }
     } catch {

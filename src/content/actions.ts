@@ -18,7 +18,6 @@ import {
   all,
   compact,
   context,
-  documentAt,
   inventoryAt,
   loadingSelector,
   markInventory,
@@ -54,7 +53,8 @@ export function until(
   timeout = 9000,
   quiet: number | ((records?: MutationRecord[]) => number | undefined) = 100,
   scope: Node = document.body,
-  label: string | Fault = '页面'
+  label: string | Fault = '页面',
+  readyOnMutation = false
 ) {
   active(signal)
   const page = scope === document.body
@@ -66,7 +66,13 @@ export function until(
     // 网页就绪由 DOM 变化唤醒，定时器只补查没有 DOM 事件的变化。
     // 选机区内的连续变化仍要等最后一次更新稳定后再读取。
     const observer = new MutationObserver((records) => {
-      if (!urgent) changed(page, records)
+      // 后台清单的登录标识、表格就绪有明确 DOM 条件。无需再等可能被合并到下一秒的计时器。
+      if (readyOnMutation) {
+        try {
+          active(signal)
+          if (test()) finish()
+        } catch (error) { finish(error) }
+      } else if (!urgent) changed(page, records)
     })
     const limit = setTimeout(
       () => finish(label instanceof Fault ? label : new Fault('加载', label + '响应超时，未继续操作')),
@@ -135,11 +141,10 @@ function safeClick(
   active(signal)
   node.click()
 }
-async function scanList(key: string, diskFor: string, signal: AbortSignal, fresh = false) {
-  const expired = () => fresh && Date.now() >= documentAt() + FRESH
+async function scanList(key: string, diskFor: string, signal: AbortSignal) {
   const rows = sourceRows()
   const initial = rows.find(({ source }) => source.id === diskFor)
-  if (!initial || initial.source.status !== '已关机' || expired()) return readList(key, rows)
+  if (!initial || initial.source.status !== '已关机') return readList(key, rows)
   const button = exact(initial.spec, 'button[type=button]', '查看详情')
   check(enabled(button), '源实例详情不可用，请在官网核对')
   const owner = accountLabel()
@@ -152,7 +157,6 @@ async function scanList(key: string, diskFor: string, signal: AbortSignal, fresh
         inspectSafety(false, true)
         check(button.isConnected && accountLabel() === owner, '来源行或账号已切换，请重新读取', '身份')
         if (loading()) return false
-        if (expired()) return true
         diskGB = sourceDisk(button)
         return diskGB !== undefined
       },
@@ -164,7 +168,6 @@ async function scanList(key: string, diskFor: string, signal: AbortSignal, fresh
     )
     active(signal)
     const checked = sourceRows()
-    if (expired()) return readList(key, checked)
     const current = checked.find((r) => r.source.id === diskFor)
     check(
       current &&
@@ -577,7 +580,7 @@ function preview(key: string): Page {
 }
 
 export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> {
-  if (cmd.op === 'confirmOnce') return confirmOnce(cmd, signal)
+  if (cmd.op === 'confirmOnce' || cmd.op === 'recheck') return checkAndSubmit(cmd, signal)
   // 旧文档可能仍卡在加载遮罩中。先核实页面、账号和选择范围，不能等旧表恢复才允许刷新。
   if (cmd.op === 'reloadCheck' && Date.now() - inventoryAt() >= FRESH && (!cmd.refresh || !inventoryButton())) {
     inspectSafety(false, true)
@@ -603,6 +606,7 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
     inspectSafety()
     return preview(key)
   }
+  const readingList = cmd.op === 'scan' && location.pathname === LIST
   await until(
     () => {
       if (all(document, '.navigator .user-info > div > span').some((node) => !!txt(node))) return true
@@ -613,7 +617,8 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
     7000,
     150,
     document.body,
-    '登录状态'
+    '登录状态',
+    readingList
   )
   let emptySince: number | undefined
   await until(
@@ -640,7 +645,8 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
     12500,
     350,
     document.body,
-    location.pathname === CLONE ? 'GPU 型号和主机表加载' : '实例列表加载'
+    location.pathname === CLONE ? 'GPU 型号和主机表加载' : '实例列表加载',
+    readingList
   )
   const key = await account()
   active(signal)
@@ -648,16 +654,15 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
   if (cmd.op === 'scan' && cmd.contextOnly) return { ...context(key), hosts: [], at: Date.now() }
   if (cmd.op === 'scan')
     return cmd.diskFor && location.pathname === LIST
-      ? scanList(key, cmd.diskFor, signal, cmd.freshDisk)
+      ? scanList(key, cmd.diskFor, signal)
       : preview(key)
   check(key === cmd.account && Date.now() < cmd.until, '账号发生变化或已超时', '身份')
   if (cmd.op === 'enter') {
     check(location.pathname === LIST, '实例列表已切换')
     return enter(cmd, signal)
   }
-  if (cmd.op === 'recheck') return selectedPage(cmd, cmd.expected, signal)
   if (cmd.op === 'select') {
-    if (cmd.taskId) check(!used.has(document), '此页面已尝试过创建，请核对订单并刷新后再开始', '任务')
+    check(!used.has(document), '此页面已尝试过创建，请核对订单并刷新后再开始', '任务')
     return selectHost(cmd, cmd.expected, signal)
   }
   if (cmd.op === 'configure') {
@@ -733,8 +738,7 @@ async function checkedSelection(g: Selection, expected: Host, signal: AbortSigna
     active(signal)
     inspectSafety(modal)
     check(owner === accountLabel(), '核价时账号已变化', '身份')
-    // 只有提示和模拟的最后一次只读核价需要完整诊断。其他步骤只回传已选目标。
-    const page = readClone(g.account, g, g.op === 'recheck' ? {} : { target: expected.id })
+    const page = readClone(g.account, g, { target: expected.id })
     assertCriteria(g, page)
     const selected = page.hosts.find((x) => x.selected)
     check(selected, '已选主机不再可用，请重新核对库存', '库存')
@@ -747,7 +751,7 @@ async function checkedSelection(g: Selection, expected: Host, signal: AbortSigna
   }
   let current = read()
   const total = hourly(current.selected, g.plan.count)
-  if (g.op === 'select' && g.taskId && total === null && current.quote.day === 0)
+  if (g.op === 'select' && total === null && current.quote.day === 0)
     throw new Fault('库存', '已点选主机，平台尚未提供有效单价')
   if (
     !modal &&
@@ -784,13 +788,14 @@ async function checkedSelection(g: Selection, expected: Host, signal: AbortSigna
   verifyQuote(current.selected, g.plan, Date.now(), current.quote)
   return current
 }
-async function confirmOnce(cmd: ConfirmCommand, signal: AbortSignal) {
+async function checkAndSubmit(cmd: ConfirmCommand | Extract<Command, { op: 'recheck' }>, signal: AbortSignal) {
   const owner = accountLabel()
   const key = await account()
   check(owner === accountLabel() && key === cmd.account, '账号发生变化，未点击创建', '身份')
   check(!used.has(document), '本页已尝试提交，禁止重复操作', '任务')
-  check(cmd.expected.selected && cmd.prompt === CREATE_PROMPT && cmd.taskId, '未核实本次选机凭据', '任务')
-  const { selected } = await checkedSelection(cmd, cmd.expected, signal)
+  if (cmd.op === 'confirmOnce')
+    check(cmd.expected.selected && cmd.prompt === CREATE_PROMPT && cmd.taskId, '未核实本次选机凭据', '任务')
+  const { selected, page: checked } = await checkedSelection(cmd, cmd.expected, signal)
   check(
     accountLabel() === owner && document.visibilityState === 'visible' && document.readyState === 'complete',
     '选机页面已切换或未加载完成',
@@ -804,10 +809,11 @@ async function confirmOnce(cmd: ConfirmCommand, signal: AbortSignal) {
       Date.now() < cmd.until,
     '提交按钮不可用或已过期'
   )
+  // 模拟与实单共用点击前的最后一次读表，模拟在任何付费动作和标记之前返回。
+  if (cmd.op === 'recheck') return checked
   const deadline = Math.min(
     Date.now() + 8000,
     cmd.until,
-    cmd.sourceUntil,
     cmd.expected.at + FRESH,
     inventoryAt() + FRESH
   )

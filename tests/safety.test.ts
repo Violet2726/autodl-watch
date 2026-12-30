@@ -167,7 +167,6 @@ test('仅针对本次授权的前台选中行，重复、变价或过期均阻�
   }
   const signal = new AbortController().signal
   const cmd: Command = {
-    sourceUntil: Date.now() + 25000,
     op: 'confirmOnce' as const,
     prompt: CREATE_PROMPT,
     taskId: 'test',
@@ -511,7 +510,7 @@ test('点选初期保留旧摘要时，拦截异步出现的日费、零库存�
   }
 })
 
-test('来源凭据到期后，即使行和整机报价均正确也不点击创建', async (t) => {
+test('授权任务到期后，即使行和整机报价均正确也不点击创建', async (t) => {
   const card = paidCard()
   const w = install(card.html)
   t.after(() => w.close())
@@ -527,8 +526,7 @@ test('来源凭据到期后，即使行和整机报价均正确也不点击创�
         documentKey: 'test',
         sourceId: source.id,
         taskId: 'test',
-        until: Date.now() + 20000,
-        sourceUntil: Date.now() - 1,
+        until: Date.now() - 1,
         prompt: CREATE_PROMPT
       },
       new AbortController().signal
@@ -563,8 +561,7 @@ test('点击之前最后一项控件检查耗尽时限，不得在过期后发�
         documentKey: 'fixture',
         sourceId: source.id,
         taskId: 'deadline',
-        until: Date.now() + 25000,
-        sourceUntil: Date.now() + 50,
+        until: Date.now() + 50,
         prompt: CREATE_PROMPT
       },
       new AbortController().signal
@@ -723,6 +720,8 @@ test('命中前只读复核不重新勾选或点击创建，拒绝掉卡、选�
   for (const issue of ['stock', 'lost', 'fee', 'disabled', 'extra', 'form', 'ok']) {
     const w = install()
     t.after(() => w.close())
+    if (document.readyState !== 'complete')
+      await new Promise((resolve) => w.addEventListener('load',resolve,{ once:true }))
     const row = document.querySelector('tbody tr')!
     if (issue === 'stock') row.children[3].textContent = '0 / 4'
     if (issue === 'fee') document.querySelectorAll('.sum .num')[1].textContent = '9.00'
@@ -1103,6 +1102,39 @@ test('原生禁用分组中的主机控件不能参与自动选机', (t) => {
   assert.equal(readClone('fixture').hosts[0].enabled, false)
 })
 
+test('状态栏的 GPU 余量不改变来源状态。只识别独立的关机文案、提示和开机操作', (t) => {
+  const w = install(listMarkup, '/console/instance/list')
+  t.after(() => w.close())
+  const [, state, , actions] = document.querySelectorAll('tbody td')
+  const value = () => readList('fixture').sources[0].status
+  const off = '<div class="status"><span>已关机</span></div>'
+  const tip = '<div class="gpuTips"><span>GPU充足</span></div>'
+  const row = (body: string) => { state.innerHTML = '<div class="cell"><div>' + body + '</div></div>' }
+  const on = document.createElement('button')
+  on.type = 'button'
+  on.textContent = '开机'
+  actions.prepend(on)
+  row(off + '\n' + tip)
+  assert.equal(value(), '已关机')
+  for (const text of ['运行中', '关机中', '已关机中', '正在开机']) {
+    row(off.replace('已关机', text) + tip)
+    assert.notEqual(value(), '已关机')
+  }
+  for (const mixed of [off + 'GPU充足', '已关机 GPU充足', tip + off, off + tip + '运行中',
+    off + tip + tip, off + tip.replace('GPU充足', 'GPU充足 正在开机'),
+    off + tip.replace('gpuTips', 'unknown'), off + tip.replace('class=', 'hidden class=')]) {
+    row(mixed)
+    assert.notEqual(value(), '已关机')
+  }
+  row(off + tip)
+  on.textContent = '关机'
+  assert.notEqual(value(), '已关机')
+  on.remove()
+  assert.notEqual(value(), '已关机')
+  state.textContent = '已关机'
+  assert.equal(value(), '已关机')
+})
+
 test('数据盘详情浮层由多个按钮共用时不采信其容量', async (t) => {
   const w = install(listMarkup, '/console/instance/list')
   t.after(() => w.close())
@@ -1135,4 +1167,36 @@ test('仅完整缺货短句触发库存退避，未知、限流、余额、混�
   w.history.pushState({}, '', '/console/instance/list')
   messages.innerHTML = '<div class="el-message">库存不足</div>'
   assert.throws(() => inspectSafety(), {kind:'网页'})
+})
+
+test('当前官网账单包含小时费明细入口和日费问号，严格核实明细之外的费用、单位和顺序', (t) => {
+  const w=install()
+  t.after(()=>w.close())
+  const sum=document.querySelector('.pay-wrap .sum')!
+  const [hour, day] = [...sum.children]
+  sum.prepend(day)
+  day.insertAdjacentHTML('beforeend', '<span class="iconfont icon-wenhao"></span>')
+  const tip=document.createElement('span')
+  tip.className='price-tooltip'
+  tip.textContent='费用明细'
+  hour.append(tip)
+  assert.equal(summary().hour,640)
+  assert.equal(summary().day,0)
+  tip.textContent='费用明细 附加 1元'
+  assert.throws(summary, /费用/)
+  tip.textContent='费用明细'
+  tip.className='other'
+  assert.throws(summary,/费用/)
+  tip.className='price-tooltip'
+  tip.innerHTML='<a>费用明细</a>'
+  assert.throws(summary,/费用/)
+  tip.textContent='费用明细'
+  day.append(tip)
+  assert.throws(summary,/费用/)
+  hour.append(tip)
+  hour.append(tip.cloneNode(true))
+  assert.throws(summary,/费用/)
+  hour.lastElementChild!.remove()
+  day.querySelector('.num')!.textContent='0.01'
+  assert.throws(()=>verifyQuote({...host,at:Date.now()},plan,Date.now(),summary()), /日费/)
 })

@@ -8,6 +8,7 @@ import {
   editable as canEdit,
   resumable,
   reviewTarget,
+  resultHost,
   unresolved,
   defaults,
   formatMoney,
@@ -142,7 +143,7 @@ async function send(op: string, data?: unknown, job = s.job?.id) {
       e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
         ? e.message
         : '后台连接中断，请重新打开侧栏并核对任务，勿重复下单',
-      op === 'scan'
+      op === 'scan' || (op === 'start' && mode !== 'once')
     )
     return false
   }
@@ -438,7 +439,7 @@ function presetEdited() {
   modelEdits = countEdits = true
 }
 function waitForStock() {
-  return mode === 'once' ? input('untilStock').checked : mode === 'watch' && input('permission').checked
+  return mode === 'watch' || input('untilStock').checked
 }
 function grantScope(plan: Plan) {
   if (!s.bind || mode !== 'once') return ''
@@ -455,7 +456,7 @@ function draft(): Plan | string {
     if (!item)
       return lastSource ? '上次来源不可用或规格已变化，请核对列表后重新选择' : '请选择一个已关机的源实例'
     if (item.status !== '已关机') return '该来源未关机，请切换到已关机的实例'
-    if (mode === 'once' && !p.complete) return '请清空列表筛选并在同一页显示全部实例'
+    if (mode !== 'watch' && !p.complete) return '请清空列表筛选并在同一页显示全部实例'
   }
   try {
     const plan = fromForm()
@@ -484,7 +485,7 @@ function drawAuthorization() {
   const value = canEdit(j) && !review ? draft() : ''
   const problem = typeof value === 'string' ? value : ''
   visible('authorization', active && !problem)
-  visible('waitChoice', active && !problem)
+  visible('waitChoice', mode !== 'watch' && canEdit(j) && !review && !problem)
   $('start').title =
     pending || scanning
       ? '正在读取页面，请稍候'
@@ -514,7 +515,7 @@ function drawAuthorization() {
           (p.copy ? '含数据盘' : '仅系统盘') +
           '。' +
           (waitForStock() ? '持续等卡，最长 ' + p.minutes + ' 分钟' : '只检查一轮，无卡即结束') +
-          '。开机 1 台，按量计费，不扩容。'
+          '。开机 1 台，按量计费，不扩容。仅启动时查来源，期间请勿开机、改盘或另行下单。'
       )
     }
     if (typeof value === 'string' || (input('payConsent').checked && grantScope(value) !== consentKey)) {
@@ -536,7 +537,7 @@ function drawAuthorization() {
       (resumable(j) && Date.now() >= j!.until) ||
       (!review &&
         !resumable(j) &&
-        (!canEdit(j) || !!problem || (mode === 'watch' && !input('permission').checked)))
+        (!canEdit(j) || !!problem || (waitForStock() && !input('permission').checked)))
   )
 }
 function startLabel() {
@@ -544,7 +545,7 @@ function startLabel() {
   if (reviewing()) return '核对上次抢卡结果'
   if (resumable(s.job)) return mode === 'once' ? '继续付费抢卡' : '继续任务'
   if (mode === 'once') return waitForStock() ? '授权持续等卡并开机 1 台' : '授权只查一轮，匹配即开机'
-  return mode === 'watch' ? '开始监控' : '开始模拟（仅一轮）'
+  return mode === 'watch' ? '开始监控' : waitForStock() ? '开始模拟（持续等卡）' : '开始模拟（仅一轮）'
 }
 function preferences(p: Pick<Plan, 'cuda' | 'driver' | 'minExpand' | 'extraPage'>) {
   return [
@@ -581,17 +582,13 @@ function drawControls() {
   }
   const job = s.job
   const shown = job?.mode ?? mode
-  const badge =
-    shown === 'once'
-      ? (job?.waitForStock ?? waitForStock())
-        ? '抢卡 · 持续等卡'
-        : '抢卡 · 只查一轮'
-      : shown === 'watch'
-        ? '监控提醒'
-        : '模拟检查'
+  const badge = shown === 'watch' ? '监控提醒' :
+    (shown === 'once' ? '抢卡' : '模拟检查') +
+    ((job?.waitForStock ?? waitForStock()) ? ' · 持续等卡' : ' · 只查一轮')
   write('modeBadge', (job && !locked(job) ? '上次 · ' : '') + badge)
-  visible('consent', mode === 'watch' && canEdit(job))
-  write('permissionText', '已确认平台允许每 ' + val('interval') + ' 秒刷新')
+  visible('consent', mode !== 'once' && waitForStock() && canEdit(job))
+  write('permissionText', '已确认平台允许每 ' + val('interval') + ' 秒刷新。' +
+    (mode === 'watch' ? '匹配即提醒，不下单。' : '模拟不下单，期间保持来源不变。'))
   write('start', startLabel())
   drawAuthorization()
 }
@@ -692,9 +689,11 @@ function renderRows() {
       : useJob && j.last
         ? '本轮未读到主机行。'
         : '读取克隆选机页后，这里会显示已加载的主机。'
-  const diskGB = useJob ? j.source.diskGB : undefined
+  const rule = useJob ? j.mode : mode
+  const stockOnly = rule === 'watch'
+  const diskGB = useJob ? j.source?.diskGB : undefined
   const only = input('only').checked
-  const key = JSON.stringify([plan, diskGB, historical, only, empty])
+  const key = JSON.stringify([plan, diskGB, stockOnly, historical, only, empty])
   const next: typeof rendered = new Map()
   for (const h of rows) {
     const previous = displayedRows === key && rendered.get(h.id)
@@ -702,10 +701,10 @@ function renderRows() {
       next.set(h.id, previous)
       continue
     }
-    if (only && (!plan || !matches(h, plan, h.at, diskGB))) continue
-    const r = only ? [] : plan ? reasons(h, plan, h.at, diskGB) : ['未设置条件']
-    const diskUnknown = plan?.copy && diskGB === undefined
-    const unpriced = hourly(h, plan?.count ?? 1) === null
+    if (only && (!plan || !matches(h, plan, h.at, diskGB, rule))) continue
+    const r = only ? [] : plan ? reasons(h, plan, h.at, diskGB, rule) : ['未设置条件']
+    const diskUnknown = !stockOnly && plan?.copy && diskGB === undefined
+    const unpriced = !stockOnly && hourly(h, plan?.count ?? 1) === null
     const div = element('div', '', 'card'),
       head = element('div', '', 'row')
     head.append(
@@ -733,10 +732,8 @@ function renderRows() {
           h.free +
           ' / ' +
           h.total +
-          '　' +
-          formatMoney(h.cents) +
-          '/卡/时' +
-          (plan && plan.count > 1 ? ' · 整机 ' + formatMoney(hourly(h, plan.count)) + '/时' : '')
+          (stockOnly ? '' : '　' + formatMoney(h.cents) + '/卡/时' +
+            (plan && plan.count > 1 ? ' · 整机 ' + formatMoney(hourly(h, plan.count)) + '/时' : ''))
       ),
       element(
         'div',
@@ -844,7 +841,8 @@ function picked(j?: Job) {
       j.plan.region +
       (order ? '\n上次核实的整机报价 ' : '\n网页整机报价 ') +
       formatMoney(total) +
-      '/时 · 无额外日费'
+      '/时 · 无额外日费' +
+      (order && j.attempted && j.last ? '\n匹配至提交准备 ' + (j.attempted - j.last) + ' 毫秒' : '')
   )
   if (j.result) write('outcome', j.result.id ? j.result.id + ' · ' + j.result.status : j.result.status)
   visible('outcome', !!j.result)
@@ -886,7 +884,7 @@ function drawConnection() {
     editable = canEdit(j),
     page = s.bind?.page
   const tab = !editable && j ? j.tab : s.bind?.tab
-  const connected = editable ? !!page : j?.phase !== 'LOGIN_REQUIRED' && j!.tab >= 0 && j!.listTab >= 0
+  const connected = editable ? !!page : j?.phase !== 'LOGIN_REQUIRED' && j!.tab >= 0
   const label = editable
     ? page?.kind === 'list'
       ? '实例列表'
@@ -975,10 +973,16 @@ function render(state: State) {
     openCard()?.close()
     if (unresolved(j) || resumable(j) || j.phase === 'PAUSED' || j.phase === 'LOGIN_REQUIRED') view('task')
   }
-  if (j && !editable) mode = j.mode
+  if (j && !editable) {
+    mode = j.mode
+    if (phaseChanged) input(j.waitForStock ? 'untilStock' : 'oneRound').checked = true
+  }
   const finished = (!canEdit(previous) && editable) || (locked(previous) && !lock)
   if (finished) {
-    if (j?.phase === 'RECORDED' || j?.phase === 'REJECTED') mode = 'simulate'
+    if (j?.phase === 'RECORDED' || j?.phase === 'REJECTED') {
+      mode = 'simulate'
+      input('oneRound').checked = true
+    }
     input('permission').checked = false
     consentKey = ''
     if (!pending) pageSync?.schedule()
@@ -1033,19 +1037,20 @@ function render(state: State) {
     ['MONITORING', 'BACKOFF', 'PAUSED'].includes(j.phase))
   disable('float', pending)
   const refreshing =
-    j && continuous(j) && j.checks && (j.phase === 'PRECHECK' || (j.phase === 'MONITORING' && !j.next))
+    j && continuous(j) && j.checks && j.phase === 'MONITORING' && !j.next
   let hits = 0
-  if (j && !unresolved(j)) for (const h of j.hosts) if (matches(h, j.plan, h.at, j.source.diskGB)) hits++
+  if (j && !unresolved(j)) for (const h of j.hosts) if (matches(h, j.plan, h.at, j.source?.diskGB, j.mode)) hits++
+  const h = resultHost(j)
   const title =
     j?.phase === 'READY'
-      ? !j.picked
+      ? !h
         ? hits
           ? '有库存，待核价'
           : j.hosts.length
             ? '本轮未匹配'
             : '本轮未读到主机行'
         : j.mode === 'watch'
-          ? '已发现主机'
+          ? '发现匹配库存'
           : '模拟命中'
       : j
         ? phases[j.phase]
@@ -1054,15 +1059,16 @@ function render(state: State) {
   visible('pastSource', history)
   if (history) write('pastSource', '来源 ' + j.sourceId + ' · ' + (j.plan.copy ? '含数据盘' : '仅系统盘'))
   write('reason', j?.reason ?? '')
-  const h = j?.picked
   const result =
     j?.result?.id ??
     (h && j?.phase === 'READY'
-      ? h.id + ' · ' + h.gpu + ' × ' + j.plan.count + ' · ' + formatMoney(hourly(h, j.plan.count)) + '/时'
+      ? h.id + ' · ' + h.gpu + ' × ' + j.plan.count +
+        (j.picked ? ' · ' + formatMoney(hourly(h, j.plan.count)) + '/时' : ' · 未选机')
       : j?.phase === 'READY'
         ? '仅查一轮，未提交'
         : '')
-  write('brief', history ? [result, formatTime(j.ended || j.last)].filter(Boolean).join(' · ') : '')
+  const summary = history ? [result, formatTime(j.ended || j.last)].filter(Boolean).join(' · ') : ''
+  write('brief', summary + (j?.mode === 'simulate' && j.phase === 'READY' && h ? '\n' + j.reason : ''))
   write('checks', j?.checks ?? 0)
   write('hits', hits)
   disable('settings', !editable || pending)
@@ -1077,14 +1083,14 @@ function render(state: State) {
   write('jobHeading', '当前任务')
   if (j && !$('diagnosis').hidden) {
     const p = j.plan
-    const disk = p.copy ? '含数据盘' + (j.source.diskGB ? ' ' + j.source.diskGB + ' GB' : '') : '仅系统盘'
+    const disk = j.mode === 'watch' ? '仅看库存' : p.copy ? '含数据盘' + (j.source?.diskGB ? ' ' + j.source.diskGB + ' GB' : '') : '仅系统盘'
     write(
       'jobInfo',
       [
         [
           j.sourceId,
           p.region,
-          j.mode === 'once' ? '授权 1 台，按开机时平台价计费至关机' : '不会自动付费'
+          j.mode === 'once' ? '授权 1 台，按开机时平台价计费至关机。请勿改动来源或另行下单' : '不会自动付费'
         ].join(' · '),
         p.models.join('、') + ' × ' + p.count + ' · ' + disk,
         preferences(p),
@@ -1144,6 +1150,7 @@ for (const b of document.querySelectorAll<HTMLButtonElement>('[data-mode]'))
   b.onclick = () => {
     if (mode === b.dataset.mode) return
     mode = b.dataset.mode as Mode
+    input(mode === 'once' ? 'untilStock' : 'oneRound').checked = true
     resetConsent()
     if (!$('authorization').hidden) $('authorization').scrollIntoView?.({ block: 'center' })
   }
@@ -1391,6 +1398,7 @@ $('start').onclick = async (event) => {
     const b = s.bind!,
       plan = fromForm(),
       permission = waitForStock()
+    if (permission && mode !== 'once' && !input('permission').checked) throw new Error('请先确认持续监测许可')
     let authorization
     if (mode === 'once') {
       if (!input('payConsent').checked || !consentKey || grantScope(plan) !== consentKey)

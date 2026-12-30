@@ -164,22 +164,12 @@
             </div>
             <label>连续异常几次后暂停<input id="failures" type="number" required min="1" max="100" inputmode="numeric" aria-describedby="failureHelp" /></label>
             <p id="failureHelp">缺货不计异常。断网、加载超时或复核时掉卡会退避。登录失效、限流等情况直接暂停。</p>
-            <p>读表后开始计时。优先用官网「刷新库存」，有卡立即复核。请确认平台允许该频率。到时停止等卡，不会自动关机。</p>
+            <p>读表后开始计时。优先用官网「刷新库存」，监控匹配即提醒，抢卡匹配后选机。请确认平台允许该频率。到时停止等卡，不会自动关机。</p>
             <div id="savedRun" role="status"></div>
             <div class="row"><button id="resetRun" class="link">恢复默认</button><button id="saveRun">保存为默认</button><button class="primary done">完成</button></div>
           </dialog>
         </fieldset>
         <section id="authorization" hidden aria-label="本次授权">
-          <div id="waitChoice" role="radiogroup" aria-label="抢卡时无库存的处理方式">
-            <label class="check">
-              <input type="radio" name="wait" id="untilStock" autocomplete="off" checked />
-              持续等卡
-            </label>
-            <label class="check">
-              <input type="radio" name="wait" id="oneRound" autocomplete="off" />
-              只查一轮
-            </label>
-          </div>
           <div id="scope" aria-live="polite"></div>
           <label class="check">
             <input id="payConsent" type="checkbox" autocomplete="off" />
@@ -222,6 +212,16 @@
           <button data-mode="simulate" class="active">模拟检查</button>
           <button data-mode="watch">监控提醒</button>
           <button data-mode="once">单次抢卡</button>
+        </div>
+        <div id="waitChoice" hidden role="radiogroup" aria-label="无库存时的处理方式">
+          <label class="check">
+            <input type="radio" name="wait" id="untilStock" autocomplete="off" />
+            持续等卡
+          </label>
+          <label class="check">
+            <input type="radio" name="wait" id="oneRound" autocomplete="off" checked />
+            只查一轮
+          </label>
         </div>
         <label id="consent" class="check" hidden>
           <input type="checkbox" id="permission" autocomplete="off" />
@@ -274,11 +274,11 @@
     <dialog id="about" aria-labelledby="helpTitle">
       <h2 id="helpTitle">使用与隐私<button class="close" aria-label="关闭使用说明">×</button></h2>
       <h3>使用前</h3>
-      <p>在 AutoDL 打开容器实例列表或克隆页，选好已关机来源和所需 GPU。按网页顺序选首台能核价的匹配主机。建议先模拟检查。</p>
+      <p>在 AutoDL 打开容器实例列表或克隆页，选好已关机来源和所需 GPU。模拟与抢卡仅启动时查来源，等卡期间请勿开机、改盘或另行创建。</p>
       <p>请确认平台允许相应频率和操作。保持 Edge、实例列表和克隆页打开。电脑休眠或网页冻结时可能无法监测。</p>
       <h3>付费与核对</h3>
       <p>持续等卡时，点「悬浮窗」可收起侧栏。小窗支持拖动、收起和暂停。关闭小窗不会停止任务，继续操作请打开侧栏。</p>
-      <p>模拟和提醒不自动下单。单次抢卡最多尝试开机 1 台。点击创建就可能计费，停止任务不影响官网计费。提交结果不明时先核对订单，勿重复创建。</p>
+      <p>监控只报库存，模拟会选机并核价。两者均不下单。单次抢卡最多尝试开机 1 台。点击创建就可能计费，停止任务不影响官网计费。提交结果不明时先核对订单，勿重复创建。</p>
       <h3>本机数据</h3>
       <p>非官方扩展。默认向 GitHub 检查正式版，点顶部版本号可关闭。任务和草稿保存在本机，不另加密，不恢复授权勾选。启用邮箱后按需向 EmailJS 发信。</p>
       <div id="helpNote" role="status"></div>

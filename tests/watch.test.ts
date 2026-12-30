@@ -245,7 +245,7 @@ test('40 批不足量变化不唤醒，不推迟首次有效库存；同一批�
   }
 })
 
-test('仅控件解禁、报价补齐或整表替换也能发现可核价主机', async (t) => {
+test('控件解禁或整表替换会唤醒，已有库存无需先等报价补齐', async (t) => {
   for (const change of ['disabled', 'price', 'replace']) {
     const w = install()
     t.after(() => w.close())
@@ -258,7 +258,7 @@ test('仅控件解禁、报价补齐或整表替换也能发现可核价主机',
     else table.replaceChildren()
     let wakes = 0
     const stop = observeInventory(guard(), () => wakes++)
-    assert.equal(wakes, 0)
+    assert.equal(wakes, Number(change==='price'))
     if (change === 'disabled') label.className = ''
     else if (change === 'price') price.textContent = '￥999.98'
     else table.replaceWith(copy)
@@ -268,14 +268,14 @@ test('仅控件解禁、报价补齐或整表替换也能发现可核价主机',
   }
 })
 
-test('仅划线样式解除也要重新检查单价', async (t) => {
+test('划线价不遮住有效库存，官网补价不会重复唤醒', async (t) => {
   const w = install()
   t.after(() => w.close())
   const price = document.querySelector<HTMLElement>('.price')!
   price.style.textDecorationLine = 'line-through'
   let wakes = 0
   const stop = observeInventory(guard(), () => wakes++)
-  assert.equal(wakes, 0)
+  assert.equal(wakes, 1)
   price.style.textDecorationLine = 'none'
   await flush()
   assert.equal(wakes, 1)

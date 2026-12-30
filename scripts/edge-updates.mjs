@@ -211,7 +211,7 @@ const { output } = await runEdgeTrial(source, {
   prepare({ site: root, manifest, read, write }) {
     site = root
     const endpoint = online ? api : site + '/latest'
-    manifest.version = online ? (mode === '--github' ? actual.version : '0.0.1') : '1.7.0'
+    manifest.version = online ? (mode === '--github' ? actual.version : '0.0.1') : '1.8.0'
     delete manifest.content_scripts
     delete manifest.optional_host_permissions
     delete manifest.host_permissions

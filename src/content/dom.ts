@@ -169,6 +169,19 @@ function table(root: Element, names: string[]) {
   }
   return { rows: checked, positions, cells }
 }
+function sourceStatus(state: HTMLElement, actions: HTMLElement) {
+  const text = txt(state).replace(/\s+/g, ' ')
+  if (!/^已关机 ?GPU充足$/.test(text)) return text
+  // 官网把余量提示放在状态旁。只读关机行的开机按钮作为旁证，不点击它。
+  const [label, tip, extra] = state.querySelectorAll<HTMLElement>('.status, .gpuTips')
+  if (
+    extra || !label?.matches('.cell > div > div.status') || !tip?.matches('div.gpuTips') ||
+    label.nextElementSibling !== tip || !visible(label) || !visible(tip) ||
+    txt(label) !== '已关机' || txt(tip) !== 'GPU充足'
+  ) return text
+  const power = all(actions, 'button').filter((b) => /^(开机|关机)$/.test(txt(b)))
+  return power.length === 1 && power[0].matches('[type=button]') && txt(power[0]) === '开机' ? '已关机' : text
+}
 export function sourceRows() {
   const { rows, cells } = table(one(document, '.el-table.instance-table', '实例列表'), [
     '实例ID/名称',
@@ -204,7 +217,7 @@ export function sourceRows() {
       name: lines[2] === '设置名称' ? '' : lines[2] || '',
       region: region[1],
       machine: region[2],
-      status: txt(state).replace(/\s+/g, ' '),
+      status: sourceStatus(state, actions),
       gpu: gpu[1],
       count: Number(gpu[2])
     }
@@ -250,12 +263,14 @@ export function readList(account: string, rows = sourceRows()): InstancePage {
 export function sourceDisk(button: HTMLElement) {
   const id = button.getAttribute('ariadescribedby')
   if (!id || !/^el-popper-[\w-]+$/.test(id)) return
-  const matches = document.querySelectorAll('#' + id)
+  // 官网不同组件可能重用 el-popper 编号。只在实例详情中判断唯一性，包含隐藏的同类面板。
+  const matches = document.querySelectorAll('.el-popover[role=tooltip]#' + id)
   check(matches.length <= 1, '源实例详情标识重复，请重新读取', '身份')
   const popover = matches[0]
-  if (!popover?.matches('.el-popover[role=tooltip]') || !visible(popover)) return
+  if (!popover || !visible(popover)) return
+  const owners = document.querySelectorAll('button[ariadescribedby="' + id + '"]')
   check(
-    document.querySelectorAll('button[ariadescribedby="' + id + '"]').length === 1,
+    owners.length === 1 && owners[0] === button,
     '源盘详情浮层被多个按钮共用，请重新读取',
     '身份'
   )
@@ -424,7 +439,7 @@ function stockOf(cell: HTMLElement) {
 }
 type HostRead = {
   target?: string
-  probe?: Pick<Probe, 'plan' | 'diskGB' | 'onStock'>
+  probe?: Pick<Probe, 'plan' | 'diskGB' | 'mode'>
   diagnostics?: boolean
 }
 export function hostRows(
@@ -513,14 +528,14 @@ export function hostRows(
       cents: null,
       at
     }
-    const eligible = probe && matches(host, probe.plan, now, probe.diskGB)
+    const eligible = probe && matches(host, probe.plan, now, probe.diskGB, probe.mode)
     if (probe && !eligible && !diagnostics) return
-    host.cents = price(cost)
-    if (eligible && hourly(host, probe.plan.count) !== null) {
+    if (probe?.mode !== 'watch') host.cents = price(cost)
+    if (eligible && (probe.mode === 'watch' || hourly(host, probe.plan.count) !== null)) {
       found = true
       result.length = 0
     }
-    if (eligible && probe.onStock && !found && !diagnostics) pending ??= { host, label }
+    if (eligible && probe.mode !== 'watch' && !found && !diagnostics) pending ??= { host, label }
     if (found || !probe) result.push({ host, label })
     else if (diagnostics) result[i] = { host, label }
   }
@@ -586,11 +601,22 @@ export function summary() {
     const currency = txt(one(box, '.rmb', '币种'))
     const number = one(box, '.num', '价格')
     const value = txt(number)
+    const unitNode = one(box, '.unit', '价格单位')
+    const next = unitNode.nextElementSibling
+    // 只接受官网小时费单位后独立的纯文本明细入口，不从金额中删任意后缀。
+    const suffix =
+      unit === '/时' &&
+      next?.matches('span.price-tooltip:last-child') &&
+      !next.childElementCount &&
+      visible(next) &&
+      next.textContent?.trim() === '费用明细'
+        ? '费用明细'
+        : ''
     const line = compact(box)
     check(
-      txt(one(box, '.unit', '价格单位')) === unit &&
+      txt(unitNode) === unit &&
         /^[元￥¥]$/.test(currency) &&
-        (line === name + currency + value + unit || line === name + value + currency + unit),
+      (line === name + currency + value + unit + suffix || line === name + value + currency + unit + suffix),
       '费用项目或计费单位不明，请在官网核对',
       '费用'
     )

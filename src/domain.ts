@@ -25,6 +25,8 @@ export class Fault extends Error {
     super(message)
   }
 }
+// 仅由后台消息投递失败产生，网页返回的业务错误不能伪造这一类型。
+export class ReaderDisconnected extends Fault {}
 export function check(ok: unknown, message: string, kind: Issue = '网页'): asserts ok {
   if (!ok) throw new Fault(kind, message)
 }
@@ -90,7 +92,7 @@ export interface MiniLayout {
 }
 export interface MiniView extends MiniLayout {
   job: string
-  paid: boolean
+  mode: Mode
   phase: Phase
   checks: number
   last: number
@@ -140,20 +142,19 @@ export interface Guard {
 }
 export interface Probe extends Guard {
   diskGB?: number
-  onStock?: true
+  mode?: Mode
 }
 export type Command =
-  | { op: 'scan'; diskFor?: string; contextOnly?: true; freshDisk?: true }
+  | { op: 'scan'; diskFor?: string; contextOnly?: true }
   | { op: 'scanReady' }
   | ({ op: 'enter' } & Guard)
   | ({ op: 'configure' } & Probe)
   | ({ op: 'inspect' } & Probe)
-  | ({ op: 'reloadCheck'; refresh?: true } & Probe)
+  | ({ op: 'reloadCheck'; refresh?: true; documentKey?: string } & Probe)
   | ({ op: 'recheck'; expected: Host; documentKey: string } & Guard)
   | ({ op: 'select'; expected: Host; taskId?: string; documentKey: string } & Guard)
   | ({
       op: 'confirmOnce'
-      sourceUntil: number
       expected: Host
       taskId: string
       documentKey: string
@@ -164,7 +165,7 @@ export const phases = {
   PRECHECK: '检查源实例',
   NAVIGATING: '进入克隆页',
   MONITORING: '监控中',
-  VALIDATING: '复核配置',
+  VALIDATING: '正在选机',
   READY: '检查完成',
   PAUSED: '已暂停',
   STOPPED: '已停止',
@@ -181,15 +182,13 @@ export interface Job extends Guard {
   mode: Mode
   phase: Phase
   listTab: number
-  reopenedList?: true
   tab: number
-  source: Source
+  source?: Source
   baseline: string[]
   started: number
   ended?: number
   next: number
   last: number
-  sourceCheckedAt?: number
   checks: number
   errors: number
   reason: string
@@ -233,7 +232,7 @@ export interface State {
 export const busy = (j?: Job) =>
   !!j && ['PRECHECK', 'NAVIGATING', 'MONITORING', 'VALIDATING', 'BACKOFF'].includes(j.phase)
 export const resumable = (j?: Job) =>
-  !!j && j.tab >= 0 && j.listTab >= 0 && ['PAUSED', 'LOGIN_REQUIRED'].includes(j.phase)
+  !!j && j.tab >= 0 && ['PAUSED', 'LOGIN_REQUIRED'].includes(j.phase)
 export const unresolved = (j?: Job) =>
   !!j &&
   (j.phase === 'CONFIRMING' ||
@@ -244,9 +243,12 @@ export const locked = (j?: Job) =>
 export const editable = (j?: Job) => !locked(j) || j?.phase === 'VERIFYING'
 export function reviewTarget({ pendingOrder, job }: State) {
   if (pendingOrder) return pendingOrder
-  if (job?.phase === 'VERIFYING' || (job?.phase === 'READY' && job.mode === 'watch' && job.picked)) return job
+  if (job?.phase === 'VERIFYING') return job
 }
-export const continuous = (j: Job) => j.mode === 'watch' || (j.mode === 'once' && j.waitForStock === true)
+// 提醒命中仅保留该行快照。picked 始终表示已经选中并核过价的主机。
+export const resultHost = (j?: Job) =>
+  j?.picked ?? (j?.mode === 'watch' && j.phase === 'READY' ? j.hosts[0] : undefined)
+export const continuous = (j: Job) => j.mode === 'watch' || j.waitForStock
 export const listening = (j: Job) =>
   continuous(j) && j.phase === 'MONITORING' && j.next > 0 && j.attempted === undefined && !j.picked
 export const formatMoney = (c: number | null) => (c === null ? '未知' : '¥' + (c / 100).toFixed(2))

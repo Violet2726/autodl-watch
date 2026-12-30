@@ -15,13 +15,13 @@ async function seed(site, id, plan) {
   // 仅首个测试面板布置回环页面。悬浮按钮随后打开的是浏览器的真实侧栏。
   if ((await chrome.storage.session.get('seeded')).seeded) return
   await chrome.storage.session.set({seeded:true})
-  const url = site + '/cloneInstance?id=' + id + '&copy_data_disk=1&expand_size=0&ft_sparse='
+  const url = site + '/console/instance/list?enter=1'
   await chrome.tabs.create({ url: site + '/console/instance/list',active:false })
   const tab = await chrome.tabs.create({ url, active:true })
   const end = Date.now() + 14000
   while (Date.now() < end) {
     const s = (await chrome.storage.local.get('state')).state
-    if (s?.bind?.tab === tab.id && s.bind.page.hosts.length) {
+    if (s?.bind?.tab === tab.id && s.bind.page.hosts?.length) {
       const reply = await chrome.runtime.sendMessage({
         channel:'watch-panel',op:'start',revision:s.revision,input:{
           mode:'watch',tab:tab.id,documentKey:s.bind.page.documentKey,permission:true,
@@ -100,7 +100,24 @@ async function exercise(profile) {
     assert.equal(await page.read('innerWidth'),width)
     assert.equal(await page.read('document.querySelectorAll("html > div button").length'),0)
     assert.equal(await page.read('document.querySelector("html > div").shadowRoot'),null)
+    // 同一页面在收起侧栏后可能自动显示右上方菜单。普通网页浮层不能接走暂停点击。
+    await page.read("document.body.insertAdjacentHTML('beforeend','<div id=account-menu style=\"position:fixed;right:0;top:0;width:350px;height:45vh;z-index:2300\"></div>');true")
+    const hit = await rect('pause')
+    assert.ok(await page.read('document.elementFromPoint(' + hit.x + ',' + hit.y + ') === document.querySelector("html > div")'))
+    await page.read('document.getElementById("account-menu").remove();true')
     await shot('mini')
+    // 此处仍为原来的列表文档。真实点击必须能立即暂停、打开浏览器侧栏。
+    const panels = () => panel.read('chrome.runtime.getContexts({contextTypes:["SIDE_PANEL"]}).then(c=>c.length)')
+    await click('pause')
+    await wait(async()=>await phase()==='PAUSED' && JSON.stringify(await tree()).includes('已暂停'),'同文档切页后暂停',3500)
+    await click('open')
+    await wait(async()=>!(await tree()) && await panels()===1,'同文档切页后打开侧栏',3500)
+    assert.equal(await stored(),null)
+    await panel.click('start')
+    await wait(async()=>await phase()==='MONITORING' && await counts()>=2,'继续原监控')
+    const continued = await counts()
+    await panel.click('float')
+    await wait(tree,'重新挂载小窗')
     const grip=await rect('grip')
     await mouse('mousePressed',grip.x,grip.y,1)
     await mouse('mouseMoved',grip.x-180,grip.y+138,1)
@@ -115,7 +132,7 @@ async function exercise(profile) {
     await page.send('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'dark'}]})
     await shot('folded')
     await page.send('Page.reload')
-    await wait(async()=> (await counts())>=2, '换文档后恢复')
+    await wait(async()=> (await counts())>continued, '换文档后恢复')
     await wait(tree,'重建悬浮窗')
     assert.equal((await rect('card')).width,folded.width)
     await viewport(260,425)
@@ -135,7 +152,6 @@ async function exercise(profile) {
     await wait(stored,'再次显示')
     await click('open')
     await wait(async()=>!(await tree()),'返回侧栏')
-    const panels = () => panel.read('chrome.runtime.getContexts({contextTypes:["SIDE_PANEL"]}).then(c=>c.length)')
     await wait(async()=>await panels()===1,'独立 Edge 侧栏已打开')
     const closeAPI = await panel.read('typeof chrome.sidePanel.close === "function"')
     if (closeAPI) {
@@ -151,7 +167,18 @@ async function exercise(profile) {
     }
     assert.equal(await phase(),'PAUSED')
     assert.equal(await panel.read('chrome.storage.local.get("state").then(v=>!!v.state.job.attempted)'),false)
-    return {width, card, moved, folded, small, restored:true, paused:true, returned:true, attempted:false, closeAPI}
+    if (!(await tree())) {
+      await panel.click('float')
+      await wait(tree,'准备单页导航')
+    }
+    const original = await page.read('location.href')
+    await page.read('history.pushState(null,"","/console/homepage/personal");true')
+    await wait(async()=>!(await tree()),'离开选机页时移除旧小窗',2000)
+    await page.read('history.replaceState(null,"",' + JSON.stringify(original) + ');true')
+    assert.equal(await tree(), undefined)
+    assert.equal(await phase(), 'PAUSED')
+    return {width, card, moved, folded, small, restored:true, paused:true, returned:true, attempted:false, closeAPI,
+      clearOfMenu:true, routeCleared:true, spaPaused:true, spaOpened:true}
   } finally { panel.close(); page.close() }
 }
 const result = await runEdgeTrial(dir,{
@@ -168,6 +195,13 @@ const result = await runEdgeTrial(dir,{
   },
   serve(u,res,req,profile){
     res.setHeader('Content-Type','text/html;charset=utf-8')
+    if(u.pathname==='/console/instance/list' && u.searchParams.get('enter')==='1') {
+      const path='/cloneInstance?id='+source.id+'&copy_data_disk=1&expand_size=0&ft_sparse='
+      // 和官网一致，内容脚本先在列表地址注入，随后只换 History 条目和可见表单。
+      return res.end(header+'<script>addEventListener("load",()=>{history.pushState(null,"",'+
+        JSON.stringify(path)+');document.body.insertAdjacentHTML("beforeend",'+
+        JSON.stringify(markup.replace('2 / 4','0 / 4'))+')})</script>')
+    }
     if(u.pathname==='/console/instance/list')
       return res.end(header+listMarkup+'<script>const b=document.querySelector("button[ariadescribedby]"),p=document.getElementById(b.getAttribute("ariadescribedby"));b.onmouseenter=()=>p.hidden=false;b.onmouseleave=()=>p.hidden=true</script>')
     if(u.pathname==='/cloneInstance')

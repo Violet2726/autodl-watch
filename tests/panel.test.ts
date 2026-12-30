@@ -74,6 +74,12 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
     assert.equal(node('interval').value, '1')
     assert.equal(node('cuda').value, '')
     assert.equal(node('copy').checked, true)
+    assert.ok(!node('waitChoice').hidden && node('oneRound').checked)
+    node('untilStock').click()
+    assert.ok(!node('consent').hidden && node('start').disabled && node('authorization').hidden)
+    assert.match(node('start').textContent!, /模拟.*持续等卡/)
+    node('permission').click()
+    assert.ok(!node('start').disabled)
     w.document.querySelector<HTMLButtonElement>('[data-mode=once]')!.click()
     assert.ok(node('consent').hidden && !node('waitChoice').hidden)
     assert.ok(!node('authorization').hidden)
@@ -671,12 +677,11 @@ test('模拟和提醒结果折叠展示，下一次配置可直接编辑，切�
     mode: 'watch',
     account: list.account,
     sourceId: source.id,
-    source,
     plan,
     tab: 2,
-    listTab: 1,
-    baseline: [source.id],
-    baselineComplete: true,
+    listTab: -1,
+    baseline: [],
+    baselineComplete: false,
     started: now - 1000,
     ended: now,
     last: now,
@@ -684,9 +689,8 @@ test('模拟和提醒结果折叠展示，下一次配置可直接编辑，切�
     checks: 1,
     next: 0,
     errors: 0,
-    hosts: [{ ...host, at: now }],
-    picked: host,
-    reason: '已备好表单',
+    hosts: [{ ...host, at: now, selected:false, cents:null }],
+    reason: '仅库存匹配',
     waitForStock: false,
     lastError: ''
   }
@@ -714,8 +718,10 @@ test('模拟和提醒结果折叠展示，下一次配置可直接编辑，切�
   const view = (v: string) => w.document.querySelector<HTMLButtonElement>('[data-view=' + v + ']')!.click()
   assert.ok(node('stop').hidden && !node('settings').hidden && !node('start').disabled)
   assert.ok(!node('report').hasAttribute('open'))
-  assert.match(node('phase').textContent!, /发现主机/)
-  assert.match(node('brief').textContent!, /T1机.*¥6.40/)
+  assert.match(node('phase').textContent!, /发现匹配库存/)
+  assert.match(node('brief').textContent!, /T1机.*未选机/)
+  assert.ok(node('chosen').hidden && node('tracking').hidden)
+  assert.doesNotMatch(node('brief').textContent!, /¥|费用|整机/)
   assert.ok(node('copySwitch').hidden && !node('diskHint').hidden)
   assert.match(node('diskHint').textContent!, /列表/)
   const chip = w.document.querySelector<HTMLButtonElement>('#available button')!
@@ -751,7 +757,7 @@ test('模拟和提醒结果折叠展示，下一次配置可直接编辑，切�
   emit()
   assert.match(node('rows').textContent!, /等待主机表/)
   state.bind = undefined
-  state.job = { ...job, mode: 'simulate', hosts: [], picked: undefined }
+  state.job = { ...job, mode: 'simulate', source, baseline:[source.id], listTab:1, baselineComplete:true, hosts: [], picked: undefined }
   emit()
   assert.match(node('phase').textContent!, /未读到主机行/)
   assert.match(node('rows').textContent!, /本轮未读到主机行/)
@@ -1396,6 +1402,32 @@ test('从文件存储返回有效列表时，自动消除旧读页提示，保�
   assert.match(node('notice').textContent!, /仓库未打开/)
   bind({ ...clone, documentKey: 'fresh' })
   assert.match(node('notice').textContent!, /仓库未打开/)
+})
+
+test('模拟和提醒的读页启动失败只在成功绑定新页面后清除，并重置频率许可', async (t) => {
+  for (const mode of ['simulate', 'watch']) {
+    const { w, node, bind } = await localPanel({})
+    t.after(() => w.close())
+    const reason = '来源页暂时未连接'
+    Object.assign((w as unknown as { chrome: typeof chrome }).chrome.runtime, {
+      sendMessage: async ({ op }: { op: string }) => op === 'start' ? { ok: false, message: reason } : { ok: true }
+    })
+    if (mode === 'watch') {
+      w.document.querySelector<HTMLButtonElement>('[data-mode=watch]')!.click()
+      node('permission').click()
+    }
+    assert.ok(!node('start').disabled)
+    node('start').click()
+    await nextFrame()
+    assert.equal(node('notice').textContent, reason)
+    assert.equal(node('notice').hidden, false)
+    bind({ ...list, documentKey: 'replacement' })
+    await nextFrame()
+    assert.equal(node('notice').textContent, '')
+    assert.equal(node('notice').hidden, true)
+    assert.equal(node('permission').checked, false)
+    assert.equal(node('payConsent').checked, false)
+  }
 })
 
 test('邮箱首次配置按步骤提供入口与可复制文本，折叠和字段纠错不申请权限', async (t) => {

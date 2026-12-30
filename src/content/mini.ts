@@ -74,6 +74,11 @@ button:hover{background:var(--line)}
   const open = add(footer, 'button', '打开侧栏')
   const job = view.job
   const origin = location.href
+  // 官网会复用同一文档切换路由。离开后不能在其他页面或返回时显示旧的监控状态。
+  const navigation = (window as Window & { navigation?: EventTarget }).navigation
+  function changed() {
+    if (location.href !== origin) showMini()
+  }
   let { x, y, folded } = view
   const clamp = (n: number) => Math.max(0, Math.min(1, n))
   function bounds() {
@@ -89,6 +94,7 @@ button:hover{background:var(--line)}
     place()
   }
   function remove() {
+    navigation?.removeEventListener('currententrychange', changed)
     window.removeEventListener('resize', resize)
     host.remove()
   }
@@ -96,9 +102,12 @@ button:hover{background:var(--line)}
     try {
       const r = await chrome.runtime.sendMessage({ channel: 'watch-mini', job, op, layout })
       if (r?.ok) return
-    } catch { /* 无连接时保留打开侧栏的指引。 */ }
+    } catch { /* 未收到后台回执，不能假定已暂停。 */ }
     if (op === 'hide') remove()
-    else if (op !== 'layout') title.textContent = '请点扩展图标'
+    else if (op !== 'layout' && host.isConnected) {
+      if (op === 'pause' && pause.hidden) return
+      status(op === 'pause' ? '暂停未确认' : '请从工具栏打开', !pause.hidden, true)
+    }
   }
   function toggle() {
     card.classList.toggle('fold', folded)
@@ -145,6 +154,7 @@ button:hover{background:var(--line)}
     save()
   }
   document.documentElement.append(host)
+  navigation?.addEventListener('currententrychange', changed)
   window.addEventListener('resize', resize)
   toggle()
   function status(label: string, canPause: boolean, warning = !canPause) {
@@ -153,21 +163,21 @@ button:hover{background:var(--line)}
     pause.hidden = !canPause
   }
   function selecting(locked: boolean) {
-    status(locked ? '已锁定提交' : '正在复核', false)
+    status(locked ? '已锁定提交' : '正在选机', false)
   }
   return {
     job, remove, selecting, connected: () => host.isConnected && origin === location.href,
     render(next: MiniView) {
       const labels = {
         BACKOFF: '等待重试', PAUSED: '已暂停', LOGIN_REQUIRED: '请重新登录',
-        VERIFYING: '待核对订单', CONFIRMING: '已锁定提交', VALIDATING: '正在复核',
-        READY: '请查看结果', STOPPED: '已停止', REJECTED: '已确认失败', RECORDED: '已核对'
+        VERIFYING: '待核对订单', CONFIRMING: '已锁定提交', VALIDATING: '正在选机',
+        READY: next.mode === 'watch' ? '发现匹配库存' : '模拟通过，未提交', STOPPED: '已停止', REJECTED: '已确认失败', RECORDED: '已核对'
       }
-      const waiting = next.paid ? '付费等卡' : '监控提醒'
+      const waiting = next.mode === 'once' ? '付费等卡' : next.mode === 'watch' ? '监控提醒' : '模拟等卡'
       const label = next.phase in labels ? labels[next.phase as keyof typeof labels] : waiting
       const resized = title.textContent !== label || !model.textContent
       status(label, next.phase === 'MONITORING' || next.phase === 'BACKOFF',
-        next.paid || next.phase !== 'MONITORING')
+        next.mode === 'once' || next.phase !== 'MONITORING')
       const text = next.model + ' × ' + next.count
       if (model.textContent !== text) model.textContent = model.title = text
       const checked = next.checks + ' 次'

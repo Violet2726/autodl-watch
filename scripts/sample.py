@@ -62,8 +62,8 @@ def sample(root, stop, output):
 
 
 def main(args):
-    if len(args) < 3 or args[1] not in ("measure", "edge-check", "edge-ui"):
-        raise SystemExit("python scripts/sample.py OUTPUT_PREFIX measure|edge-check|edge-ui dist [args...]")
+    if len(args) < 3 or args[1] not in ("measure", "edge-check", "edge-ui", "edge-order"):
+        raise SystemExit("python scripts/sample.py OUTPUT_PREFIX measure|edge-check|edge-ui|edge-order dist [args...]")
     prefix, script, *params = args
     command = ["node", "--import", "tsx", "scripts/" + script + ".mjs", *params]
     with open(prefix + ".jsonl", "w", encoding="utf-8") as out, open(prefix + ".memory", "w") as mem:
@@ -91,7 +91,7 @@ def suite(folder, before, after, group):
                for side, d in sides.items()}
     tools = {name: digest(Path(name)) for name in (
         "scripts/sample.py", "scripts/trace.py", "scripts/measure.mjs",
-        "scripts/edge-check.mjs", "scripts/edge-lab.mjs", "scripts/edge-ui.mjs", "tests/fixture.ts", "src/authorization.ts")}
+        "scripts/edge-check.mjs", "scripts/edge-lab.mjs", "scripts/edge-ui.mjs", "scripts/edge-order.mjs", "tests/fixture.ts", "src/authorization.ts")}
     env = {k: v for k, v in os.environ.items() if not k.startswith("WATCH_")}
 
     def run(name, side, script, *args, trace=False, mail=None):
@@ -142,7 +142,25 @@ def suite(folder, before, after, group):
         for side in (sides if index % 2 else reversed(sides)):
             run(f"{label}-{index}-{side}", side, script, *args, trace=trace)
 
-    if group == "mail":
+    if group == "review":
+        # Run each pair both ways, including one burst of stock after an empty round.
+        for i in (1, 2):
+            pair("normal", i, "measure", "10,250,1000", 4, "normal")
+            pair("watch", i, "measure", "250", 5, "watch")
+            pair("simulate", i, "measure", "250", 5, "simulate")
+            pair("source", i, "edge-order", "--source")
+            for mode in (["simulateWait", "normal"] if i == 1 else ["normal", "simulateWait"]):
+                run(f"mirror-{i}-{mode}", "after", "measure", "250", 8, mode)
+            pair("cards", i, "edge-ui", "--timing")
+            pair("panel", i, "measure", "250,1000", 8, "panel")
+            pair("hidden", i, "measure", "250,1000", 20, "hidden")
+            pair("open", i, "measure", "1", 12, "reopen")
+        for i, mode in enumerate(["off", "ok", "timeout", "error"], 1):
+            for side in (sides if i % 2 else reversed(sides)):
+                run(f"email-{side}-{mode}", side, "measure", "250", 3, "normal", mail=mode)
+        for interval in ("0.1", "0.5", "1"):
+            run("stock-" + interval.replace(".", "_"), "after", "edge-check", 8, "--inventory", 10, interval)
+    elif group == "mail":
         # Same conditions on both versions, rotation within blocks and balanced AB/BA pairs.
         for task, script, args, blocks in [
             ("paid", "measure", ("250", 5, "normal"), 4),
@@ -214,7 +232,7 @@ def suite(folder, before, after, group):
             run(case, "after", "edge-check", 14 if case == "stale" else 3,
                 "--order" if case == "tail" else "--watch", 250, "--" + case)
     else:
-        raise SystemExit("compare OUTPUT_DIR BEFORE_DIST AFTER_DIST mail|ui|release|latency|soak|idle|trace|recovery")
+        raise SystemExit("compare OUTPUT_DIR BEFORE_DIST AFTER_DIST review|mail|ui|release|latency|soak|idle|trace|recovery")
 
 
 if __name__ == "__main__":
