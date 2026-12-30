@@ -1,7 +1,7 @@
 import test from 'node:test'
 import { diagnostic, CREATE_PROMPT, type Command } from '../src/domain'
 import assert from 'node:assert/strict'
-import { batch, reply, savedState } from '../src/protocol'
+import { batch, jobSnapshot, reply, savedState } from '../src/protocol'
 import { money, presets, reasons, validate, verifyQuote } from '../src/filters'
 import { account, inspectSafety, readClone, readList, summary } from '../src/content/dom'
 import { execute } from '../src/content/actions'
@@ -264,10 +264,12 @@ test('单卡现价与整机金额按分核对，异常金额禁止提交，额�
 })
 
 test('页面反复读取只改变读取时间，选机、重绘和跨过时限都不能给旧报价续期', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1700000000000 })
   const w = install()
   t.after(() => w.close())
   const first = readClone(list.account)
-  t.mock.timers.enable({ apis: ['Date'], now: first.at + 26000 })
+  assert.equal(first.hosts[0].at, first.at)
+  t.mock.timers.tick(26000)
   const row = document.querySelector('tbody tr')!
   row.replaceWith(row.cloneNode(true))
   const after = readClone(list.account)
@@ -365,7 +367,7 @@ test('即使网页保留报价和可用创建按钮，选中行掉到零库存�
   assert.throws(() => verifyQuote(chosen, plan, chosen.at, summary()), /变化/)
 })
 
-test('报价延迟同步期间只探测目标行，其他行只在前后两次完整核价时读取', async (t) => {
+test('报价延迟同步只核实目标行，不为其他主机反复解析单价', async (t) => {
   const w = install()
   t.after(() => w.close())
   const r = document.querySelector('tbody tr')!.cloneNode(true) as HTMLElement
@@ -398,8 +400,8 @@ test('报价延迟同步期间只探测目标行，其他行只在前后两次�
     },
     ctrl.signal
   )
-  assert.equal(extraReads, 2)
-  assert.ok(result.kind === 'clone' && result.hosts[0].cents === 290 && result.hosts.length === 2)
+  assert.equal(extraReads, 0)
+  assert.ok(result.kind === 'clone' && result.hosts[0].cents === 290 && result.hosts.length === 1)
 })
 
 test('批量主机回复保留所有字段和时间，损坏、混用、重复和跨区行全部拒绝', () => {
@@ -580,4 +582,496 @@ test('主机硬盘栏标注 SSD 不改变免费容量，也不能计入额外可
   assert.equal(row.expand, 80)
   assert.ok(reasons(row, plan, row.at, 21).some((r) => r.includes('免费盘')))
   verifyQuote(row, plan, row.at, summary())
+})
+
+test('同批足量先跳过无报价行，首个有效候选之后不再读价格，仍检查表尾身份及结构', async (t) => {
+  for (const issue of ['ok', 'duplicate', 'stock', 'model', 'radio', 'hidden', 'columns']) {
+    const w = install()
+    t.after(() => w.close())
+    if (document.readyState !== 'complete')
+      await new Promise((resolve) => w.addEventListener('load', resolve, { once: true }))
+    const first = document.querySelector('tbody tr')!
+    const add = (id: string) => {
+      const row = first.cloneNode(true) as HTMLTableRowElement
+      row.querySelector('.machineId')!.textContent = id
+      row.querySelector('label')!.setAttribute('aria-checked', 'false')
+      row.querySelector('input')!.checked = false
+      first.parentElement!.append(row)
+      return row
+    }
+    const valid = add('Good机')
+    const tail = add(issue === 'duplicate' ? 'Good机' : 'Last机')
+    first.querySelector('.price span')!.textContent = '待报价'
+    if (issue === 'stock') tail.cells[3].textContent = '8 / 4'
+    if (issue === 'columns') tail.cells[5].remove()
+    if (issue === 'model') tail.cells[2].textContent = 'Other\n16GB'
+    if (issue === 'hidden') tail.hidden = true
+    if (issue === 'radio') tail.querySelector('input')!.checked = true
+    let reads = 0
+    Object.defineProperty(tail.querySelector('.price')!, 'innerText', {
+      get() {
+        reads++
+        return this.textContent
+      }
+    })
+    for (const op of ['inspect', 'reloadCheck'] as const) {
+      const result = execute(
+        { op, plan, diskGB: 20, account: await account(), sourceId: source.id, until: Date.now() + 10000 },
+        new AbortController().signal
+      )
+      if (issue === 'ok') {
+        const page = await result
+        assert.ok(page.kind === 'clone')
+        assert.deepEqual(
+          page.hosts.map((x) => x.id),
+          ['Good机']
+        )
+        assert.equal(reads, 0)
+        assert.equal(valid.querySelector('input')!.checked, false)
+      } else await assert.rejects(result, Error, issue)
+    }
+  }
+})
+
+test('金额仅改格式或日费文本重排都不能缩短原报价保护窗口', async (t) => {
+  for (const formatted of ['hour', 'day', 'order']) {
+    const w = install()
+    t.after(() => w.close())
+    const radio = document.querySelector<HTMLInputElement>('.machine-table input')!
+    const label = radio.closest('label')!
+    radio.checked = false
+    label.setAttribute('aria-checked', 'false')
+    const nums = document.querySelectorAll('.sum .num')
+    const sum = document.querySelector('.sum')!
+    radio.onchange = () => {
+      label.setAttribute('aria-checked', 'true')
+      if (formatted === 'hour') nums[0].textContent = '6.4'
+      if (formatted === 'day') nums[1].textContent = '0'
+      if (formatted === 'order') sum.prepend(sum.lastElementChild!)
+      setTimeout(() => (nums[1].textContent = '0.01'), 40)
+    }
+    await assert.rejects(
+      execute(
+        {
+          op: 'select',
+          account: await account(),
+          plan,
+          expected: { ...host, at: Date.now() },
+          documentKey: 'current',
+          sourceId: source.id,
+          taskId: 'test',
+          until: Date.now() + 20000
+        },
+        new AbortController().signal
+      ),
+      /日费/
+    )
+  }
+})
+
+test('报价未更新时其他主机持续变化不拖延选机，目标行变化仍重新等稳定', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  const first = document.querySelector('tbody tr')!
+  const radio = first.querySelector('input')!
+  const label = first.querySelector('label')!
+  radio.checked = false
+  label.setAttribute('aria-checked', 'false')
+  const other = first.cloneNode(true) as HTMLElement
+  other.querySelector('.machineId')!.textContent = 'Other机'
+  first.parentElement!.append(other)
+  const key = await account()
+  let click!: () => void
+  const clicked = new Promise<void>((r) => (click = r))
+  radio.onchange = () => {
+    label.setAttribute('aria-checked', 'true')
+    click()
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let ready = false
+  const request = execute(
+    {
+      op: 'select',
+      account: key,
+      plan,
+      expected: { ...host, at: Date.now() },
+      documentKey: 'current',
+      sourceId: source.id,
+      until: Date.now() + 20000
+    },
+    new AbortController().signal
+  ).then(() => (ready = true))
+  await clicked
+  const tick = async (ms: number) => {
+    await new Promise((r) => setImmediate(r))
+    t.mock.timers.tick(ms)
+    await new Promise((r) => setImmediate(r))
+  }
+  await tick(60)
+  first.children[3].textContent = '3 / 4'
+  await tick(55)
+  other.children[3].textContent = '0 / 4'
+  await tick(60)
+  assert.equal(ready, false)
+  other.children[3].textContent = '2 / 4'
+  await tick(5)
+  assert.equal(ready, true)
+  await request
+})
+
+test('命中前只读复核不重新勾选或点击创建，拒绝掉卡、选择改变及额外日费', async (t) => {
+  for (const issue of ['stock', 'lost', 'fee', 'disabled', 'extra', 'form', 'ok']) {
+    const w = install()
+    t.after(() => w.close())
+    const row = document.querySelector('tbody tr')!
+    if (issue === 'stock') row.children[3].textContent = '0 / 4'
+    if (issue === 'fee') document.querySelectorAll('.sum .num')[1].textContent = '9.00'
+    if (issue === 'lost') {
+      row.querySelector('input')!.checked = false
+      row.querySelector('label')!.setAttribute('aria-checked', 'false')
+    }
+    if (issue === 'disabled') document.querySelector('button')!.disabled = true
+    if (issue === 'extra')
+      row.children[0].insertAdjacentHTML('beforeend', '<input hidden type="radio" checked>')
+    if (issue === 'form') document.querySelector('button')!.type = 'submit'
+    let clicks = 0
+    document.addEventListener('click', () => clicks++)
+    const result = execute(
+      {
+        op: 'recheck',
+        expected: { ...host, at: Date.now() },
+        documentKey: 'current',
+        account: await account(),
+        plan,
+        sourceId: source.id,
+        until: Date.now() + 20000
+      },
+      new AbortController().signal
+    )
+    if (issue === 'ok') {
+      const page = await result
+      assert.ok(page.kind === 'clone' && page.hosts[0].selected)
+    } else await assert.rejects(result, Error, issue)
+    assert.equal(clicks, 0)
+  }
+})
+
+test('新文档首轮逐行找目标，跳过禁用与缺价行。无匹配才保留所有诊断', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  if (document.readyState !== 'complete')
+    await new Promise((resolve) => w.addEventListener('load', resolve, { once: true }))
+  const first = document.querySelector('tbody tr')!
+  const rows = [first]
+  for (let i = 2; i <= 5; i++) {
+    const row = first.cloneNode(true) as HTMLElement
+    row.querySelector('.machineId')!.textContent = 'T' + i + '机'
+    row.querySelector('label')!.setAttribute('aria-checked', 'false')
+    row.querySelector('input')!.checked = false
+    first.parentElement!.append(row)
+    rows.push(row)
+  }
+  rows[0].querySelector('input')!.disabled = true
+  rows[1].querySelector('.price span')!.textContent = '待报价'
+  rows[2].children[6].textContent = '数据盘：5GB\n可扩容：1000GB'
+  rows[3].querySelector('.price span')!.textContent = '￥9.90'
+  let reads = 0
+  Object.defineProperty(rows[4].querySelector('.price')!, 'innerText', {
+    get() {
+      ++reads
+      return this.textContent
+    }
+  })
+  const cmd = {
+    op: 'configure' as const,
+    account: await account(),
+    plan,
+    diskGB: 20,
+    sourceId: source.id,
+    until: Date.now() + 15000
+  }
+  const read = () => execute(cmd, new AbortController().signal)
+  const available = await read()
+  assert.ok(available.kind === 'clone')
+  assert.deepEqual(
+    available.hosts.map((h) => h.id),
+    ['T4机']
+  )
+  assert.equal(reads, 0)
+  rows[3].children[3].textContent = '0 / 4'
+  const tail = await read()
+  assert.ok(tail.kind === 'clone')
+  assert.deepEqual(
+    tail.hosts.map((h) => h.id),
+    ['T5机']
+  )
+  rows[4].children[3].textContent = '1 / 4'
+  const none = await read()
+  assert.ok(none.kind === 'clone')
+  assert.equal(none.hosts.length, 5)
+  assert.equal(none.hosts[0].enabled, false)
+  assert.equal(none.hosts[1].cents, null)
+  assert.equal(none.hosts[2].disk, 5)
+  assert.equal(none.hosts[4].free, 1)
+})
+
+test('导航时间仍在未来时，即使报价完全一致也不能认定库存有效', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  Object.defineProperty(w.performance, 'timeOrigin', { value: Date.now() + 5000 })
+  const guard = { plan, account: await account(), sourceId: source.id, until: Date.now() + 10000 }
+  let clicks = 0
+  document.addEventListener('click', () => clicks++)
+  await assert.rejects(
+    execute(
+      { ...guard, op: 'recheck', expected: { ...host, at: Date.now() }, documentKey: 'time' },
+      new AbortController().signal
+    ),
+    /库存|时间/
+  )
+  assert.equal(clicks, 0)
+})
+
+test('新表仅末行够卡时只解析目标价格，落空时补全同一轮所有诊断和原始顺序', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  if (document.readyState !== 'complete')
+    await new Promise((resolve) => w.addEventListener('load', resolve, { once: true }))
+  const first = document.querySelector('tbody tr')!
+  first.querySelector('label')!.setAttribute('aria-checked', 'false')
+  first.querySelector('input')!.checked = false
+  const rows = Array.from({ length: 12 }, (_, i) => {
+    const row = i ? (first.cloneNode(true) as HTMLElement) : first
+    row.querySelector('.machineId')!.textContent = 'S' + i + '机'
+    row.children[3].textContent = i === 11 ? '2 / 4' : '0 / 4'
+    if (i) first.parentElement!.append(row)
+    return row
+  })
+  let prices = 0
+  for (const row of rows)
+    Object.defineProperty(row.querySelector('.price')!, 'innerText', {
+      get() {
+        ++prices
+        return this.textContent
+      }
+    })
+  const g = { account: await account(), plan, sourceId: source.id, diskGB: 20, until: Date.now() + 25000 }
+  for (const op of ['inspect', 'configure'] as const) {
+    prices = 0
+    const page = await execute({ ...g, op }, new AbortController().signal)
+    assert.ok(page.kind === 'clone' && page.hosts.length === 1 && page.hosts[0].id === 'S11机')
+    assert.equal(prices, 1)
+  }
+  rows[4].children[3].textContent = '3 / 4'
+  rows[4].querySelector('input')!.disabled = true
+  rows[11].querySelector('.price span')!.textContent = '未报价'
+  prices = 0
+  const result = await execute({ ...g, op: 'inspect' }, new AbortController().signal)
+  assert.ok(result.kind === 'clone')
+  assert.deepEqual(
+    result.hosts.map((h) => h.id),
+    rows.map((_, i) => 'S' + i + '机')
+  )
+  assert.equal(prices, rows.length)
+  assert.equal(result.hosts[4].enabled, false)
+  assert.equal(result.hosts[11].cents, null)
+})
+
+test('多行监控记录逐项还原，错误地区、错误计费、重复编号、残缺快照全部拒绝', () => {
+  const job = {
+    id: 'multi',
+    mode: 'watch' as const,
+    phase: 'MONITORING' as const,
+    account: list.account,
+    plan,
+    source,
+    sourceId: source.id,
+    listTab: 1,
+    tab: 2,
+    started: 10000,
+    last: 12000,
+    next: 13000,
+    until: 60000,
+    checks: 2,
+    waitForStock: false,
+    baseline: [source.id],
+    baselineComplete: true,
+    reason: '等待',
+    lastError: '',
+    errors: 0,
+    hosts: [
+      { ...host, selected: false, free: 0 },
+      { ...host, at: 11000, id: 'T2机', cents: null, selected: false }
+    ]
+  }
+  const state = { logs: [], presets: [], revision: 1, job }
+  savedState(state)
+  const encoded = jobSnapshot(job)
+  assert.equal(typeof encoded.hosts, 'string')
+  const read = (hosts: unknown) => {
+    const value: unknown = { ...state, job: { ...job, hosts } }
+    savedState(value)
+    return value
+  }
+  assert.deepEqual(read(encoded.hosts), state)
+  assert.deepEqual(read(structuredClone(batch(job).hosts)), state)
+  const raw = encoded.hosts as string
+  const [region, billing, rows] = JSON.parse(raw)
+  for (const invalid of [
+    '{',
+    null,
+    [],
+    [region, billing, rows, 0],
+    [region, billing, {}],
+    [region, billing, job.hosts],
+    [region, billing, [rows[0], job.hosts[1]]],
+    [region, billing, batch(job).hosts],
+    [null, billing, rows],
+    [region, [], rows],
+    ['异地', billing, rows],
+    [region, '包年', rows],
+    [region, billing, [rows[1]]],
+    [region, billing, [rows[0], rows[0]]],
+    [region, billing, [rows[0].slice(1), rows[1]]],
+    [region, billing, [rows[0], [...rows[1], null]]],
+    [region, billing, Array(2001).fill(rows[0])]
+  ])
+    assert.throws(() => read(invalid === '{' ? invalid : JSON.stringify(invalid)), /记录不完整/)
+  const single = { ...job, hosts: [host] }
+  assert.equal(jobSnapshot(single), single)
+  const order = { ...job, attempted: 12001 }
+  assert.equal(jobSnapshot(order), order)
+  assert.throws(() => savedState({ ...state, job: { ...order, hosts: raw } }))
+})
+
+test('网页预先勾选的主机不能跳过报价保护，迟到的额外日费拒绝选机且不重复点击', async (t) => {
+  const w = install()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  t.after(() => {
+    clearTimeout(timer)
+    w.close()
+  })
+  let clicks = 0
+  document.addEventListener('click', () => clicks++)
+  const day = document.querySelectorAll('.sum .num')[1]
+  const machine = document.querySelector('.machineId')!
+  Object.defineProperty(machine, 'innerText', {
+    get() {
+      timer ??= setTimeout(() => (day.textContent = '0.01'), 40)
+      return machine.textContent
+    }
+  })
+  await assert.rejects(
+    execute(
+      {
+        op: 'select',
+        account: await account(),
+        plan,
+        expected: { ...host, at: Date.now() },
+        documentKey: 'current',
+        sourceId: source.id,
+        taskId: 'test',
+        until: Date.now() + 20000
+      },
+      new AbortController().signal
+    ),
+    /日费/
+  )
+  assert.equal(clicks, 0)
+})
+
+test('小时费先变化时，无论是否在点击期间重建整份账单，都必须拦截延迟日费', async (t) => {
+  for (const change of ['sync', 'text', 'hour', 'async', 'split'] as const) {
+    const w = install()
+    t.after(() => w.close())
+    const input = document.querySelector<HTMLInputElement>('.machine-table input')!
+    const label = input.closest('label')!
+    input.checked = false
+    label.setAttribute('aria-checked', 'false')
+    const sum = document.querySelector('.sum')!
+    const hour = sum.querySelector('.num')!
+    hour.textContent = '0.00'
+    input.onchange = () => {
+      label.setAttribute('aria-checked', 'true')
+      const update = () => {
+        hour.textContent = '6.40'
+        if (change === 'hour') hour.replaceWith(hour.cloneNode(true))
+        if (change === 'sync' || change === 'async') sum.replaceWith(sum.cloneNode(true))
+        setTimeout(() => (w.document.querySelectorAll('.sum .num')[1].textContent = '0.01'), 45)
+      }
+      if (change === 'async') queueMicrotask(update)
+      else if (change === 'split') setTimeout(update, 180)
+      else update()
+    }
+    await assert.rejects(
+      execute(
+        {
+          op: 'select',
+          account: await account(),
+          plan,
+          expected: { ...host, at: Date.now() },
+          documentKey: 'current',
+          sourceId: source.id,
+          taskId: 'test',
+          until: Date.now() + 20000
+        },
+        new AbortController().signal
+      ),
+      /日费/,
+      change
+    )
+  }
+})
+
+test('整份账单同步替换后仍保留完整报价稳定期、规格及收费检查', async (t) => {
+  for (const issue of ['none', 'fee', 'same', 'spec', 'invalid']) {
+    const w = install()
+    t.after(() => w.close())
+    const key = await account()
+    const input = document.querySelector<HTMLInputElement>('.machine-table input')!
+    const label = input.closest('label')!
+    const bill = document.querySelector('.sum')!
+    input.checked = false
+    label.setAttribute('aria-checked', 'false')
+    bill.querySelector('.num')!.textContent = issue === 'same' ? '6.40' : '0.00'
+    let notify!: () => void
+    const clicked = new Promise<void>((resolve) => (notify = resolve))
+    input.onchange = () => {
+      label.setAttribute('aria-checked', 'true')
+      const fresh = bill.cloneNode(true) as Element
+      const numbers = fresh.querySelectorAll('.num')
+      numbers[0].textContent = '6.40'
+      if (issue === 'fee') numbers[1].textContent = '0.01'
+      if (issue === 'invalid') fresh.querySelector('.unit')!.textContent = '/周'
+      if (issue === 'spec') document.querySelector('.ins-value')!.textContent = 'TEST GPU * 3卡'
+      bill.replaceWith(fresh)
+      notify()
+    }
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let done = false
+    const result = execute(
+      {
+        op: 'select',
+        account: key,
+        plan,
+        expected: { ...host, at: Date.now() },
+        documentKey: 'current',
+        sourceId: source.id,
+        taskId: 'test',
+        until: Date.now() + 20000
+      },
+      new AbortController().signal
+    ).finally(() => (done = true))
+    const verify =
+      issue === 'none' || issue === 'same'
+        ? result.then((page) => assert.ok(page.kind === 'clone' && page.hosts[0].selected))
+        : assert.rejects(result, /日费|规格|单位/)
+    await clicked
+    t.mock.timers.tick(1)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(done, false, issue)
+    t.mock.timers.tick(119)
+    await verify
+    t.mock.timers.reset()
+  }
 })

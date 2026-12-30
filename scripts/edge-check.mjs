@@ -1,20 +1,27 @@
 // 仅在临时 Edge 配置与回环网页中运行。发行扩展与安装目录不做任何修改。
-import { spawn } from 'node:child_process'
+import { runEdgeTrial } from './edge-lab.mjs'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { once } from 'node:events'
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import { scope } from '../src/authorization.ts'
 import { adaMarkup, listMarkup, markup, plan, source } from '../tests/fixture.ts'
 
 const dist = resolve(process.argv[2] || 'dist')
+const poll = process.env.WATCH_POLL === '1'
+const trace = process.env.WATCH_TRACE
 const recovery = process.argv[3] === '--recovery'
 const refresh = process.argv[3] === '--refresh'
+const replay = process.argv[4] === '--page'
+const dormant = process.argv[4] === '--idle'
+const timeline = dormant || process.argv[4] === '--lifecycle'
+const discardFrozen = process.argv[6] === '--discard-frozen'
+const discardNow = process.argv[6] === '--discard-now'
+assert.ok(!(discardNow || discardFrozen) || process.argv[4] === '--lifecycle')
 const order = !recovery && process.argv[4] === '--order'
 const tail = process.argv[6] === '--tail'
+const race = process.argv[6] === '--race'
+const stale = process.argv[6] === '--stale'
+assert.ok(!race || !order)
 const target = 'testtarget-87654321'
 const rowCount = Number(process.argv[5] || 10)
 assert.ok(Number.isInteger(rowCount) && rowCount > 0 && rowCount <= 2000)
@@ -22,28 +29,21 @@ const orderPlan = { ...plan, models: ['RTX 4090'] }
 const scopeKey = scope(createHash('sha256').update('fixture').digest('hex'), source.id, orderPlan, false)
 const rounds = recovery || refresh ? 0 : Number(process.argv[3] || 7)
 assert.ok(recovery || refresh || (Number.isInteger(rounds) && rounds >= 3 && rounds <= 1000))
-const edge = ['ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA']
-  .map((k) => join(process.env[k] ?? '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'))
-  .find(existsSync)
-assert.ok(edge, '未找到 Microsoft Edge')
-const root = mkdtempSync(join(tmpdir(), 'watch-bench-'))
-const dir = join(root, 'edge')
-const id = createHash('sha256')
-  .update(dir, 'utf16le')
-  .digest('hex')
-  .slice(0, 32)
-  .replace(/[0-9a-f]/g, (c) => String.fromCharCode(97 + parseInt(c, 16)))
 const shell =
   '<!doctype html><meta charset="utf-8"><style>body,td{white-space:pre-line}label,span{display:inline-block}</style><body>'
 
 // 第一种型号默认选中。每次切换后异步返回主机，加载途中的库存不算最终结果。
-function website(round, last, prompt, rowCount, stall, tail) {
+function website(round, last, prompt, rowCount, stall, tail, race, replay) {
   const table = document.querySelector('.machine-table')
   const row = table.querySelector('tbody tr')
   const controls = document.querySelectorAll('.filter-item input[type=checkbox]')
+  let action = 0
   function mark(key) {
+    // 网络交付可能乱序。交易动作只按同一网页处理器现场记录的序号判定。
+    const stamp =
+      key === 'create' || key === 'continue' ? '&step=' + ++action + '&at=' + performance.now() : ''
     const img = new Image()
-    img.src = '/log?round=' + round + '&key=' + key + '&time=' + Date.now()
+    img.src = '/log?round=' + round + '&key=' + key + '&time=' + Date.now() + stamp
   }
   row.querySelector('input').checked = false
   row.querySelector('label').setAttribute('aria-checked', 'false')
@@ -91,6 +91,25 @@ function website(round, last, prompt, rowCount, stall, tail) {
   window.addEventListener('load', () => {
     row.cells[3].textContent = '0 / 4'
   })
+  if (replay) {
+    // 单独测网页、加载和绘制的量级。重放相同两次筛选与空轮变动，完全不加载业务脚本。
+    const loaded = new Promise((resolve) => window.addEventListener('load', resolve, { once: true }))
+    const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    void (async () => {
+      await delay(0)
+      controls[1].click()
+      await delay(170)
+      controls[0].click()
+      await delay(230)
+      await loaded
+      mark('read')
+      for (const ms of [60, 120, 180]) setTimeout(() => (row.cells[3].textContent = '0 / 4'), ms)
+      await delay(1000)
+      if (round < last) location.reload()
+      else new Image().src = '/done'
+    })()
+    return
+  }
   // 从实际开始监听起计时，避免把慢机器仍在启动时的库存算成监听命中。
   document.addEventListener(
     'bench-armed',
@@ -107,6 +126,14 @@ function website(round, last, prompt, rowCount, stall, tail) {
     },
     { once: true }
   )
+  if (race && round === last) {
+    const channel = new BroadcastChannel('stock')
+    channel.onmessage = () => {
+      row.cells[3].textContent = '0 / 4'
+      mark('lost')
+      channel.postMessage('removed')
+    }
+  }
   const create = document.querySelector('.operation button')
   create.onclick = () => {
     if (!prompt || round !== last || document.querySelector('.sum .num').textContent !== '6.20')
@@ -122,16 +149,36 @@ function website(round, last, prompt, rowCount, stall, tail) {
   }
 }
 // 列表入口只做无库存的模拟与暂停检查，不能触发交易夹具。
-function sourceMenu(sourceId) {
+function sourceMenu(sourceId, race, stale, timeline) {
+  const mark = (key) => {
+    if (timeline) new Image().src = '/log?key=' + key + '&time=' + Date.now()
+  }
   const details = document.querySelector('button[ariadescribedby]')
   const popup = document.getElementById(details.getAttribute('ariadescribedby'))
   const disk = popup.querySelector('.harDisk div:last-child span:not(.label)')
   disk.textContent = '免费:0GB  付费:0GB'
+  let reads = 0
   details.onmouseenter = () => {
+    mark('diskHover')
+    if (++reads === 2 && race) {
+      // 由来源复核触发掉卡，目标页确认修改之后才交付容量。
+      const channel = new BroadcastChannel('stock')
+      channel.onmessage = () => {
+        popup.hidden = false
+        channel.close()
+      }
+      channel.postMessage('remove')
+      return
+    }
+    if (reads > 1 && stale) {
+      new Image().src = '/log?key=expiredDisk'
+      return
+    }
     popup.hidden = false
     if (disk.textContent.startsWith('免费:0GB')) {
       setTimeout(() => {
         disk.textContent = '免费:20GB SSD\u00a0\u00a0付费:0GB'
+        mark('diskPainted')
       }, 130)
     }
   }
@@ -148,12 +195,45 @@ function sourceMenu(sourceId) {
       location.assign('/cloneInstance?id=' + sourceId + '&copy_data_disk=1&expand_size=0&ft_sparse=')
   }
 }
-async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target, recovery, refresh) {
+async function panel(
+  site,
+  sourceId,
+  model,
+  timeout,
+  orderPlan,
+  scopeKey,
+  target,
+  recovery,
+  refresh,
+  poll,
+  timeline,
+  dormant,
+  discardBefore
+) {
+  if (document.readyState !== 'complete')
+    await new Promise((resolve) => window.addEventListener('load', resolve, { once: true }))
   const out = document.getElementById('bench')
   let writes = 0,
     bytes = 0,
     hiddenRows = 0,
-    previous = 0
+    previous = 0,
+    reservations = 0
+  const origin = Date.now()
+  const lifecycle = []
+  const note = (event, tab) => {
+    if (timeline)
+      lifecycle.push([
+        Date.now() - origin,
+        event,
+        tab?.status,
+        !!tab?.active,
+        !!tab?.frozen,
+        !!tab?.discarded,
+        !!tab?.pendingUrl
+      ])
+  }
+  let terminal
+  const completed = new Promise((resolve) => (terminal = resolve))
   const times = [],
     counts = []
   const send = (op, data = {}) => chrome.runtime.sendMessage({ channel: 'watch-panel', op, ...data })
@@ -161,19 +241,31 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
   chrome.runtime.onMessage.addListener((m) => {
     if (m.profile) counts.push(m.profile)
   })
+  const discardOnce = (id) => {
+    discardBefore = 0
+    chrome.tabs.discard(id).then(
+      (result) => note('forced', result),
+      () => note('discardError')
+    )
+  }
   const observer = new MutationObserver((changes) => {
     hiddenRows += changes.length
   })
   observer.observe(document.getElementById('rows'), { childList: true })
   chrome.storage.onChanged.addListener((changes, area) => {
+    if (dormant && area === 'session' && changes.boot && times.length) note('boot')
     const s = changes.state?.newValue,
       j = s?.job
     if (area !== 'local' || !j) return
+    if (j.reopenedList && !changes.state.oldValue?.job?.reopenedList) reservations++
+    if (['READY', 'PAUSED', 'BACKOFF', 'STOPPED', 'LOGIN_REQUIRED', 'VERIFYING'].includes(j.phase))
+      terminal(j)
     if (j.last && previous !== j.last) {
       times.push(j.last)
       previous = j.last
     }
     if (j.phase === 'MONITORING' && times.length >= 1) {
+      if (discardBefore === -1 && j.checks === 1) discardOnce(j.listTab)
       writes++
       bytes += new TextEncoder().encode(JSON.stringify(s)).length
     }
@@ -186,10 +278,28 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
       if (removed === list.id) {
         list.id = added
         listReplacements++
+        note('replace')
       }
     })
-    chrome.tabs.onUpdated.addListener((id, change) => {
-      if (id === list.id && change.frozen) freezes++
+    chrome.tabs.onUpdated.addListener((id, change, info) => {
+      if (id !== list.id) {
+        if (timeline && info.url === site + '/console/instance/list' && change.status)
+          note('replacementList', info)
+        return
+      }
+      if (change.frozen) freezes++
+      if ('status' in change || 'frozen' in change || 'discarded' in change) note('source', info)
+      // 仅回环实验。在前景选机页继续工作的同时，等列表自然冻结才主动卸载一次。
+      if (
+        change.frozen &&
+        times.length &&
+        times.length < discardBefore &&
+        !info.active &&
+        !info.discarded &&
+        !info.pendingUrl
+      ) {
+        discardOnce(id)
+      }
     })
     const tab = await chrome.tabs.create({
       url: site + '/cloneInstance?id=' + sourceId + '&copy_data_disk=1&expand_size=0&ft_sparse=',
@@ -198,7 +308,11 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
     const end = Date.now() + timeout
     const start = document.getElementById('start')
     const click = (id) => document.getElementById(id).click()
-    const state = async () => (await chrome.storage.local.get('state')).state
+    const state = async () => {
+      const value = (await chrome.storage.local.get('state')).state
+      if (value?.bind?.page.kind === 'clone') readBench(value)
+      return value
+    }
     const until = async (check, message) => {
       while (Date.now() < end) {
         await pause(100)
@@ -278,13 +392,23 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
       const awake = (
         await until((s) => s.job.phase === 'MONITORING' && s.job.checks === 3, '无法重新核对原列表')
       ).job
+      const current = await chrome.tabs.get(awake.listTab)
+      const reopened = awake.listTab !== list.id
       if (
         awake.id !== first.id ||
         awake.errors ||
-        (await chrome.tabs.get(list.id)).discarded ||
-        !(await chrome.tabs.get(tab.id)).active
+        current.discarded ||
+        current.frozen ||
+        current.active ||
+        current.status !== 'complete' ||
+        current.windowId !== list.windowId ||
+        !(await chrome.tabs.get(tab.id)).active ||
+        reopened !== !!awake.reopenedList ||
+        reservations !== Number(reopened) ||
+        (reopened && !(await chrome.tabs.get(list.id)).discarded)
       )
         throw Error('恢复列表时任务、校验或前台异常')
+      list.id = awake.listTab
       await stop()
 
       const before = await watch(2)
@@ -368,6 +492,7 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
         idle,
         restarted,
         wakeMs: woke.last - first.last,
+        reopened,
         listReplacements,
         network: broken.phase,
         replaced,
@@ -380,16 +505,52 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
     }
 
     set('models', model)
+    if (dormant) {
+      set('interval', '47')
+      set('minutes', '150')
+    }
     click('permission')
     await until(() => !start.disabled, '启动按钮不可用')
     start.click()
     while (Date.now() < end) {
-      await pause(120)
-      const j = (await chrome.storage.local.get('state')).state?.job
+      // 长测只观察实际状态变化。可单独开启旧夹具的读盘轮询来量化探针开销。
+      if (poll) await pause(120)
+      const j = poll
+        ? (await state())?.job
+        : await Promise.race([completed, pause(Math.max(0, end - Date.now()))])
       if (!j) continue
       if (!['READY', 'PAUSED', 'BACKOFF', 'STOPPED', 'LOGIN_REQUIRED', 'VERIFYING'].includes(j.phase))
         continue
+      const observedAt = Date.now()
+      if (timeline) {
+        const source = await chrome.tabs.get(j.listTab)
+        note('result', source)
+        note('clone', await chrome.tabs.get(tab.id))
+        if (j.reopenedList) {
+          const original = await chrome.tabs.get(list.id)
+          note('original', original)
+          if (
+            !original.discarded ||
+            original.active ||
+            source.active ||
+            source.id === original.id ||
+            source.windowId !== original.windowId ||
+            source.status !== 'complete' ||
+            source.discarded
+          )
+            throw Error('恢复后未保留原标签，或新清单不在原窗口后台')
+        }
+      }
       const result = {
+        ...(timeline && {
+          lifecycle,
+          origin,
+          observedAt,
+          interval: j.plan.interval,
+          reused: j.listTab === list.id,
+          reopened: !!j.reopenedList,
+          reservations
+        }),
         phase: j.phase,
         reason: j.reason,
         errors: j.errors,
@@ -511,33 +672,36 @@ async function panel(site, sourceId, model, timeout, orderPlan, scopeKey, target
   } finally {
     observer.disconnect()
     const img = new Image()
-    img.src = site + '/done'
+    img.src = site + '/done?out=' + encodeURIComponent(out.textContent)
   }
 }
 
-let round = 0,
-  hold
+let round = 0
 let disconnected = false,
   stall = false,
-  listLoads = 0
+  listLoads = 0,
+  totalListLoads = 0
+function verifyClicks(arrivals, expectedRound) {
+  const clicks = arrivals.toSorted((a, b) => a.step - b.step)
+  assert.deepEqual(
+    clicks.map(({ key, step, round }) => [key, step, round]),
+    expectedRound
+      ? [
+          ['create', 1, expectedRound],
+          ['continue', 2, expectedRound]
+        ]
+      : []
+  )
+  if (expectedRound) assert.ok(clicks.every((x) => Number.isFinite(x.at)) && clicks[0].at <= clicks[1].at)
+}
 const events = []
-const server = createServer((req, res) => {
-  const u = new URL(req.url, 'http://127.0.0.1')
-  res.setHeader('Cache-Control', 'no-store')
+function serve(u, res, req) {
   if (recovery && u.pathname.startsWith('/network/')) {
     disconnected = u.pathname === '/network/down'
     stall = u.pathname === '/network/stall'
     return res.end()
   }
   if (disconnected && u.pathname === '/cloneInstance') return req.socket.destroy()
-  if (u.pathname === '/hold') {
-    hold = res
-    return
-  }
-  if (u.pathname === '/done') {
-    setTimeout(() => hold?.end(), 150)
-    return res.end()
-  }
   if (u.pathname === '/log') {
     events.push(Object.fromEntries(u.searchParams))
     return res.end()
@@ -545,6 +709,7 @@ const server = createServer((req, res) => {
   if (u.pathname === '/slow') return void setTimeout(() => res.end(), 1850)
   res.setHeader('Content-Type', 'text/html; charset=utf-8')
   if (u.pathname === '/console/instance/list') {
+    totalListLoads++
     if (!events.some((e) => e.key === 'selected')) listLoads++
     let rows = refresh && listLoads === 2 ? listMarkup.replace('测试来源', '刷新后') : listMarkup
     if (order && events.some((e) => e.key === 'continue')) {
@@ -570,7 +735,7 @@ const server = createServer((req, res) => {
         '<script>(' +
         sourceMenu +
         ')(' +
-        JSON.stringify(source.id) +
+        [JSON.stringify(source.id), race, stale, timeline].join(',') +
         ')</script>'
     )
   }
@@ -607,6 +772,10 @@ const server = createServer((req, res) => {
         JSON.stringify(delayTable) +
         ',' +
         JSON.stringify(tail) +
+        ',' +
+        JSON.stringify(race) +
+        ',' +
+        JSON.stringify(replay) +
         ')</script>' +
         (refresh && round === 2
           ? `<script>
@@ -623,97 +792,127 @@ const server = createServer((req, res) => {
   }
   res.statusCode = 404
   res.end()
-})
-server.listen(0, '127.0.0.1')
-await once(server, 'listening')
-const site = 'http://127.0.0.1:' + server.address().port
-const timeout = recovery ? 210000 : refresh ? 30000 : rounds * 4200 + (order ? 45000 : 14000)
-try {
-  cpSync(dist, dir, { recursive: true })
-  const read = (f) => readFileSync(join(dir, f), 'utf8')
-  const write = (f, s) => writeFileSync(join(dir, f), s)
-  const man = JSON.parse(read('manifest.json'))
-  man.host_permissions = man.content_scripts[0].matches = ['http://127.0.0.1/*']
-  man.content_security_policy.extension_pages += "; img-src 'self' " + site
-  write('manifest.json', JSON.stringify(man))
-  for (const name of ['content.js', 'worker.js']) {
-    let code = read(name).replaceAll('https://www.autodl.com', site).replaceAll('www.autodl.com', '本地站点')
-    assert.ok(code.includes(site) && !code.includes('autodl.com'))
-    if (name === 'content.js') {
-      code =
-        'let pricesRead=0;\n' +
-        code
-          .replace(
-            /disconnect\s*=\s*observeInventory\(/,
-            'queueMicrotask(()=>document.dispatchEvent(new Event("bench-armed"))); disconnect = observeInventory('
-          )
-          .replace(/function price\([^)]*\)\s*\{/, '$& pricesRead++;')
-          .replace(
-            /(?:let|const) page\s*=\s*await execute\(request,\s*controller.signal\);/,
-            '$& if(["reloadCheck","select"].includes(request.op))chrome.runtime.sendMessage({profile:pricesRead});'
-          )
-      assert.ok(
-        code.includes('bench-armed') && code.includes('pricesRead++') && code.includes('profile:pricesRead')
-      )
-    } else if (recovery) {
-      code = 'chrome.storage.session.set({boot:crypto.randomUUID()});\n' + code
-    } else {
-      code = code.replace(/async function notify\([^)]*\)\s*\{/, '$& return [];')
-      assert.match(code, /function notify\([^)]*\)\s*\{ return \[\]/)
-    }
-    write(name, code)
-  }
-  write(
-    'panel.html',
-    read('panel.html').replace(
-      '<script src="panel.js"></script>',
-      '<pre id="bench"></pre><img src="' +
-        site +
-        '/hold"><script src="test.js"></script><script src="panel.js"></script>'
-    )
-  )
-  write(
-    'test.js',
-    '(' +
-      panel +
-      ')(' +
-      [
-        site,
-        source.id,
-        orderPlan.models[0],
-        timeout,
-        order ? orderPlan : null,
-        scopeKey,
-        target,
-        recovery,
-        refresh
+}
+const timeout = recovery
+  ? 210000
+  : refresh
+    ? 30000
+    : rounds * (dormant ? 53000 : 4200) + (order ? 45000 : 14000)
+const { output: raw, version } = await runEdgeTrial(dist, {
+  serve,
+  timeout: timeout + 15000,
+  flags: trace
+    ? [
+        '--trace-startup=' +
+          (process.env.WATCH_TIMELINE === '1'
+            ? 'devtools.timeline,v8,blink.user_timing'
+            : 'toplevel,devtools.timeline,v8,blink.user_timing,disabled-by-default-v8.cpu_profiler'),
+        '--trace-startup-format=json',
+        '--trace-startup-duration=' + (process.env.WATCH_TRACE_SECONDS || 14),
+        '--trace-startup-file=' + resolve(trace)
       ]
-        .map((v) => JSON.stringify(v))
-        .join(',') +
-      ')'
+    : [],
+  prepare({ site, read, write, manifest }) {
+    if (replay) delete manifest.content_scripts
+    for (const name of ['content.js', 'worker.js']) {
+      let code = read(name)
+        .replaceAll('https://www.autodl.com', site)
+        .replaceAll('www.autodl.com', '本地站点')
+      assert.ok(code.includes(site) && !code.includes('autodl.com'))
+      if (name === 'content.js') {
+        code =
+          'let pricesRead=0;\n' +
+          code
+            .replace(
+              /disconnect\s*=\s*observeInventory\(/,
+              'queueMicrotask(()=>document.dispatchEvent(new Event("bench-armed"))); disconnect = observeInventory('
+            )
+            .replace(/function price\([^)]*\)\s*\{/, '$& pricesRead++;')
+            .replace(
+              /(?:let|const) page\s*=\s*await execute\(request,\s*controller.signal\);/,
+              '$& if(["reloadCheck","select"].includes(request.op))chrome.runtime.sendMessage({profile:pricesRead});'
+            )
+        assert.ok(
+          code.includes('bench-armed') && code.includes('pricesRead++') && code.includes('profile:pricesRead')
+        )
+      } else if (recovery) {
+        code = 'chrome.storage.session.set({boot:crypto.randomUUID()});\n' + code
+      } else {
+        code = code.replace(/async function notify\([^)]*\)\s*\{/, '$& return [];')
+        assert.match(code, /function notify\([^)]*\)\s*\{ return \[\]/)
+        if (dormant) code = 'chrome.storage.session.set({boot:crypto.randomUUID()});\n' + code
+      }
+      write(name, code)
+    }
+    // 按面板实际使用的协议读取多行绑定，不在夹具复制字段顺序。
+    const decoded = read('panel.js').replace(
+      /function acceptState\(value\)\s*\{/,
+      'globalThis.readBench=savedState;$&'
+    )
+    assert.ok(decoded.includes('globalThis.readBench='))
+    write('panel.js', decoded)
+    write(
+      'panel.html',
+      read('panel.html').replace(
+        '<script src="panel.js"></script>',
+        '<pre id="bench"></pre><script src="test.js"></script><script src="panel.js"></script>'
+      )
+    )
+    write(
+      'test.js',
+      '(' +
+        panel +
+        ')(' +
+        [
+          site,
+          source.id,
+          orderPlan.models[0],
+          timeout,
+          order ? orderPlan : null,
+          scopeKey,
+          target,
+          recovery,
+          refresh,
+          poll,
+          timeline,
+          dormant,
+          discardFrozen ? rounds : discardNow ? -1 : 0
+        ]
+          .map((v) => JSON.stringify(v))
+          .join(',') +
+        ')'
+    )
+    if (replay) {
+      write('worker.js', '')
+      const open = async (site, id) => {
+        if (document.readyState !== 'complete')
+          await new Promise((resolve) => window.addEventListener('load', resolve, { once: true }))
+        await chrome.tabs.create({ url: site + '/console/instance/list', active: false })
+        await chrome.tabs.create({
+          url: site + '/cloneInstance?id=' + id + '&copy_data_disk=1&expand_size=0&ft_sparse=',
+          active: true
+        })
+      }
+      write('panel.html', read('panel.html').replace('<script src="panel.js"></script>', ''))
+      write('test.js', '(' + open + ')(' + JSON.stringify(site) + ',' + JSON.stringify(source.id) + ')')
+    }
+  }
+})
+if (replay) {
+  const times = events.filter((e) => e.key === 'read').map((e) => Number(e.time))
+  assert.equal(round, rounds)
+  for (const key of ['add', 'remove', 'read'])
+    assert.equal(events.filter((e) => e.key === key).length, rounds)
+  console.log(
+    JSON.stringify({
+      version: 'page',
+      rowCount,
+      round,
+      times,
+      intervals: times.slice(1).map((t, i) => t - times[i])
+    })
   )
-  const child = spawn(
-    edge,
-    [
-      '--headless',
-      '--edge-skip-compat-layer-relaunch', // 避免 Edge 二次启动后丢失 --dump-dom 输出。
-      '--mute-audio',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-background-networking',
-      '--user-data-dir=' + join(root, 'profile'),
-      '--load-extension=' + dir,
-      '--dump-dom',
-      'chrome-extension://' + id + '/panel.html'
-    ],
-    { timeout: timeout + 15000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
-  )
-  let output = ''
-  child.stdout.setEncoding('utf8')
-  child.stdout.on('data', (x) => (output += x))
-  const [rc] = await once(child, 'close')
-  assert.equal(rc, 0, '隔离 Edge 退出异常')
-  const raw = output.match(/<pre id="bench">([^<]+)<\/pre>/)?.[1]
+} else {
   assert.ok(raw?.startsWith('{'), raw || '未取得测试结果')
   const r = JSON.parse(raw)
   if (refresh) {
@@ -721,19 +920,44 @@ try {
     assert.equal(listLoads, 2)
     assert.deepEqual(r, { clone: 'R2机', list: '刷新后' })
     assert.equal(events.length, 0)
-    console.log(JSON.stringify({ version: man.version, round, listLoads, ...r }))
+    console.log(JSON.stringify({ version, round, listLoads, ...r }))
   } else if (recovery) {
     assert.equal(events.filter((e) => e.key === 'stalled').length, 1)
     assert.deepEqual(r.single, ['PAUSED', 'READY', 1])
     assert.ok(r.cleanup && !events.some((e) => ['create', 'continue', 'unexpected'].includes(e.key)))
-    console.log(JSON.stringify({ version: man.version, ...r }))
+    console.log(JSON.stringify({ version, ...r }))
   } else {
     const intervals = r.times.slice(1, -1).map((t, i) => t - r.times[i])
     const delta = (a, b) =>
       Number(events.find((e) => e.key === b)?.time) - Number(events.find((e) => e.key === a)?.time)
+    if (timeline) {
+      const zero = Number(events.find((e) => e.key === 'available')?.time)
+      const after = (key) => events.filter((e) => e.key === key && Number(e.time) >= zero)
+      const last = (key) => Number(after(key).at(-1)?.time) - zero
+      r.totalListLoads = totalListLoads
+      r.finalHovers = after('diskHover').length
+      r.finalHoverMs = last('diskHover')
+      r.finalDiskMs = last('diskPainted')
+      r.resultMs = r.observedAt - zero
+      if (r.phase === 'READY') {
+        assert.ok(r.resultMs >= r.finalHoverMs && r.finalHoverMs >= delta('available', 'selected'))
+        if (r.reopened) assert.ok(r.finalDiskMs >= r.finalHoverMs && r.resultMs >= r.finalDiskMs)
+      }
+    }
+    const clicks = events
+      .filter((e) => e.key === 'create' || e.key === 'continue')
+      .map((e) => ({
+        key: e.key,
+        step: Number(e.step),
+        round: Number(e.round),
+        time: Number(e.time),
+        at: Number(e.at)
+      }))
     console.log(
       JSON.stringify({
-        version: man.version,
+        version,
+        clicks,
+        poll,
         rowCount,
         round,
         listLoads,
@@ -745,35 +969,71 @@ try {
         ...r
       })
     )
-    assert.equal(r.phase, 'READY')
-    assert.equal(r.errors, 0)
-    assert.equal(r.checks, rounds + 1)
-    assert.equal(round, rounds)
-    assert.equal(r.match, 'Z2机')
-    assert.equal(r.attempted, false)
-    assert.equal(r.counts.length, rounds)
-    // 空轮只在读取新表时解析价格。首次监听与到期检查均先查库存。
-    assert.ok(
-      r.counts.slice(1, -1).every((count) => count <= rowCount),
-      '无库存页面重复解析报价'
-    )
-    assert.equal(r.times.length, rounds + 1)
-    assert.equal(events.filter((e) => e.key === 'selected').length, 1)
-    assert.ok(delta('available', 'selected') >= 0)
-    assert.ok(!events.some((e) => e.key === 'unexpected'))
-    assert.equal(events.filter((e) => e.key === 'unpriced').length, tail && rowCount > 1 ? 1 : 0)
-    if (order) assert.equal(r.hiddenRows, 0, '隐藏的主机页发生渲染')
-    if (order) assert.equal(r.writes, rounds + r.listReplacements, '常规等卡与列表换号各只应保存一次')
-    assert.deepEqual(
-      events.filter((e) => e.key === 'create' || e.key === 'continue').map((e) => e.key),
-      order ? ['create', 'continue'] : []
-    )
-    if (order) assert.deepEqual(r.order, ['VERIFYING', 'RECORDED', target, '创建中'])
-    if (order) assert.deepEqual(r.navigation, ['READY', 'MONITORING', 'STOPPED'])
+    if (timeline) {
+      assert.equal(r.interval, dormant ? 47 : 1)
+      assert.ok(r.lifecycle.findLast((entry) => entry[1] === 'clone')?.[3])
+      assert.equal(r.reused, !r.reopened)
+      assert.equal(r.reservations, Number(r.reopened))
+      if (r.reopened) assert.deepEqual([listLoads, totalListLoads, r.finalHovers], [2, 2, 1])
+      if (discardNow) assert.ok(r.reopened && r.lifecycle.some((x) => x[1] === 'forced' && x[5]))
+      assert.equal(r.writes, rounds + r.listReplacements)
+      assert.equal(r.hiddenRows, 0)
+      if (dormant)
+        assert.ok(
+          r.lifecycle.some(([, op]) => op === 'boot'),
+          '未观察到后台重启'
+        )
+    }
+    if (stale) {
+      assert.ok(listLoads >= 2)
+      assert.ok(!events.some((e) => e.key === 'expiredDisk'))
+    }
+    if (timeline && r.phase === 'PAUSED') {
+      // 不把末轮安全暂停算作通过。单独返回失败码，供采样器保留基线的完整时间线。
+      assert.match(r.reason, /休眠/)
+      assert.equal(round, rounds)
+      assert.equal(r.checks, rounds + 1)
+      assert.equal(r.times.length, rounds + 1)
+      assert.equal(r.errors, 0)
+      assert.equal(r.attempted, false)
+      assert.ok(r.freezes && r.listReplacements && !r.match)
+      assert.ok(
+        r.lifecycle.some(([, op, status, , frozen]) => op === 'result' && status === 'complete' && frozen)
+      )
+      assert.equal(events.filter((e) => e.key === 'available').length, 1)
+      assert.ok(!events.some((e) => ['selected', 'create', 'continue', 'unexpected'].includes(e.key)))
+      console.error('FAIL: source still flagged frozen, monitoring paused without a hit')
+      process.exitCode = 2
+    } else if (race) {
+      assert.equal(events.filter((e) => e.key === 'lost').length, 1)
+      assert.equal(events.filter((e) => e.key === 'selected').length, 1)
+      assert.ok(!events.some((e) => e.key === 'unexpected'))
+      assert.ok(!r.match && !r.attempted)
+      assert.equal(r.phase, 'BACKOFF')
+      assert.equal(r.errors, 1)
+    } else {
+      assert.equal(r.phase, 'READY')
+      assert.equal(r.errors, 0)
+      assert.equal(r.checks, rounds + 1)
+      assert.equal(round, rounds)
+      assert.equal(r.match, 'Z2机')
+      assert.equal(r.attempted, false)
+      assert.equal(r.counts.length, rounds)
+      // 空轮只在读取新表时解析价格。首次监听与到期检查均先查库存。
+      assert.ok(
+        r.counts.slice(1, -1).every((count) => count <= rowCount),
+        '无库存页面重复解析报价'
+      )
+      assert.equal(r.times.length, rounds + 1)
+      assert.equal(events.filter((e) => e.key === 'selected').length, 1)
+      assert.ok(delta('available', 'selected') >= 0)
+      assert.ok(!events.some((e) => e.key === 'unexpected'))
+      assert.equal(events.filter((e) => e.key === 'unpriced').length, tail && rowCount > 1 ? 1 : 0)
+      if (order) assert.equal(r.hiddenRows, 0, '隐藏的主机页发生渲染')
+      if (order) assert.equal(r.writes, rounds + r.listReplacements, '常规等卡与列表换号各只应保存一次')
+      verifyClicks(clicks, order ? rounds : undefined)
+      if (order) assert.deepEqual(r.order, ['VERIFYING', 'RECORDED', target, '创建中'])
+      if (order) assert.deepEqual(r.navigation, ['READY', 'MONITORING', 'STOPPED'])
+    }
   }
-} finally {
-  server.close()
-  server.closeAllConnections()
-  if (root.startsWith(join(tmpdir(), 'watch-bench-')) && resolve(root, '..') === resolve(tmpdir()))
-    rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 500 })
 }

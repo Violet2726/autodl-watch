@@ -22,8 +22,8 @@ function noStock() {
 const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve))
 
 test('小数秒按毫秒调度，0.3 秒在第 300 毫秒到期', (t) => {
-  const w = install()
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 })
+  const w = install()
   let due = 0
   const stop = observeInventory(noStock(), () => assert.fail(), {
     due: Date.now() + 0.3 * 1000,
@@ -40,8 +40,8 @@ test('小数秒按毫秒调度，0.3 秒在第 300 毫秒到期', (t) => {
 })
 
 test('默认间隔 1 秒，仅发送一次到期信号，延迟唤醒也不补刷', (t) => {
-  const w = install()
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 })
+  const w = install()
   let due = 0
   const stop = observeInventory(noStock(), () => assert.fail('表格未变化'), {
     due: Date.now() + defaults.interval * 1000,
@@ -57,8 +57,8 @@ test('默认间隔 1 秒，仅发送一次到期信号，延迟唤醒也不补�
   w.close()
 })
 test('库存变化和停止都会取消当前计时，不重复触发', async (t) => {
-  const w = install()
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 })
+  const w = install()
   let due = 0,
     changed = 0
   const arm = () => observeInventory(noStock(), () => changed++, { due: Date.now() + 1000, run: () => due++ })
@@ -199,10 +199,11 @@ test('手动切换筛选时即使表格还是旧行也要重新核对，停止�
 })
 
 test('库存过期后仍检查账号、来源、弹窗和网络，终止监听后无迟到唤醒', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 30000 })
+  t.mock.timers.enable({ apis: ['Date'], now: 10000 })
   for (const change of ['account', 'source', 'dialog', 'offline', 'captcha']) {
     const w = install()
     t.after(() => w.close())
+    t.mock.timers.tick(30000)
     const guard = { account: await account(), sourceId: source.id, plan, until: Date.now() + 60000 }
     let signals = 0
     const stop = observeInventory(guard, () => signals++)

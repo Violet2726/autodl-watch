@@ -369,3 +369,16 @@ test('同步报价期间新增日费或库存不足，创建按钮保持未点�
     assert.deepEqual(events, [])
   }
 })
+
+test('提交前变价时小时费先同步、日费稍后出现，禁止点击创建', async (t) => {
+  const { w, events, run } = await simulate(adaMarkup)
+  t.after(() => w.close())
+  document.querySelector('.price span')!.textContent = '￥4.20'
+  const prices = document.querySelectorAll('.sum .num')
+  setTimeout(() => {
+    prices[0].textContent = '8.40'
+    setTimeout(() => (prices[1].textContent = '0.01'), 45)
+  }, 60)
+  await assert.rejects(run(), /日费/)
+  assert.deepEqual(events, [])
+})

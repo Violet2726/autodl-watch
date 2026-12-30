@@ -229,3 +229,69 @@ test('源盘占位不消失时超时退出，不能把零当真或点击其他�
   assert.equal(clicks, 0)
   assert.ok(popup.hidden)
 })
+
+test('最终来源核实在过期文档不悬停，只回传可核实的身份和列表完整性', async (t) => {
+  const w = install(listMarkup, '/console/instance/list')
+  t.after(() => w.close())
+  const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
+  let hovers = 0
+  button.onmouseenter = () => hovers++
+  t.mock.timers.enable({ apis: ['Date'], now: Math.floor(w.performance.timeOrigin) + 25000 })
+  const read = () =>
+    execute({ op: 'scan', diskFor: source.id, freshDisk: true }, new AbortController().signal)
+  const page = await read()
+  assert.ok(page.kind === 'list' && page.complete)
+  assert.equal(page.sources[0].diskGB, undefined)
+  document.querySelector('input')!.value = 'filter'
+  const filtered = await read()
+  assert.ok(filtered.kind === 'list' && !filtered.complete)
+  assert.equal(hovers, 0)
+  document.body.insertAdjacentHTML('beforeend', '<div role="alert">访问频繁</div>')
+  await assert.rejects(read(), /限制/)
+})
+
+test('读取详情期间文档跨过期限时放弃浮层值，交给后台判断能否刷新', async (t) => {
+  const w = install(listMarkup, '/console/instance/list')
+  t.after(() => w.close())
+  const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
+  const popup = document.getElementById(button.getAttribute('ariadescribedby')!)!
+  const timestamp = Math.floor(w.performance.timeOrigin)
+  t.mock.timers.enable({ apis: ['Date'], now: timestamp + 24999 })
+  button.onmouseenter = () => {
+    popup.hidden = false
+    t.mock.timers.tick(1)
+  }
+  button.onmouseleave = () => (popup.hidden = true)
+  const page = await execute(
+    { op: 'scan', diskFor: source.id, freshDisk: true },
+    new AbortController().signal
+  )
+  assert.ok(page.kind === 'list' && page.complete && page.sources[0].diskGB === undefined)
+  assert.equal(popup.hidden, true)
+})
+
+test('源盘由双零变为正数后继续补齐付费容量，最终复核不采用中间值', async (t) => {
+  const w = install(listMarkup, '/console/instance/list')
+  t.after(() => w.close())
+  const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
+  const panel = document.getElementById(button.getAttribute('ariadescribedby')!)!
+  const field = panel.querySelector('.harDisk div:last-child span:not(.label)')!
+  let reads = 0
+  button.onmouseenter = () => {
+    reads++
+    panel.hidden = false
+    field.textContent = '免费:0GB 付费:0GB'
+    queueMicrotask(() => {
+      field.textContent = '免费:20GB SSD 付费:0GB'
+      setTimeout(() => (field.textContent = '免费:20GB SSD 付费:10GB'), 5)
+    })
+  }
+  button.onmouseleave = () => (panel.hidden = true)
+  const page = await execute(
+    { op: 'scan', diskFor: source.id, freshDisk: true },
+    new AbortController().signal
+  )
+  assert.ok(page.kind === 'list' && page.sources[0].diskGB === 30)
+  assert.equal(reads, 1)
+  assert.equal(panel.hidden, true)
+})

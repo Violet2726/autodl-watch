@@ -1,4 +1,4 @@
-# AutoDL Watch 1.3.2 网页适配
+# AutoDL Watch 1.4.0 网页适配
 
 扩展仅操作 `https://www.autodl.com` 上的可见网页。定位依据是页面路径、控件关系、列名、选中状态和可见文本。表头、身份或费用无法唯一核实时，停止相关操作。
 
@@ -10,9 +10,11 @@
 
 ## 证据来源与限制
 
-2026 年 12 月 29 日，本轮在浏览器中阅读了 AutoDL 的[同地区迁移](https://www.autodl.com/docs/migrate_instance_2/)和[充值与计费](https://www.autodl.com/docs/price/)说明，另查阅了[常见问题](https://www.autodl.com/docs/qa/)及[服务协议](https://www.autodl.com/docs/agreements/)。公开说明确认先关闭源实例、用系统盘作为模板、可选复制数据盘，数据盘复制在系统盘克隆后开始。按量实例按开机时的价格计费，直到关机。关机后不预留 GPU。没有找到统一适用的自动监测频率或扩展自动下单许可。
+2026 年 12 月 29 日，查阅了 AutoDL 的[同地区迁移](https://www.autodl.com/docs/migrate_instance_2/)和[充值与计费](https://www.autodl.com/docs/price/)说明，另查阅了[常见问题](https://www.autodl.com/docs/qa/)及[服务协议](https://www.autodl.com/docs/agreements/)。公开说明确认先关闭源实例、用系统盘作为模板、可选复制数据盘，数据盘复制在系统盘克隆后开始。按量实例按开机时的价格计费，直到关机。关机后不预留 GPU。没有找到统一适用的自动监测频率或扩展自动下单许可。
 
-1.3.1 在已登录的 Edge 实例列表只读抽查了两台已关机来源的「查看详情」。同一位置可见 `免费:50GB SSD  付费:0GB` 和 `免费:50GB   付费:0GB`。首次悬停还观察到 `免费:0GB  付费:0GB` 随后才更新。按唯一关联浮层的两项整数 GB 求和，允许 SSD 标记。双零仅作为加载占位，超过等待上限仍拒绝复制。其他选择器与交易流程依据脱敏样本和适配记录在本机重放。它们是网页适配的前提，不能当作官网对 DOM、接口、刷新频率或兼容弹窗的承诺。扩展没有读取私有接口、拦截流量或读取登录凭据。没有向真实订单流程发送创建、确认或源实例修改操作。
+此前在已登录的 Edge 实例列表只读抽查了两台已关机来源的「查看详情」。同一位置可见 `免费:50GB SSD  付费:0GB` 和 `免费:50GB   付费:0GB`。首次悬停还观察到 `免费:0GB  付费:0GB` 随后才更新。按唯一关联浮层的两项整数 GB 求和，允许 SSD 标记。双零仅作为加载占位，超过等待上限仍拒绝复制。其他选择器与交易流程依据脱敏样本和适配记录在本机重放。它们是网页适配的前提，不能当作官网对 DOM、接口、刷新频率或兼容弹窗的承诺。扩展没有读取私有接口、拦截流量或读取登录凭据。没有向真实订单流程发送创建、确认或源实例修改操作。
+
+本轮可用的真实控制台停留在登录页。没有读取凭据、登录账号、向真实页面注入计时脚本或操作实例。公开文档中未找到主机与报价的版本绑定、完成事件或服务端一致性时限。选中操作、金额变化与费用核对由下述可见证据共同约束。
 
 ## 实例列表
 
@@ -71,9 +73,39 @@
 | [Chromium 的多进程架构](https://www.chromium.org/developers/design-documents/multi-process-architecture/)通过浏览器与渲染进程通信。扩展[一次性消息](https://developer.chrome.com/docs/extensions/develop/concepts/messaging)默认用 JSON。Chrome 148 起可[显式选择结构化克隆](https://developer.chrome.com/blog/structured-clone-messaging) | 任务只需基本类型。批量传输改用定序数组，保留每行时间，原样验证。没有为复杂类型提高版本门槛。报告中的字节是 UTF-8 JSON 大小，不含浏览器内部封装 |
 | [DOM 标准](https://dom.spec.whatwg.org/#mutation-observers)使用微任务投递变更记录。[事件循环](https://html.spec.whatwg.org/multipage/webappapis.html#event-loops)会在任务和渲染之间执行微任务检查点 | 不能从看到单选框勾选推出费用已更新。直接余量变动先做数字判断，相关结构变化再查候选。监听安装时重新检查，以弥合存储和回信期间的空隙 |
 | [innerText 与 textContent](https://developer.mozilla.org/en-US/docs/Web/API/Node/textContent#differences_from_innertext)对隐藏文字、样式和换行的处理不同。[布局与重排](https://web.dev/articles/avoid-large-complex-layouts-and-layout-thrashing)受 DOM 规模及读写顺序影响 | 保留可见文字和单位。用 [checkVisibility](https://developer.mozilla.org/en-US/docs/Web/API/Element/checkVisibility) 核实布局盒与 CSS 可见性，另查 hidden、inert、aria-hidden。避免只为判断可见性创建矩形集合。它无法证明元素未被任意其他图层遮挡 |
-| [扩展工作进程生命周期](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle)允许约 30 秒空闲后回收。自 Chrome 120，周期闹钟的最短间隔为 30 秒。[闹钟](https://developer.chrome.com/docs/extensions/reference/api/alarms)可能延迟。[本地存储与会话存储](https://developer.chrome.com/docs/extensions/reference/api/storage)寿命不同 | 页面单次计时与后台短计时按同一截止时间工作，闹钟只兜底。恢复用持久任务和会话标记判断。提交前必须写入并读回，不能从内存恢复执行权 |
+| [扩展工作进程生命周期](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle)允许约 30 秒空闲后回收。生命周期文档记录了 Chrome 120 的 30 秒最小周期，当前[闹钟文档](https://developer.chrome.com/docs/extensions/reference/api/alarms#method-create)对调用频率的说明已变化，仍允许任意延迟。这里自己给兜底闹钟留出至少 30 秒，不把某个版本的最短周期当成准点保证。[本地存储与会话存储](https://developer.chrome.com/docs/extensions/reference/api/storage)寿命不同 | 页面单次计时与后台短计时按同一截止时间工作，闹钟只兜底。恢复用持久任务和会话标记判断。提交前必须写入并读回，不能从内存恢复执行权 |
 | [链式计时器节流](https://developer.chrome.com/blog/timer-throttling-in-chrome-88)会影响隐藏页。[冻结](https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab)会暂停可冻结任务，[卸载](https://developer.chrome.com/docs/web-platform/page-lifecycle-api)会回收页面。[Edge 休眠策略](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-browser-policies/sleepingtabsenabled)还受内存压力影响 | 不承诺后台准点到达。完整后台列表缺货时允许休眠，命中时唤醒并复核。受控选机标签被替换则暂停。没有常驻音频保活、后台轮询接口或反节流设置 |
 | [Playwright 的可操作性检查](https://playwright.dev/docs/actionability)以目标状态决定等待结束。[React 的稳定列表键](https://react.dev/learn/rendering-lists#keeping-list-items-in-order-with-key)区分项目身份。[Chrome 的渲染建议](https://developer.chrome.com/docs/modern-web-guidance/guides/performance/defer-rendering-heavy-content)讨论了跳过屏幕外内容的布局 | 借用判断方法，不引入框架。新报价到达时立即核实，未证明报价更新时保留稳定期。主机编号对应卡片，内容未变时保留节点，屏幕外卡片由浏览器自行选择何时布局 |
+
+### 冻结与卸载
+
+[Microsoft 的性能说明](https://support.microsoft.com/en-us/edge/learn-about-performance-features-in-microsoft-edge?form=MO12J9)指出，内存压力会促使 Edge 让后台页休眠，重新选择该标签可恢复。[标签 API](https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab)将仍在内存但无法执行任务的冻结页，与已卸载内容的标签区分开。标签号替换、文档加载完成和脚本可以运行也要分别判断。参照 Chromium 主干的[标签状态导出](https://github.com/chromium/chromium/blob/main/chrome/browser/extensions/extension_tab_util.cc)和[重载时的状态重算](https://github.com/chromium/chromium/blob/main/chrome/browser/resource_coordinator/tab_lifecycle_unit.cc)，开始后台重载可以清除卸载标记，冻结另行判断。上游代码可解释这些状态的区别，无法证明某版 Edge 的实际调度过程。
+
+隔离 Edge 实验中，原列表先冻结，再被卸载。重新加载后，标签已显示完成，仍有冻结标志。内容脚本却已运行，给同一顶层页面的只读请求在 6 毫秒内获得了新清单，4 秒后标志仍未解除。这说明单看标志存在误判。没有证据支持为正常导航统一增加固定等待。
+
+随后测试了通过 [浏览器文档 ID](https://developer.chrome.com/docs/extensions/reference/api/tabs#method-sendMessage) 复用已恢复的清单。一次实验中首轮清单能应答，选机后第二次读取却等到 26 秒超时。因此，即使能用脚本信号区分某一时刻是否可运行，仍无法依靠一次应答保证下一次复核可用。
+
+最终策略按[浏览器标签状态](https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab)区分。冻结的完整后台列表可以原地刷新。若原文档已经被卸载，先持久记录本任务使用一次恢复机会，重新核实标签处于后台、无待处理导航、仍在原窗口和原地址且满足卸载条件。只在选机前用一次同窗口的后台列表加载替代对已卸载标签的重载。保留用户原标签，不转移焦点。新页要独立取得新文档标识、有效导航时间和完整同账号清单，重新核实来源与目标条件，不改任务授权和核对基线。
+
+仍然无法读取、再次卸载、出现新冻结事件或身份异常时不能提交，不循环补开。选机标签被替换需要本人介入。恢复步骤见[维护指南](maintenance.md)。
+
+### 如何判断报价更新
+
+页面没有向扩展提供可验证的报价版本。原生单选框和 ARIA 一致只能证明网页选中了谁。金额相同、改写格式、重排标签，甚至小时费数值发生变化，都不能单独证明日费已同步。隔离 Edge 重放了三种分批渲染。网页预先勾选目标、点选时只改小时费、点选时同步替换整份账单。这三种情况下都可以先显示正确小时费和零日费，稍后才将日费改为非零。
+
+即使在点击返回前同时换掉小时费和日费节点，新节点也可能复制旧日费。只凭全面重绘提前复核的实验构建在 4 次独立测试中均先触发了模拟创建。由此保留统一的报价稳定期。点击和创建前仍需核对目标的原生勾选和 ARIA、加载状态、完整型号与规格、免费盘、货币单位、单价乘卡数、日费、零扩容、按钮状态和其他可见收费说明。
+
+选机后，报价相关区域必须连续 **120 毫秒**没有观察到相关变动。网页预先选中时不重复点击。只有其他主机行在变化时不重新计时，换表、当前行或费用区变化则重新评估。选中后价格仍未对齐或提交前再变价时，限时等待费用区稳定并复读同一台主机。这个时长是保守的本地防护，未查到平台承诺的最迟渲染时间。整份账单重绘也不能排除其后另一次更新，任何客户端都不能由这些信息推导服务端已锁价。
+
+### 数据盘何时可以读取
+
+悬停时详情可能先出现双零，再出现一个完整的正数。回环反例中，网页接着又补上了付费容量。仅在观察器回调中取第一个正数会错误通过。保留变更后复读、重新确认按钮归属和容量一致性的步骤。浏览器对后台页的[计时器节流](https://developer.chrome.com/blog/timer-throttling-in-chrome-88)可能延迟回调，[`scheduler.postTask`](https://developer.mozilla.org/en-US/docs/Web/API/Scheduler/postTask) 的 delay 也是最短等待值。在这组 Edge 试验中，两种安排均出现约一秒的延后。没有通过关闭节流、常驻保活或更高频请求来缩短等待。也不能由这组样本推断网站实际的数据更新时限。
+
+### 跟踪如何解释
+
+对照 [DevTools 性能面板](https://developer.chrome.com/docs/devtools/performance/reference)、[Edge 调试协议](https://learn.microsoft.com/en-us/microsoft-edge/devtools/protocol/)和 [Chromium 多进程模型](https://www.chromium.org/developers/design-documents/multi-process-architecture/)，在每批独立配置中收集任务、页面布局、绘制、V8 采样与 GC。带追踪的批次单列。时间轴包含嵌套事件，不能把 JavaScript、布局、计时器与进程 CPU 直接相加。进程 CPU 计入浏览器、网页和驱动测试的开销，GPU 进程 CPU 也不能解释为显卡利用率。
+
+连续运行同时按浏览器、渲染、GPU 和其他进程统计。发现其他进程在第 3 分钟附近短时增长后，另按隔离 Edge 子进程声明的服务类型复测。观察到的 `on_device_model.mojom.OnDeviceModelService` 名称对应 [Chromium 本机模型服务接口](https://github.com/chromium/chromium/blob/main/services/on_device_model/public/mojom/on_device_model_service.mojom)。此处只确认进程种类与资源数值，无法由此得知 Edge 具体使用的模型、启动原因或某次历史峰值的归属。正式扩展没有进程采样能力，也不启动模型服务。
 
 ## 验证边界
 

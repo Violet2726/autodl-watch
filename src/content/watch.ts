@@ -1,6 +1,6 @@
 import { CLONE, sameList, type Guard } from '../domain'
 import { account, context, documentAt, hostRows, inspectSafety } from './dom'
-import { FRESH, quotable } from '../filters'
+import { FRESH } from '../filters'
 
 const warnings =
   '[aria-live=assertive],[role=dialog],[role=alert],[role=alertdialog],dialog,[aria-modal=true],.el-overlay,.el-message-box,.el-message,.el-notification,input[type=password],iframe,[id*=captcha i],[class*=captcha i]'
@@ -43,16 +43,16 @@ export function observeInventory(
         !change.oldValue?.includes('is-disabled')
       )
         continue
-      if (el?.closest('.user-info,.instanceID')) return signal()
       const stock = value && /^\s*(\d+)\s*\/\s*(\d+)\s*$/.exec(value)
       if (stock && el?.closest('.machine-table tbody td')) {
-        if (Date.now() > expires) continue
+        if (Date.now() >= expires) continue
         const free = Number(stock[1]),
           total = Number(stock[2])
         // 已确认本轮不存在可选主机。单纯的不足量变化不可能产生新候选。
         if (total > 0 && total <= 64 && free <= total && free < guard.plan.count) continue
         return signal()
       }
+      if (el?.closest('.user-info,.instanceID')) return signal()
       if (el?.closest(relevantNode)) relevant = true
       if (relevant || change.type !== 'childList') continue
       relevant = [...change.addedNodes, ...change.removedNodes].some((node) => {
@@ -98,15 +98,7 @@ export function observeInventory(
           if (key !== guard.account) signal()
         }, signal)
         // 监听只在无可核价候选时启用。接管窗口和整表替换只查是否变得可选，无需回传整表基线。
-        const now = Date.now()
-        if (now > expires) return
-        const rows = hostRows(c, { minFree: c.count })
-        if (
-          !rows.some(
-            ({ host }) => !c.models.includes(host.gpu) || quotable(host, guard.plan, now, guard.diskGB)
-          )
-        )
-          return
+        if (Date.now() >= expires || !hostRows(c, { probe: guard }).length) return
       }
     } catch {
       // 空表、弹窗及异步切页交给正常读表链路检查，不把异常当成有库存。

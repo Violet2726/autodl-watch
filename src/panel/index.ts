@@ -444,7 +444,8 @@ function timing() {
       '最近读取 ' +
         formatTime(j.last) +
         (busy(j) && j.next ? (due ? ' · ' + due + ' 秒后' + next : ' · 正在' + next) : '') +
-        (j.last && (!busy(j) || now < j.last || now - (j.hosts[0]?.at ?? j.last) > FRESH)
+        (j.last &&
+        (!busy(j) || j.phase === 'BACKOFF' || now < j.last || now - (j.hosts[0]?.at ?? j.last) >= FRESH)
           ? ' · 历史快照'
           : '')
     )
@@ -477,8 +478,8 @@ function renderRows() {
   const box = $('rows')
   const at = rows[0]?.at ?? 0,
     age = Date.now() - at
-  const historical = (!!useJob && !busy(j)) || age < 0 || age > FRESH
-  if (rows.length && !historical) snapshotExpiry = setTimeout(renderRows, FRESH - age + 1)
+  const historical = (!!useJob && (!busy(j) || j.phase === 'BACKOFF')) || age < 0 || age >= FRESH
+  if (rows.length && !historical) snapshotExpiry = setTimeout(renderRows, FRESH - age)
   const source = useJob ? j.sourceId : p?.kind === 'clone' ? p.sourceId : ''
   const description = useJob ? (current ? '当前任务' : '上次任务') : '当前页'
   write(
@@ -696,17 +697,6 @@ function picked(j?: Job) {
 function render(state: State) {
   if (closed || storageInvalid || state.revision < s.revision) return
   const previous = s.job
-  // 同一监控任务的静默轮次仅接收最新状态。仍立即处理暂停、结束和订单等转换。
-  if (
-    document.visibilityState === 'hidden' &&
-    !pending &&
-    previous?.phase === 'MONITORING' &&
-    state.job?.phase === 'MONITORING' &&
-    previous.id === state.job.id
-  ) {
-    s = state
-    return
-  }
   const prev = val('presets')
   const previousPreset = prev && s.presets.find((x) => x.name === prev)
   s = state
@@ -1177,7 +1167,27 @@ on('clipboard', async () => {
 on('exportLog', () => download('AutoDL-Watch-log.txt', logText()))
 fill(defaults)
 write('version', 'v' + chrome.runtime.getManifest().version)
+let deferred: unknown
 function acceptState(value: unknown) {
+  if (closed) return
+  // 只暂存尚未展示的同任务监控快照，绝不将未校验的数据用于界面或操作。
+  // 暂停、订单、异常及任务切换仍即时校验。后台始终独立验证完整记录。
+  const next = value as State | undefined
+  if (next && Number.isSafeInteger(next.revision)) {
+    if (next.revision < ((deferred as State | undefined)?.revision ?? s.revision)) return
+    if (
+      document.visibilityState === 'hidden' &&
+      !pending &&
+      !storageInvalid &&
+      s.job?.phase === 'MONITORING' &&
+      next.job?.phase === 'MONITORING' &&
+      next.job.id === s.job.id
+    ) {
+      deferred = value
+      return
+    }
+  }
+  deferred = undefined
   try {
     savedState(value)
     if (storageInvalid && value.revision >= s.revision) {
@@ -1237,8 +1247,10 @@ void chrome.storage.local
   })
   .catch(() => acceptState(undefined))
 function refreshVisible() {
-  if (document.visibilityState === 'visible') render(s)
-  else {
+  if (document.visibilityState === 'visible') {
+    if (deferred) acceptState(deferred)
+    else render(s)
+  } else {
     clearTimeout(clock)
     clearTimeout(snapshotExpiry)
   }
@@ -1248,6 +1260,7 @@ window.addEventListener(
   'pagehide',
   () => {
     closed = true
+    deferred = undefined
     pageSync?.stop()
     clearTimeout(clock)
     chrome.storage.onChanged.removeListener(stateChanged)

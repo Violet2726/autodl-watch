@@ -54,7 +54,7 @@ $include = [ordered]@{
     'src\content' = 'actions.ts catalog.ts confirmation.ts dom.ts index.ts watch.ts'
     'src\panel' = 'index.ts panel.css panel.html sync.ts'
     'tests' = 'catalog.test.ts confirmation.test.ts fixture.ts navigation.test.ts panel.test.ts safety.test.ts watch.test.ts worker.test.ts workflow.test.ts'
-    'scripts' = 'build.mjs edge-check.mjs edge-smoke.mjs measure.mjs release.ps1 report.mjs sample.py verify.mjs'
+    'scripts' = 'build.mjs edge-check.mjs edge-lab.mjs edge-smoke.mjs measure.mjs release.ps1 report.mjs sample.py trace.py verify.mjs'
     'docs' = 'architecture.md audit.md maintenance.md metrics.md preview.png research.md samples.json.gz test-report.md user-guide.md'
 }
 foreach ($dir in $include.Keys) {
@@ -80,6 +80,16 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Edge refresh test failed' }
     node.exe --import tsx scripts/edge-check.mjs (Join-Path $stage 'edge') 3 --order 10 --tail
     if ($LASTEXITCODE -ne 0) { throw 'Edge workflow test failed' }
+    node.exe --import tsx scripts/edge-check.mjs (Join-Path $stage 'edge') 3 --watch 10 --race
+    if ($LASTEXITCODE -ne 0) { throw 'Edge stock loss test failed' }
+    node.exe --import tsx scripts/edge-check.mjs (Join-Path $stage 'edge') 4 --lifecycle 50 --discard-now
+    if ($LASTEXITCODE -ne 0) { throw 'Edge discarded list recovery failed' }
+    foreach ($scenario in @('latefee','latehour')) {
+        node.exe --import tsx scripts/measure.mjs (Join-Path $stage 'edge') 10 1 $scenario
+        if ($LASTEXITCODE -ne 0) { throw "Edge $scenario test failed" }
+    }
+    node.exe --import tsx scripts/measure.mjs (Join-Path $stage 'edge') 10 1 latehour --bill
+    if ($LASTEXITCODE -ne 0) { throw 'Edge replaced bill with delayed charge failed' }
     foreach ($file in Get-ChildItem -LiteralPath $stage -File -Filter '*.zip') {
         Copy-Item -LiteralPath $file.FullName -Destination $release.FullName -Force
         $dest = Join-Path $release.FullName $file.Name

@@ -1,5 +1,6 @@
 import { check, Fault, SITE, CLONE, LIST, type Command, type Page } from '../domain'
 import { reply } from '../protocol'
+import { FRESH } from '../filters'
 export async function limit<T>(work: Promise<T>, ms: number, error: string): Promise<T> {
   let t: ReturnType<typeof setTimeout> | undefined
   try {
@@ -25,7 +26,11 @@ export async function tabInfo(id: number, allowSleeping = false) {
   check(tab.url?.startsWith(SITE + '/'), '请切换到 www.autodl.com 的实例列表或克隆页面')
   const path = new URL(tab.url!).pathname
   check(path !== '/login', '请在官网重新登录', '登录')
-  check(allowSleeping || (!tab.discarded && !tab.frozen), '受控标签页已休眠，请激活后继续', '网页')
+  check(
+    allowSleeping || (!tab.discarded && !tab.frozen),
+    path === LIST ? '实例列表已休眠，请先激活列表并等待加载后继续' : '选机页已休眠，请激活后继续',
+    '网页'
+  )
   return { path, tab }
 }
 export function sleepingList(tab: chrome.tabs.Tab) {
@@ -35,48 +40,77 @@ export function sleepingList(tab: chrome.tabs.Tab) {
     (tab.discarded ? tab.status === 'unloaded' : !!tab.frozen && tab.status === 'complete')
   )
 }
-export async function foreground(tab: chrome.tabs.Tab) {
-  if (!tab.active || tab.pendingUrl || tab.status !== 'complete') return false
-  const window = await chrome.windows.get(tab.windowId)
-  return window.focused && window.state !== 'minimized'
+export async function foreground(id: number) {
+  const info = await tabInfo(id)
+  const { tab, path } = info
+  if (path !== CLONE || !tab.active || tab.pendingUrl || tab.status !== 'complete') return
+  const win = await chrome.windows.get(tab.windowId)
+  if (win.id === tab.windowId && win.focused && win.state !== 'minimized') return info
 }
 export async function ask(
   tab: number,
   command: Command,
   documentId?: string,
   cancelled?: () => boolean,
-  sourceList = false
+  replaceList?: (previous: chrome.tabs.Tab) => Promise<number>
 ): Promise<Page> {
-  const { path, tab: info } = await tabInfo(tab, sourceList)
+  const context = command.op === 'confirmOnce' ? await foreground(tab) : await tabInfo(tab, !!replaceList)
+  check(context, '选机页已切换，未发送创建，请核对官网', '任务')
+  const { path, tab: info } = context
   if (command.op === 'reloadCheck' && path === LIST)
     throw new Fault('网页', '此标签仍在实例列表。请在此页从同一来源进入克隆页，核对复制选项后继续')
-  if (sourceList && (info.frozen || info.discarded)) {
-    check(command.op === 'scan' && path === LIST, '原实例列表已切换，请核对页面后继续')
-    await reload(tab, { cancelled, expected: LIST })
+  if (replaceList) check(command.op === 'scan' && path === LIST, '原实例列表已切换，请核对页面后继续')
+  if (replaceList && info.discarded) {
+    check(sleepingList(info), '原实例列表状态已变化，请核对后继续')
+    const started = Date.now()
+    const page = await ask(await replaceList(info), command, undefined, cancelled)
+    check(
+      page.kind === 'list' && page.documentKey && page.documentAt && page.documentAt >= started - 1000,
+      '未能确认新的来源列表文档，请核对页面后继续',
+      '身份'
+    )
+    return page
   }
-  if (command.op === 'confirmOnce') {
-    check(path === CLONE && (await foreground(info)), '选机页已切换，未发送创建，请核对官网', '任务')
-  }
+  if (replaceList && info.frozen) await reload(tab, { cancelled, expected: LIST })
+  else if (path === LIST && command.op === 'scan')
+    check(
+      info.status === 'complete' && !info.discarded && !info.pendingUrl,
+      '实例列表正在加载或跳转，请核对页面后继续'
+    )
   check(!cancelled?.(), '操作已取消', '任务')
   check(path === LIST || path === CLONE, '请打开容器实例列表或克隆选机页')
+  if (command.op === 'confirmOnce')
+    check(
+      Date.now() < Math.min(command.until, command.sourceUntil, command.expected.at + FRESH),
+      '前台核实已超过提交时限，未派发创建，请核对官网',
+      '任务'
+    )
   const scanning = command.op === 'scan' || command.op === 'scanReady'
   let replaced = false
+  // 清单在消息途中新冻结时脚本无法回信，不必等到整个操作超时。
+  let rejectRead: ((error: Fault) => void) | undefined
+  const blocked =
+    path === LIST && command.op === 'scan'
+      ? new Promise<never>((_, reject) => {
+          rejectRead = reject
+        })
+      : undefined
   function changed(id: number, update: chrome.tabs.OnUpdatedInfo) {
-    if (id === tab && (update.status === 'loading' || update.url)) replaced = true
+    if (id !== tab) return
+    if (update.status === 'loading' || update.url) replaced = true
+    if (update.frozen || update.discarded)
+      rejectRead?.(new Fault('网页', '读取实例列表时页面已休眠，请激活后继续'))
   }
-  const bound = scanning || command.op === 'select' || command.op === 'confirmOnce'
+  const bound = scanning || 'documentKey' in command
   if (bound) chrome.tabs.onUpdated.addListener(changed)
   let result: unknown
   try {
-    result = await limit(
-      chrome.tabs.sendMessage(
-        tab,
-        { ...command, channel: 'watch-page' },
-        documentId ? { documentId } : { frameId: 0 }
-      ),
-      26000,
-      '等待页面超时'
+    const response = chrome.tabs.sendMessage(
+      tab,
+      { ...command, channel: 'watch-page' },
+      documentId ? { documentId } : { frameId: 0 }
     )
+    result = await limit(blocked ? Promise.race([blocked, response]) : response, 26000, '等待页面超时')
   } catch (e) {
     cancel(tab)
     if (e instanceof Fault) throw e
@@ -130,9 +164,9 @@ export async function waitTab(tab: number, kind: 'list' | 'clone', cancelled?: (
     chrome.tabs.onUpdated.removeListener(updated)
   }
 }
-export async function openList(active = false, cancelled?: () => boolean) {
+export async function openList(active = false, cancelled?: () => boolean, windowId?: number) {
   check(!cancelled?.(), '已取消', '任务')
-  const tab = await chrome.tabs.create({ url: SITE + LIST, active })
+  const tab = await chrome.tabs.create({ url: SITE + LIST, active, windowId })
   check(tab.id !== undefined, '无法打开新的实例列表')
   await waitTab(tab.id, 'list', cancelled)
   return tab.id
@@ -169,7 +203,7 @@ export async function reload(
     )
   } else if (expected === LIST)
     check(
-      sleepingList(tab) || (refreshList && !tab.active && tab.status === 'complete'),
+      !tab.discarded && !tab.active && tab.status === 'complete' && (tab.frozen || refreshList),
       '原实例列表状态已变化，请激活列表后继续'
     )
   check(!cancelled?.(), '已取消', '任务')
@@ -210,6 +244,11 @@ export async function reload(
     check(!cancelled?.(), '操作已取消', '任务')
     const current = await tabInfo(id)
     check(current.path === expected, '刷新后页面发生变化，请重新核对')
+    if (expected === LIST && !activeUrl)
+      check(
+        current.tab.status === 'complete' && !current.tab.discarded && !current.tab.pendingUrl,
+        '实例列表仍在加载或跳转，请核对页面后继续'
+      )
     if (activeUrl)
       check(
         current.tab.active &&

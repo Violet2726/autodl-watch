@@ -25,7 +25,8 @@ function mock() {
     },
     listSleeping: async () => false,
     activeClone: async () => env.fault !== 'background',
-    readJob: async () => (env.fault === 'noRecord' ? undefined : structuredClone(env.job!)),
+    readJob: async (verify) =>
+      env.fault === 'noRecord' || !env.job || !verify(env.job) ? undefined : structuredClone(env.job),
     ask: async (tab: number, c: Command): Promise<Page> => {
       env.calls.push(c.op)
       if (c.op === 'confirmOnce') {
@@ -41,6 +42,13 @@ function mock() {
       if (c.op === 'configure' && env.fault === 'slow') env.now += 25001
       if (c.op === 'configure' && env.fault === 'rollback') env.now -= 10
       if (c.op === 'configure' && env.fault === 'delayed') env.now += 400
+      if (c.op === 'recheck') {
+        if (env.fault === 'replaced') env.document = 'another'
+        if (env.fault === 'other') p.hosts[0].id = 'Other机'
+        if (env.fault === 'unselected') p.hosts[0].selected = false
+        if (env.fault === 'expiredSource') env.now += 25000
+        if (env.fault === 'updated') p.hosts[0].cents = 411
+      }
       if (c.op === 'select' && env.fault === 'count') p.count++
       if (c.op === 'select' && env.fault === 'baseline') env.list.sources.push(target)
       for (const h of p.hosts) {
@@ -49,7 +57,7 @@ function mock() {
         if (env.fault === 'delayed') h.at += 15
         if (env.fault === 'ahead' || (env.fault === 'selectAhead' && c.op === 'select')) h.at += 1001
         if (c.op === 'select') h.selected = h.id === c.expected.id
-        if (c.op === 'select' && env.fault === 'price') h.cents = 501
+        if ((c.op === 'select' || c.op === 'recheck') && env.fault === 'price') h.cents = 501
       }
       p.at = env.fault === 'stale' ? env.now - 26000 : env.now
       return { ...p, documentKey: env.document, documentAt: env.now }
@@ -103,7 +111,7 @@ test('模拟从实例列表进入并复核，无提交，无第二轮', async ()
   const { env, start, resume } = mock()
   await start('simulate')
   const n = env.calls.length
-  assert.deepEqual(env.calls, ['scan', 'enter', 'configure', 'scan', 'select', 'scan'])
+  assert.deepEqual(env.calls, ['scan', 'enter', 'configure', 'scan', 'select', 'scan', 'recheck'])
   assert.equal(env.job?.phase, 'READY')
   await resume()
   assert.equal(env.calls.length, n)
@@ -584,4 +592,24 @@ test('库存监听先到期而只有未报价的主机时，仍按期刷新，�
   assert.equal(env.job?.phase, 'MONITORING')
   assert.equal(env.calls.filter((x) => x === 'reload').length, 1)
   assert.equal(env.job?.errors, 0)
+})
+
+test('最终只读核对要求同一文档、同机同规格和有效时间，返回的最新费用用于提醒', async () => {
+  for (const fault of ['replaced', 'other', 'unselected', 'expiredSource', 'updated']) {
+    const { env, start } = mock()
+    env.fault = fault
+    await start('watch', true, true)
+    assert.equal(env.calls.filter((s) => s === 'select').length, 1)
+    assert.equal(env.calls.filter((s) => s === 'recheck').length, 1)
+    assert.ok(!env.calls.includes('confirmOnce'))
+    if (fault === 'updated') {
+      assert.equal(env.job?.phase, 'READY')
+      assert.equal(env.job?.picked?.cents, 411)
+      assert.ok(env.notes.includes('发现符合条件的主机'))
+    } else {
+      assert.notEqual(env.job?.phase, 'READY', fault)
+      assert.equal(env.job?.picked, undefined)
+      assert.ok(!env.notes.includes('发现符合条件的主机'))
+    }
+  }
 })

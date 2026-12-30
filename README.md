@@ -4,9 +4,11 @@
 
 **[下载 Edge 扩展](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-edge.zip)**　[下载源码](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-source.zip)　[使用指南](docs/user-guide.md)　[测试报告](docs/test-report.md)
 
-v1.3.2 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
+v1.4.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 
 点击「读取当前页」，扩展会刷新当前实例列表或克隆选机页，等加载完成后自动读取。打开侧栏和切换标签时只同步已显示的数据。
+
+**模拟和提醒会在来源核实后再确认目标仍可选。** 期间掉卡、已经改选或出现额外费用时不会报告命中。订单结果不明时，只能核对，禁止自动重提。
 
 上方下载链接指向仓库 `main`。完整仓库的 `release/` 存放发行包，`dist/` 可直接加载。仅下载源码 ZIP 时需先构建。
 
@@ -37,7 +39,7 @@ v1.3.2 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 扩展只读网页已加载的主机行，按网页顺序选第一台配置符合、单卡现价可核实的主机，不按价格排序。多种型号满足其一即可，卡数须在同一台主机上满足。默认不指定最低 CUDA 或驱动版本，有镜像要求时再展开「更多筛选」。网页 CUDA 表示驱动支持能力，不能证明镜像内安装的版本。
 
 > [!IMPORTANT]
-> 请先核实 [AutoDL 服务协议](https://www.autodl.com/docs/agreements/) 及操作许可，确认平台允许监测、所选频率或自动下单后再启用相应操作。扩展不提供平台授权，也不能保证有卡。持续等卡需保留 Edge、实例列表和克隆页，电脑休眠或浏览器关闭时无法监测。
+> 请先核实 [AutoDL 服务协议](https://www.autodl.com/docs/agreements/) 及操作许可，确认平台允许监测、所选频率或自动下单后再启用相应操作。扩展不提供平台授权，也不能保证有卡。持续等卡需保留 Edge、实例列表和克隆页。若浏览器已卸载完整后台清单，每个任务最多在原窗口补开一个后台列表进行复核。电脑休眠或浏览器关闭时无法监测。
 
 ## 费用和订单
 

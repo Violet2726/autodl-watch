@@ -1,6 +1,9 @@
 import { scope } from '../src/authorization'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { savedState } from '../src/protocol'
 import { runInNewContext } from 'node:vm'
 import assert from 'node:assert/strict'
 import { SITE, LIST, CLONE, CREATE_PROMPT, type State } from '../src/domain'
@@ -12,6 +15,7 @@ type Msg = {
   job?: string
   input?: unknown
   item?: unknown
+  diskFor?: string
   due?: number
   key?: string
   turn?: number
@@ -30,11 +34,11 @@ type Listener = (msg: Msg, sender: Sender, reply: (r: Result) => void) => boolea
 const target = { ...source, id: 'testtarget-87654321', machine: host.id, status: '运行中' }
 const code = readFileSync('dist/worker.js', 'utf8')
 
-function worker() {
+function worker(initial = code) {
   let receive!: Listener
   const alarms = new Map<string, { scheduledTime: number }>()
   let onAlarm!: (info: { name: string }) => void
-  type Update = (id: number, info: { status: string }) => void
+  type Update = (id: number, info: { status?: string; frozen?: boolean }) => void
   const updates = new Set<Update>()
   let removed!: (id: number) => void
   let replaceTab!: (added: number, removed: number) => void
@@ -54,7 +58,11 @@ function worker() {
     failNote: false,
     failLog: false,
     failBadge: false,
+    failWake: false,
+    lockEvents: [] as string[],
     failClear: false,
+    alarmReads: 0,
+    alarmClears: 0,
     badge: '',
     failFinalOnce: false,
     lost: false,
@@ -62,9 +70,12 @@ function worker() {
     newListChange: false,
     writes: 0,
     foreground: true,
+    focusedWindow: 7,
     minimized: false,
     documentKey: 'page-one',
     listAge: 0,
+    movingList: '',
+    navigateOnSelect: false,
     cloneAge: 0,
     keepDocument: false,
     timeoutFirstRead: false,
@@ -83,9 +94,15 @@ function worker() {
     filtered: false,
     switchDuringStart: false,
     waitForScan: false,
+    dropDuringDisk: false,
+    oldDiskBroken: false,
+    failFinalDisk: false,
+    hovers: 0,
+    notices: [] as string[],
     offline: false,
     hold: false,
     holdLock: false,
+    holdWindow: false,
     holdSubmit: false,
     loading: false,
     deferLoad: false,
@@ -95,11 +112,20 @@ function worker() {
     frozenList: false,
     frozenClone: false,
     remainFrozen: false,
+    createdList: false,
+    staleNewList: false,
+    loseAfterSelect: false,
+    discardAfterSelect: false,
+    activateOnSave: false,
+    failReserve: false,
+    freezeDuringScan: false,
+    failCreateList: false,
     switchAfterListReload: false,
     emptyTable: false,
     documentId: undefined as string | undefined
   }
-  const sourceTab = (id: number) => id === 1 || (id === env.replacement && env.replaceUrl === SITE + LIST)
+  const sourceTab = (id: number) =>
+    id === 1 || (id === 8 && env.createdList) || (id === env.replacement && env.replaceUrl === SITE + LIST)
   const testURL = 'chrome-extension://test/panel.html'
   let state: State = {
     presets: [],
@@ -116,13 +142,19 @@ function worker() {
   const block = new Promise<void>((r) => {
     unblock = r
   })
+  const focused = async () => {
+    if (env.holdWindow && state.job?.phase === 'CONFIRMING') {
+      reached()
+      await block
+    }
+    return { id: env.focusedWindow, focused: env.foreground, state: env.minimized ? 'minimized' : 'normal' }
+  }
   const chrome = {
     sidePanel: { setPanelBehavior: ignore },
-    windows: {
-      get: async () => ({ focused: env.foreground, state: env.minimized ? 'minimized' : 'normal' })
-    },
+    windows: { get: focused },
     action: {
       setBadgeText: async ({ text }: { text: string }) => {
+        if (state.job?.phase === 'CONFIRMING') env.lockEvents.push('badge')
         if (env.failBadge) throw Error('badge unavailable')
         env.badge = text
       },
@@ -139,7 +171,18 @@ function worker() {
         return alarms.delete(id)
       },
       get: async (id: string) => alarms.get(id),
+      getAll: async () => {
+        env.alarmReads++
+        return Array.from(alarms, ([name, value]) => ({ name, ...value }))
+      },
+      clearAll: async () => {
+        env.alarmClears++
+        if (env.failClear) throw Error('alarm unavailable')
+        alarms.clear()
+      },
       create: async (id: string, o: { when?: number }) => {
+        if (id === 'watch-next' && env.failWake) throw Error('alarm unavailable')
+        if (state.job?.phase === 'CONFIRMING') env.lockEvents.push('alarm')
         alarms.set(id, { scheduledTime: o.when ?? Date.now() + 120000 })
       }
     },
@@ -159,12 +202,20 @@ function worker() {
           env.reads++
           if (env.failRead) throw new Error('read unavailable')
           if (state.job?.phase === 'CONFIRMING') {
+            env.lockEvents.push('read')
             if (env.failReadBack) throw Error('storage unavailable')
             if (env.corruptReadBack) state.job.picked!.cents = 1
           }
           return { state: structuredClone(state) }
         },
         set: async (o: { state: State }) => {
+          if (o.state.job?.reopenedList && !state.job?.reopenedList) {
+            if (env.failReserve) {
+              env.failReserve = false
+              throw Error('cannot persist')
+            }
+            if (env.activateOnSave) env.tab = env.replacement
+          }
           if (env.failStop && o.state.job?.phase === 'STOPPED') throw Error('storage unavailable')
           if (env.failLog && o.state.logs[0]?.message.includes('未能送达'))
             throw Error('log storage unavailable')
@@ -176,6 +227,7 @@ function worker() {
           if (env.failVerify && o.state.job?.phase === 'VERIFYING') throw new Error('storage full')
           env.writes++
           state = structuredClone(o.state)
+          if (state.job?.phase === 'CONFIRMING') env.lockEvents.push('write')
           if (env.holdLock && o.state.job?.phase === 'CONFIRMING') {
             reached()
             await block
@@ -197,7 +249,8 @@ function worker() {
     },
     offscreen: { hasDocument: async () => true },
     notifications: {
-      create: async () => {
+      create: async ({ title }: { title: string }) => {
+        env.notices.push(title)
         if (env.failNote) throw Error('notifications unavailable')
       }
     },
@@ -224,23 +277,36 @@ function worker() {
               ]
           : [...(env.filtered ? [{ id: 4, url: SITE + LIST }] : []), { id: 1, url: SITE + LIST }],
       get: async (id: number) => {
+        if (id === 8 && env.loseAfterSelect && actions.includes('select')) throw Error('new list closed')
         if ((env.lost && id === 2) || (env.listGone && id === 1)) throw Error('tab closed')
         return {
           id,
+          windowId: 7,
+          pendingUrl: sourceTab(id) && env.movingList === 'pending' ? SITE + LIST + '?page=2' : undefined,
           url: id === env.replacement ? env.replaceUrl : SITE + (id === 2 ? CLONE : LIST),
           discarded: id === env.replacement && env.discarded,
-          frozen: (id === 1 && env.frozenList) || (id === 2 && env.frozenClone),
+          frozen: (sourceTab(id) && env.frozenList) || (id === 2 && env.frozenClone),
           active: id === env.tab,
           status:
             id === env.replacement && env.discarded
               ? 'unloaded'
-              : id === 2 && env.loading
+              : (id === 2 && env.loading) || (sourceTab(id) && env.movingList === 'loading')
                 ? 'loading'
                 : 'complete'
         }
       },
-      create: async () => {
+      create: async (options: { active: boolean; url: string; windowId?: number }) => {
         actions.push('openList')
+        if (options.windowId !== undefined) {
+          assert.equal(state.job?.reopenedList, true)
+          assert.deepEqual([options.active, options.url, options.windowId], [false, SITE + LIST, 7])
+          if (env.failCreateList) throw Error('cannot open')
+          env.createdList = true
+          env.listAge = env.staleNewList ? 3000 : 0
+          env.listKey += 'new'
+          env.frozenList = env.remainFrozen
+          if (env.switchAfterListReload) env.list.account = 'b'.repeat(64)
+        }
         return { id: 8 }
       },
       onUpdated: {
@@ -278,12 +344,25 @@ function worker() {
           reached()
           await block
         }
+        if (m.op === 'scan' && env.freezeDuringScan && actions.includes('select')) {
+          for (const update of updates) update(id, { frozen: true })
+          await block
+        }
+        if (m.op === 'scan' && m.diskFor && sourceTab(id)) {
+          env.hovers++
+          if (actions.includes('select')) {
+            if (env.dropDuringDisk) env.free = 0
+            if ((env.oldDiskBroken && env.listAge >= 25000) || env.failFinalDisk)
+              return { ok: false, kind: '加载', message: '详情无响应' }
+          }
+        }
         if (m.op === 'scan' && env.waitForScan) {
           reached()
           await block
         }
         if (m.op === 'scan' && env.switchDuringStart) env.tab = 3
         if (m.op === 'confirmOnce') {
+          env.lockEvents.push('command')
           assert.equal(state.job?.phase, 'CONFIRMING')
           assert.ok(state.job?.attempted)
           if (env.holdSubmit) {
@@ -305,6 +384,12 @@ function worker() {
           return { ok: false, kind: '加载', message: '读取主机超时' }
         }
         if (env.optOutDisk) p.copy = false
+        if (m.op === 'select' && env.discardAfterSelect) {
+          env.replacement = 1
+          env.replaceUrl = SITE + LIST
+          env.discarded = true
+        }
+        if (m.op === 'select' && env.navigateOnSelect) env.movingList = 'pending'
         if (m.op === 'select' && env.switchDiskAtSelect) env.list.sources[0].diskGB = 80
         p.hosts[0].free = env.free
         p.hosts[0].at = p.at = Date.now() + env.pageOffset
@@ -335,8 +420,8 @@ function worker() {
       }
     }
   }
-  const restart = () =>
-    runInNewContext(code, {
+  const restart = (script = code) =>
+    runInNewContext(script, {
       chrome,
       structuredClone,
       crypto,
@@ -346,7 +431,7 @@ function worker() {
       console,
       setTimeout: (fn: () => void, delay: number) => setTimeout(fn, delay).unref()
     })
-  restart()
+  restart(initial)
   function send(
     op: string,
     input?: unknown,
@@ -1169,7 +1254,9 @@ test('任务页上报型号不重复写入，无关标签的真实型号仍可�
   await w.start()
   const before = w.env.writes
   const item = { account: list.account, region: '其他区', choices: ['TEST Series'], at: Date.now() }
+  const reads = w.env.reads
   await w.send('catalog', item, 2)
+  assert.equal(w.env.reads, reads)
   assert.equal(w.env.writes, before)
   await w.send('catalog', item, 5)
   assert.equal(w.env.writes, before + 1)
@@ -1432,7 +1519,7 @@ test('反复冻结的后台列表在空轮不被唤醒，命中后才重载并�
   assert.equal(w.paid(), 1)
 })
 
-test('后台完整列表被卸载换号，保留原定刷新，命中前唤醒核对，换账号时暂停', async (t) => {
+test('后台完整列表被卸载换号，保留原定刷新，命中前只开一张后台清单核对，换账号时暂停', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
   for (const changed of [false, true]) {
     const w = worker()
@@ -1454,11 +1541,14 @@ test('后台完整列表被卸载换号，保留原定刷新，命中前唤醒�
     assert.ok(!w.actions.includes('reloadList'))
     w.env.free = 2
     await w.send('changed', null, 2)
-    assert.equal(w.actions.filter((x) => x === 'reloadList').length, 1)
+    assert.equal(w.actions.filter((x) => x === 'reloadList').length, 0)
     assert.equal(w.state.job!.phase, changed ? 'PAUSED' : 'VERIFYING')
     assert.equal(w.paid(), changed ? 0 : 1)
     assert.equal(w.actions.includes('select'), !changed)
-    assert.equal(w.actions.includes('openList'), false)
+    assert.equal(w.env.createdList, true)
+    assert.equal(w.state.job!.listTab, 8)
+    assert.equal(w.actions.filter((x) => x === 'openList').length, 1)
+    assert.equal(w.env.discarded, true)
   }
 })
 test('普通导航替换、列表先前不完整或替换站点不符时暂停，不自动恢复', async () => {
@@ -2024,4 +2114,496 @@ test('点击后在后台排队时切到另一张可用网页，拒绝改刷新�
   assert.match(response.message!, /标签页已切换/)
   assert.deepEqual(w.actions, [])
   assert.equal(w.state.bind, undefined)
+})
+
+test('来源详情复核期间掉卡，模拟和提醒都不能发布旧命中，也不能再次点选', async () => {
+  for (const mode of ['simulate', 'watch']) {
+    const w = worker()
+    w.env.dropDuringDisk = true
+    w.env.free = 2
+    await w.send('start', w.nonPaid(mode))
+    assert.equal(w.env.free, 0)
+    assert.equal(w.state.job!.phase, mode === 'simulate' ? 'PAUSED' : 'BACKOFF')
+    assert.equal(w.state.job!.picked, undefined)
+    assert.equal(w.actions.filter((op) => op === 'select').length, 1)
+    assert.equal(w.env.notices.includes('发现符合条件的主机'), false)
+    assert.equal(w.paid(), 0)
+    await w.send('stop')
+  }
+})
+
+test('旧列表详情无响应，候选到达后先验证完整性再换文档，只读一次新详情', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  for (const mode of ['watch', 'once']) {
+    const w = worker()
+    await w.send('start', mode === 'watch' ? w.nonPaid(mode) : w.request())
+    w.env.listAge = 29000
+    w.env.oldDiskBroken = true
+    w.env.free = 2
+    await w.send('changed', undefined, 2)
+    assert.equal(w.state.job!.phase, mode === 'watch' ? 'READY' : 'VERIFYING')
+    assert.equal(w.actions.filter((s) => s === 'reloadList').length, 1)
+    assert.equal(w.env.hovers, 2)
+    assert.equal(w.paid(), mode === 'once' ? 1 : 0)
+  }
+})
+
+test('连续在最终详情核实超时也会累加错误并按阈值暂停', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  for (const mode of ['watch', 'once']) {
+    const w = worker()
+    const r = w.request()
+    r.plan = { ...plan, failures: 2 }
+    r.authorization.scope = scope(list.account, source.id, r.plan, true)
+    w.env.failFinalDisk = true
+    w.env.free = 2
+    await w.send('start', mode === 'watch' ? { ...w.nonPaid(mode), plan: r.plan } : r)
+    assert.equal(w.state.job!.phase, 'BACKOFF')
+    const next = w.state.job!.next
+    t.mock.timers.tick(next - Date.now())
+    w.fireAlarm('watch-next')
+    await flush()
+    assert.equal(w.state.job!.errors, 2)
+    assert.equal(w.state.job!.phase, 'PAUSED')
+    assert.equal(w.paid(), 0)
+  }
+})
+
+test('提交锁回读为另一份合法记录时保留盘上清单，不能用本轮内存覆盖', async () => {
+  const w = worker()
+  w.env.free = 2
+  w.env.holdLock = true
+  const started = w.start()
+  await w.selecting
+  assert.equal(w.state.job!.phase, 'CONFIRMING')
+  w.state.job!.baseline.push(target.id)
+  const persisted = structuredClone(w.state.job!)
+  w.unblock()
+  await started
+  assert.equal(w.paid(), 0)
+  assert.deepEqual(w.state.job!.baseline, persisted.baseline)
+  assert.equal(w.state.job!.attempted, persisted.attempted)
+  assert.equal(w.state.job!.phase, 'VERIFYING')
+  assert.equal((await w.start()).ok, false)
+  assert.equal(w.paid(), 0)
+})
+
+test('复核期间仅克隆系统盘也要确认来源仍关机，不打开数据盘浮层', async () => {
+  for (const mode of ['simulate', 'watch']) {
+    const w = worker()
+    const page = w.state.bind!.page
+    assert.ok(page.kind === 'clone')
+    page.copy = false
+    w.env.optOutDisk = true
+    w.env.free = 2
+    w.env.hold = true
+    const started = w.send('start', { ...w.nonPaid(mode), plan: { ...plan, copy: false } })
+    await w.selecting
+    w.env.list.sources[0].status = '运行中'
+    w.unblock()
+    await started
+    assert.equal(w.env.hovers, 0)
+    assert.equal(w.state.job!.phase, 'PAUSED')
+    assert.equal(w.state.job!.picked, undefined)
+    assert.equal(w.env.notices.includes('发现符合条件的主机'), false)
+    assert.equal(w.paid(), 0)
+  }
+})
+
+test('锁定后回读到合法但不同的等待方式、修订号或目标记录，只核对盘上证据', async () => {
+  for (const change of ['wait', 'revision', 'quote']) {
+    const w = worker()
+    w.env.free = 2
+    w.env.holdLock = true
+    const started = w.start()
+    await w.selecting
+    const j = w.state.job!
+    if (change === 'wait') j.waitForStock = !j.waitForStock
+    if (change === 'revision') w.state.revision++
+    if (change === 'quote') j.picked!.cents = j.hosts[0].cents = 445
+    const stored = structuredClone(w.state)
+    w.unblock()
+    await started
+    assert.equal(w.paid(), 0)
+    assert.equal(w.state.job!.phase, 'VERIFYING', change)
+    assert.equal(w.state.job!.waitForStock, stored.job!.waitForStock)
+    assert.deepEqual(w.state.job!.picked, stored.job!.picked)
+    assert.ok(w.state.revision > stored.revision)
+    w.restart()
+    await w.send('autoScan')
+    assert.equal((await w.start()).ok, false)
+    assert.equal(w.paid(), 0)
+  }
+})
+
+test('库存事件触发的提交锁冲突无需等待下一次闹钟，保留盘上证据立即转入核对', async () => {
+  const w = worker()
+  await w.start()
+  w.env.free = 2
+  w.env.holdLock = true
+  const pending = w.send('changed', undefined, 2)
+  await w.selecting
+  w.state.job!.baseline.push(target.id)
+  w.unblock()
+  await pending
+  assert.equal(w.state.job!.phase, 'VERIFYING')
+  assert.deepEqual(w.state.job!.baseline, [source.id, target.id])
+  assert.equal(w.alarms.size, 0)
+  w.fireAlarm('watch-guard')
+  await flush()
+  assert.equal(w.paid(), 0)
+})
+
+const priorDist = process.env.AUTODL_WATCH_PREVIOUS
+if (priorDist)
+  test('升级存档保留订单证据、设置与预设，更新时不继续提交', async () => {
+    const prior = readFileSync(join(priorDist, 'worker.js'), 'utf8')
+    assert.equal(
+      createHash('sha256').update(prior).digest('hex'),
+      '9e6b0b0eb1dd147d3695184f43ad0d5c994dc2fb0e69916e907ad2175ecfdd39'
+    )
+    const results = []
+    const expected = {
+      waiting: 'PAUSED',
+      paused: 'PAUSED',
+      lock: 'VERIFYING',
+      unknown: 'VERIFYING',
+      pending: 'READY',
+      accepted: 'RECORDED',
+      rejected: 'REJECTED',
+      recorded: 'RECORDED',
+      multi: 'VERIFYING'
+    }
+    for (const [scenario, phase] of Object.entries(expected)) {
+      const w = worker(prior)
+      await w.send('settings', { minutes: 50, interval: 1.2, failures: 6 })
+      await w.send('presets', [{ name: '同区', plan }])
+      if (!['waiting', 'paused'].includes(scenario)) w.env.free = 2
+      w.env.failVerify = scenario === 'lock'
+      w.env.offline = scenario === 'unknown'
+      await w.start()
+      if (scenario === 'paused') await w.send('pause')
+      if (scenario === 'pending') {
+        await w.send('autoScan')
+        await w.send('start', w.nonPaid('simulate'))
+      }
+      if (scenario === 'accepted') await w.send('review', '已核实抢到')
+      if (scenario === 'recorded' || scenario === 'rejected') {
+        w.env.tab = 1
+        if (scenario === 'recorded') w.env.list.sources.push(target)
+        await w.send('scan')
+        await w.send('review', scenario === 'recorded' ? target.id : '确认失败')
+      }
+      if (scenario === 'multi') w.state.job!.hosts.push({ ...host, id: 'Old机', selected: false })
+      const before = structuredClone(w.state)
+      savedState(before)
+      const sent = w.paid()
+      w.env.failVerify = w.env.offline = w.env.session = false
+      w.restart()
+      await w.send('changed', null, 2)
+      await flush()
+      const current = structuredClone(w.state)
+      savedState(current)
+      assert.equal(current.job!.phase, phase, scenario)
+      for (const key of ['presets', 'settings', 'pendingOrder'] as const)
+        assert.deepEqual(current[key], before[key], scenario)
+      for (const key of [
+        'id',
+        'source',
+        'baseline',
+        'picked',
+        'attempted',
+        'authorization',
+        'result',
+        'hosts'
+      ] as const)
+        assert.deepEqual(current.job![key], before.job![key], scenario + ' ' + key)
+      if (phase === 'VERIFYING' || current.pendingOrder) {
+        assert.equal((await w.send('forget')).ok, false)
+        assert.equal((await w.start()).ok, false)
+      }
+      assert.equal(w.paid(), sent)
+      results.push([scenario, before.job!.phase, current.job!.phase, sent, w.paid()])
+    }
+    console.log(JSON.stringify(results))
+  })
+
+test('选机文档在读回锁的瞬间达到 25 秒，不派发已失效的指令', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100000 })
+  const w = worker()
+  w.env.free = 2
+  w.env.cloneAge = 24950
+  w.env.holdLock = true
+  const started = w.start()
+  await w.selecting
+  const lock = structuredClone(w.state)
+  t.mock.timers.tick(50)
+  w.unblock()
+  await started
+  assert.equal(w.paid(), 0)
+  assert.equal(w.state.job!.phase, 'PAUSED')
+  assert.equal(w.state.job!.attempted, undefined)
+  // 即使存档是在先前允许的边界落盘，也仍应能打开和核对。
+  lock.job!.attempted! += 50
+  savedState(lock)
+})
+
+test('核实窗口必须持有选机标签，锁回读前后换窗都不发创建', async () => {
+  for (const afterLock of [false, true]) {
+    const w = worker()
+    w.env.free = 2
+    if (!afterLock) w.env.focusedWindow = 8
+    w.env.holdLock = afterLock
+    const started = w.start()
+    if (afterLock) {
+      await w.selecting
+      w.env.focusedWindow = 8
+      w.unblock()
+    }
+    await started
+    assert.equal(w.paid(), 0)
+    assert.equal(w.state.job!.phase, afterLock ? 'VERIFYING' : 'PAUSED')
+    if (afterLock) assert.ok(w.state.job!.attempted)
+  }
+})
+
+test('付费验证先确保恢复闹钟可用，落锁后立即回读，徽标不阻塞创建', async () => {
+  const w = worker()
+  await w.start()
+  w.env.failWake = true
+  w.env.free = 2
+  await w.send('changed', undefined, 2)
+  assert.equal(w.state.job!.phase, 'PAUSED')
+  assert.ok(!w.actions.includes('select'))
+  assert.deepEqual(w.env.lockEvents, [])
+  assert.equal(w.paid(), 0)
+  const ok = worker()
+  ok.env.free = 2
+  ok.env.holdLock = true
+  const started = ok.start()
+  await ok.selecting
+  assert.ok(ok.alarms.has('watch-next') && ok.alarms.has('watch-guard'))
+  assert.deepEqual(ok.env.lockEvents, ['write'])
+  ok.unblock()
+  await started
+  assert.deepEqual(ok.env.lockEvents, ['write', 'read', 'command'])
+  assert.equal(ok.state.job!.phase, 'VERIFYING')
+  assert.equal(ok.env.badge, '!')
+  assert.equal(ok.alarms.size, 0)
+  assert.equal(ok.paid(), 1)
+})
+
+test('最终前台 API 回信超出时限时不派发创建，已落盘的保护只进入核对', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100000 })
+  const w = worker()
+  w.env.free = 2
+  w.env.listAge = 24950
+  w.env.holdWindow = true
+  const started = w.start()
+  await w.selecting
+  t.mock.timers.tick(50)
+  w.unblock()
+  await started
+  assert.equal(w.paid(), 0)
+  assert.equal(w.state.job!.phase, 'VERIFYING')
+  assert.match(w.state.job!.reason, /时限/)
+  assert.equal((await w.start()).ok, false)
+})
+
+test('补开的清单仍冻结时暂停，人工激活后按原任务复核，绝不自行补刷', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  for (const mode of ['watch', 'once']) {
+    const w = worker()
+    await w.send('start', mode === 'watch' ? w.nonPaid(mode) : w.request())
+    const id = w.state.job!.id
+    w.env.replaceUrl = SITE + LIST
+    w.env.discarded = true
+    w.replace(1, 9)
+    await flush()
+    w.env.remainFrozen = true
+    w.env.free = 2
+    await w.send('changed', undefined, 2)
+    assert.equal(w.state.job!.phase, 'PAUSED')
+    assert.equal(w.state.job!.listTab, 8)
+    assert.match(w.state.job!.reason, /休眠/)
+    assert.equal(w.state.job!.picked, undefined)
+    assert.ok(!w.actions.includes('select'))
+    assert.equal(w.env.notices.includes('发现符合条件的主机'), false)
+    assert.equal(w.alarms.size, 0)
+    t.mock.timers.tick(30000)
+    w.fireAlarm('watch-next')
+    await w.send('changed', undefined, 2)
+    assert.equal(w.actions.filter((x) => x === 'openList').length, 1)
+    assert.equal(w.paid(), 0)
+    w.env.tab = 8
+    w.env.frozenList = w.env.remainFrozen = false
+    await w.send('autoScan')
+    assert.equal(w.state.job!.phase, 'PAUSED')
+    w.env.cloneAge = 30000
+    w.env.tab = 2
+    await w.send('resume')
+    assert.equal(w.state.job!.id, id)
+    assert.equal(w.state.job!.phase, mode === 'watch' ? 'READY' : 'VERIFYING')
+    assert.equal(w.actions.filter((x) => x === 'reload').length, 1)
+    assert.equal(w.actions.filter((x) => x === 'select').length, 1)
+    assert.equal(w.paid(), mode === 'watch' ? 0 : 1)
+  }
+})
+
+test('来源跳转中即使旧列表仍能回应，也不使用旧文档选机、通知或提交', async () => {
+  for (const mode of ['watch', 'once'])
+    for (const at of ['pending', 'loading', 'afterSelect']) {
+      const w = worker()
+      await w.send('start', mode === 'watch' ? w.nonPaid(mode) : w.request())
+      const before = w.actions.length
+      w.env.free = 2
+      if (at === 'afterSelect') w.env.navigateOnSelect = true
+      else w.env.movingList = at
+      await w.send('changed', undefined, 2)
+      const commands = w.actions.slice(before)
+      assert.equal(w.state.job!.phase, 'PAUSED')
+      assert.match(w.state.job!.reason, /列表.*跳转|列表.*加载/)
+      assert.equal(commands.filter((x) => x === 'scan').length, at === 'afterSelect' ? 1 : 0)
+      assert.equal(commands.includes('select'), at === 'afterSelect')
+      assert.ok(!commands.includes('reloadList') && !commands.includes('openList'))
+      assert.ok(!w.env.notices.includes('发现符合条件的主机'))
+      assert.equal(w.state.job!.attempted, undefined)
+      assert.equal(w.paid(), 0)
+    }
+})
+
+test('缺货轮只读一次闹钟清单，缺少兜底时补建，停止时一次清理', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  const w = worker()
+  await w.start()
+  const wake = w.alarms.get('watch-next')
+  assert.ok(wake)
+  w.alarms.delete('watch-guard')
+  const before = w.env.alarmReads
+  t.mock.timers.tick(1000)
+  await w.send('due', w.env.armed, 2)
+  assert.equal(w.state.job!.checks, 2)
+  assert.equal(w.env.alarmReads - before, 1)
+  assert.equal(w.alarms.get('watch-next'), wake)
+  assert.ok(w.alarms.has('watch-guard'))
+  const clearing = w.env.alarmClears
+  await w.send('stop')
+  assert.equal(w.state.job!.phase, 'STOPPED')
+  assert.equal(w.env.alarmClears - clearing, 1)
+  assert.equal(w.alarms.size, 0)
+})
+
+test('仅完整后台列表已卸载时可替换，必须重新核实完整清单、账号及付款证据', async () => {
+  for (const mode of ['watch', 'once'])
+    for (const issue of ['none', 'account', 'incomplete', 'added', 'lost', 'started', 'disk', 'stale']) {
+      const w = worker()
+      await w.send('start', mode === 'watch' ? w.nonPaid(mode) : w.request())
+      w.env.replaceUrl = SITE + LIST
+      w.env.discarded = true
+      w.replace(1, 9)
+      await flush()
+      w.env.switchAfterListReload = issue === 'account'
+      w.env.list.complete = issue !== 'incomplete'
+      w.env.newListChange = issue === 'added'
+      w.env.loseAfterSelect = issue === 'lost'
+      w.env.staleNewList = issue === 'stale'
+      w.env.switchDiskAtSelect = issue === 'disk'
+      if (issue === 'started') w.env.list.sources[0].status = '运行中'
+      w.env.free = 2
+      const start = w.targets.length
+      await w.send('changed', undefined, 2)
+      const scans = w.targets.slice(start).filter(([op]) => op === 'scan')
+      const hit = issue === 'none' || (mode === 'watch' && issue === 'added')
+      const selected = hit || issue === 'lost' || issue === 'disk'
+      assert.equal(scans.length, hit || issue === 'disk' ? 2 : 1, mode + issue)
+      assert.ok(scans.every(([, id]) => id === 8))
+      assert.equal(w.actions.filter((x) => x === 'openList').length, 1)
+      assert.equal(w.actions.includes('reloadList'), false)
+      assert.equal(w.actions.includes('select'), selected)
+      assert.equal(w.state.job!.reopenedList, true)
+      assert.equal(
+        w.state.job!.phase,
+        hit ? (mode === 'watch' ? 'READY' : 'VERIFYING') : 'PAUSED',
+        mode + issue
+      )
+      assert.equal(w.paid(), mode === 'once' && hit ? 1 : 0)
+      assert.equal(w.env.notices.includes('发现符合条件的主机'), mode === 'watch' && hit)
+      assert.equal(w.updates.size, 0)
+    }
+})
+test('开新列表前先持久记录使用机会，写入失败、用户已激活或开页失败都不能重试开页', async () => {
+  for (const issue of ['activateOnSave', 'failReserve', 'failCreateList'] as const) {
+    const w = worker()
+    await w.start()
+    w.env.replaceUrl = SITE + LIST
+    w.env.discarded = true
+    w.replace(1, 9)
+    await flush()
+    w.env[issue] = true
+    w.env.free = 2
+    await w.send('changed', undefined, 2)
+    assert.equal(w.state.job!.phase, 'PAUSED', issue)
+    assert.equal(w.state.job!.listTab, 9)
+    assert.equal(w.paid(), 0)
+    assert.equal(w.actions.includes('select'), false)
+    const created = issue === 'failCreateList' ? 1 : 0
+    assert.equal(w.actions.filter((x) => x === 'openList').length, created)
+    w.env.tab = 2
+    w.restart()
+    await w.send('autoScan')
+    await w.send('resume')
+    assert.equal(w.actions.filter((x) => x === 'openList').length, created)
+    assert.equal(w.paid(), 0)
+  }
+})
+test('新列表再次卸载或选机后来源才消失，不补开、不命中、不提交', async () => {
+  for (const mode of ['watch', 'once']) {
+    for (const repeat of [false, true]) {
+      const w = worker()
+      await w.send('start', mode === 'watch' ? w.nonPaid(mode) : w.request())
+      if (repeat) {
+        w.env.replaceUrl = SITE + LIST
+        w.env.discarded = true
+        w.replace(1, 9)
+        await flush()
+        w.env.list.complete = false
+      } else w.env.discardAfterSelect = true
+      w.env.free = 2
+      await w.send('changed', undefined, 2)
+      assert.equal(w.state.job!.phase, 'PAUSED')
+      if (repeat) {
+        w.env.list.complete = true
+        w.replace(8, 10)
+        await flush()
+        w.restart()
+        await w.send('autoScan')
+        await w.send('resume')
+        assert.equal(w.state.job!.phase, 'PAUSED')
+      }
+      assert.equal(w.actions.filter((x) => x === 'openList').length, repeat ? 1 : 0)
+      assert.equal(w.actions.includes('reloadList'), false)
+      assert.equal(w.env.notices.includes('发现符合条件的主机'), false)
+      assert.equal(w.paid(), 0)
+    }
+  }
+})
+
+test('最终来源消息尚未回信时冻结，同一时刻中止并暂停，不等 26 秒或重新开页', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  for (const mode of ['once', 'watch']) {
+    const w = worker()
+    await w.send('start', mode === 'watch' ? w.nonPaid(mode) : w.request())
+    w.env.freezeDuringScan = true
+    w.env.free = 2
+    await w.send('changed', undefined, 2)
+    assert.equal(Date.now(), 100000)
+    assert.equal(w.state.job!.phase, 'PAUSED')
+    assert.match(w.state.job!.reason, /休眠/)
+    assert.equal(w.actions.filter((a) => a === 'select').length, 1)
+    assert.equal(w.actions.includes('openList'), false)
+    assert.equal(w.actions.includes('cancel'), true)
+    assert.equal(w.env.notices.includes('发现符合条件的主机'), false)
+    assert.equal(w.paid(), 0)
+    assert.equal(w.updates.size, 0)
+  }
 })

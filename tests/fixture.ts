@@ -158,11 +158,14 @@ export function install(
   html = markup,
   path = '/cloneInstance?id=' + source.id + '&copy_data_disk=1&expand_size=0&ft_sparse='
 ) {
+  // jsdom 的 timeOrigin 来自进程单调时钟，和测试用的 Date 可独立偏移。
+  const navigationAt = Date.now()
   const { window: w } = new JSDOM(html, {
     url: 'https://www.autodl.com' + path,
     pretendToBeVisual: true,
     runScripts: 'outside-only'
   })
+  Object.defineProperty(w.performance, 'timeOrigin', { value: navigationAt, configurable: true })
   Object.defineProperty(w.HTMLElement.prototype, 'innerText', {
     configurable: true,
     get() {

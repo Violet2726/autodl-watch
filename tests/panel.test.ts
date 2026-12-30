@@ -969,11 +969,35 @@ test('面板隐藏时连续监控只接收最新状态，恢复可见时更新�
   }
   assert.equal(id('checks').textContent, '1')
   assert.equal(id('rows').childElementCount, 0)
+  change(
+    { state: { newValue: { ...structuredClone(state), revision: 10, job: { ...job, checks: 8 } } } },
+    'local'
+  )
+  // 晚到的其他状态（例如首次目录更新）同样不能覆盖隐藏时的新轮次。
+  change({ state: { newValue: { logs: [], presets: [], revision: 1 } } }, 'local')
   visibility('visible')
   assert.equal(id('checks').textContent, '101')
   visibility('hidden')
+  change(
+    {
+      state: {
+        newValue: { ...structuredClone(state), revision: ++state.revision, job: { ...job, hosts: [[1]] } }
+      }
+    },
+    'local'
+  )
+  visibility('visible')
+  assert.match(id('notice').textContent!, /记录无法核实/)
+  assert.ok((id('start') as HTMLButtonElement).disabled)
+  emit()
+  assert.ok(id('notice').hidden)
+  visibility('hidden')
+  job.checks++
+  emit()
   job.phase = 'PAUSED'
   emit()
   assert.equal(id('phase').textContent, '已暂停')
   assert.equal(id('start').hidden, false)
+  visibility('visible')
+  assert.equal(id('phase').textContent, '已暂停')
 })

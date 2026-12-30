@@ -82,7 +82,13 @@ assert.equal(manifest.manifest_version, 3)
 assert.deepEqual(manifest.host_permissions, ['https://www.autodl.com/*'])
 assert.deepEqual(manifest.content_scripts[0].matches, manifest.host_permissions)
 assert.equal(manifest.content_scripts[0].run_at, 'document_end')
-assert.deepEqual(manifest.permissions.sort(), ['alarms', 'notifications', 'offscreen', 'sidePanel', 'storage'])
+assert.deepEqual(manifest.permissions.sort(), [
+  'alarms',
+  'notifications',
+  'offscreen',
+  'sidePanel',
+  'storage'
+])
 for (const name of ['panel.html', 'audio.html']) {
   const { window } = new JSDOM(await readFile('dist/' + name, 'utf8'))
   try {
@@ -110,7 +116,7 @@ for (const name of names.filter((n) => n.endsWith('.js'))) {
   new Script(code)
   assert.doesNotMatch(
     code,
-    /127\.0\.0\.1|localhost|testtarget-|pricesRead|bench-armed|measure-armed|candidateTime|traceSend|showState|measureRows|lockTime/,
+    /127\.0\.0\.1|localhost|testtarget-|pricesRead|bench-armed|measure-armed|candidateTime|traceSend|showState|measureRows|lockTime|markContent|executeProbe|observeProbe|readBench|storageSpans|measureStorage|measureApi|comparePeer/,
     '发行版不得含本地测试代码'
   )
   assert.doesNotMatch(
@@ -123,4 +129,6 @@ for (const name of names.filter((n) => n.endsWith('.js'))) {
     assert.doesNotMatch(code, /https?:\/\/(?!www\.autodl\.com)/)
   }
 }
-console.log('已核对 MV3 清单、权限、' + names.length + ' 个文件、品牌、许可、脚本语法及禁用的网络和表单调用。')
+console.log(
+  '已核对 MV3 清单、权限、' + names.length + ' 个文件、品牌、许可、脚本语法及禁用的网络和表单调用。'
+)

@@ -11,7 +11,7 @@ import {
   type InstancePage,
   type Source
 } from '../domain'
-import { money, validModel } from '../filters'
+import { hourly, matches, money, validModel } from '../filters'
 
 // 文档导航起点是保守的本地时限，重复读取、选中或重绘都不能延长它。
 export const documentAt = () => Math.floor(window.performance.timeOrigin)
@@ -19,16 +19,25 @@ export const documentAt = () => Math.floor(window.performance.timeOrigin)
 export const txt = (e: Element) => (e as HTMLElement).innerText.trim()
 export const compact = (e: Element) => txt(e).replace(/\s/g, '')
 const visibility = { checkVisibilityCSS: true }
+const hidden = '[hidden],[inert],[aria-hidden="true"]'
 export function visible(e: Element) {
-  return e.checkVisibility(visibility) && !e.closest('[hidden],[inert],[aria-hidden="true"]')
+  return e.checkVisibility(visibility) && !e.closest(hidden)
+}
+// 仅用于已验证可见的 tr 的直接子元素。无需对每一列重复回溯父级。
+function visibleCell(e: Element) {
+  return e.checkVisibility(visibility) && !e.matches(hidden)
 }
 export const all = (root: ParentNode, selector: string) =>
   Array.from(root.querySelectorAll<HTMLElement>(selector)).filter(visible)
 export function unique<T>(items: T[], what: string) {
-  check(items.length === 1, what + '匹配到 ' + items.length + ' 项，已停止')
+  if (items.length !== 1) throw new Fault('网页', what + '匹配到 ' + items.length + ' 项，已停止')
   return items[0]
 }
-export const one = (root: ParentNode, selector: string, what: string) => unique(all(root, selector), what)
+export function one(root: ParentNode, selector: string, what: string) {
+  const nodes = root.querySelectorAll<HTMLElement>(selector)
+  if (nodes.length === 1 && visible(nodes[0])) return nodes[0]
+  return unique(Array.from(nodes).filter(visible), what)
+}
 export function exact(root: ParentNode, selector: string, name: string) {
   return unique(
     all(root, selector).filter((e) => txt(e) === name),
@@ -103,7 +112,7 @@ export async function account() {
   }
   return lastKey
 }
-function table(root: Element, names: string[], partial = false) {
+function table(root: Element, names: string[]) {
   const heads = all(one(root, 'table.el-table__header', '表头'), 'th').map(compact)
   const positions = names.map((n) =>
     unique(
@@ -113,25 +122,34 @@ function table(root: Element, names: string[], partial = false) {
   )
   const body = one(root, 'table.el-table__body', '数据表')
   check(body.querySelectorAll('tbody').length === 1, '数据表尚未就绪', '加载')
-  const rows = body.querySelectorAll<HTMLElement>('tbody > tr')
+  const rows = body.querySelectorAll<HTMLTableRowElement>('tbody > tr')
   check(rows.length <= 2000, '表格行数超过可核实范围')
-  return Array.from(rows, (row) => {
+  const checked = Array.from(rows, (row) => {
     check(visible(row), '表格含未显示行，请等待页面稳定', '加载')
-    const cells = row.children
-    check(cells.length === heads.length, '表格列数发生变化，请核对官网')
-    const values = positions.map((i) => cells[i] as HTMLElement)
-    if (!partial) check(values.every(visible), '表格可见列发生变化，请核对官网')
-    return { row, cells: values }
+    check(row.children.length === heads.length, '表格列数发生变化，请核对官网')
+    return row
   })
+  function cells(row: HTMLTableRowElement, start = 0) {
+    const children = row.children,
+      values: HTMLElement[] = []
+    for (let i = start; i < positions.length; i++) {
+      const cell = children[positions[i]] as HTMLElement
+      check(visibleCell(cell), '表格可见列发生变化，请核对官网')
+      values.push(cell)
+    }
+    return values
+  }
+  return { rows: checked, positions, cells }
 }
 export function sourceRows() {
-  const rows = table(one(document, '.el-table.instance-table', '实例列表'), [
+  const { rows, cells } = table(one(document, '.el-table.instance-table', '实例列表'), [
     '实例ID/名称',
     '状态',
     '规格详情',
     '操作'
   ])
-  const result = rows.map(({ cells: [info, state, spec, actions] }) => {
+  const result = rows.map((row) => {
+    const [info, state, spec, actions] = cells(row)
     const region = txt(one(info, '.region', '来源地区')).match(/^(.+?)\s*\/\s*([A-Za-z0-9-]+机)$/)
     const lines = txt(info)
       .split(/\n+/)
@@ -350,8 +368,8 @@ export function price(cell: HTMLElement) {
   return match ? money(match[1]) : null
 }
 export function tableMatches(models: string[]) {
-  const rows = table(one(document, '.machine-table', '主机表'), ['算力型号/显存'])
-  return rows.length > 0 && rows.every(({ cells }) => models.includes(txt(cells[0]).split('\n')[0].trim()))
+  const { rows, cells } = table(one(document, '.machine-table', '主机表'), ['算力型号/显存'])
+  return rows.length > 0 && rows.every((row) => models.includes(txt(cells(row)[0]).split('\n')[0].trim()))
 }
 function stockOf(cell: HTMLElement) {
   const qty = /^(\d+)\s*\/\s*(\d+)$/.exec(txt(cell))
@@ -361,9 +379,14 @@ function stockOf(cell: HTMLElement) {
   )
   return { free: Number(qty[1]), total: Number(qty[2]) }
 }
+type HostRead = {
+  target?: string
+  probe?: Pick<Guard, 'plan'> & { diskGB?: number }
+  diagnostics?: boolean
+}
 export function hostRows(
   c: Pick<ClonePage, 'billing' | 'region' | 'models'>,
-  { minFree = 0, target = '' } = {}
+  { probe, target, diagnostics }: HostRead = {}
 ) {
   const root = one(document, '.machine-table', '主机表')
   const columns = [
@@ -376,50 +399,50 @@ export function hostRows(
     '驱动/CUDA',
     '价格(单卡)'
   ]
-  const partial = !!(target || minFree)
-  const rows = table(root, columns, partial)
-  if (
-    minFree &&
-    rows.every(({ cells }) => {
-      check(visible(cells[2]), '库存列不可见', '加载')
-      return stockOf(cells[2]).free < minFree
-    })
-  )
-    return []
-  const at = documentAt()
+  const minFree = probe?.plan.count ?? 0
+  let found = false
+  const { rows, positions, cells } = table(root, columns)
+  const [idColumn, gpuColumn, stockColumn] = positions
+  // 无卡时只查数量。已排除的前缀仍要验证身份，但不再解析库存。
+  const start =
+    minFree && !diagnostics
+      ? rows.findIndex((row) => {
+          const cell = row.children[stockColumn] as HTMLElement
+          check(visibleCell(cell), '库存列不可见', '加载')
+          return stockOf(cell).free >= minFree
+        })
+      : 0
+  if (start === -1) return []
+  const at = documentAt(),
+    now = Date.now()
   const ids = new Set<string>()
   const result: { host: Host; label: HTMLElement }[] = []
   // 局部核价仍遍历全表的主机身份、型号及选中状态，只跳过无关主机的详细规格和价格。
-  if (partial) {
-    const inputs = root.querySelectorAll('tbody input[type=radio]:checked')
-    const labels = root.querySelectorAll('tbody label[role=radio][aria-checked=true]')
-    check(
-      inputs.length <= 1 &&
-        inputs.length === labels.length &&
-        (!inputs.length || labels[0].contains(inputs[0])),
-      '主机选中状态不唯一或尚未同步',
-      '加载'
-    )
+  const inputs = root.querySelectorAll('tbody input[type=radio]:checked')
+  const labels = root.querySelectorAll('tbody label[role=radio][aria-checked=true]')
+  check(
+    inputs.length <= 1 &&
+      inputs.length === labels.length &&
+      (!inputs.length || labels[0].contains(inputs[0])),
+    '主机选中状态不唯一或尚未同步',
+    '加载'
+  )
+  type Basic = {
+    i: number
+    id: string
+    model: string
+    spec: string
+    newline: number
+    quantity: ReturnType<typeof stockOf>
   }
-  for (const { row, cells } of rows) {
-    const [identity, gpu, stock, alloc, cpuModel, disk, versions, cost] = cells
-    if (partial) check(visible(identity) && visible(gpu), '主机编号或型号列不可见', '加载')
-    const id = txt(one(identity, '.machineId', '主机编号'))
-    check(/^[A-Za-z0-9-]+机$/.test(id) && !ids.has(id), '主机编号异常或同一主机编号出现多次')
-    ids.add(id)
-    if (minFree) check(visible(stock), '库存列不可见', '加载')
-    const quantity = minFree ? stockOf(stock) : undefined
-    if ((target && target !== id) || (quantity && quantity.free < minFree)) {
-      check(c.models.includes(txt(gpu).split('\n', 1)[0].trim()), '主机表与当前型号不符', '加载')
-      continue
-    }
-    if (partial) check(cells.every(visible), '表格可见列发生变化，请核对官网')
+  const skipped: Basic[] = []
+  function detail({ i, id, model, spec, newline, quantity }: Basic) {
+    const row = rows[i]
+    const [alloc, cpuModel, disk, versions, cost] = cells(row, 3)
     const label = one(row, 'label[role=radio]', '主机单选框')
     const radio = unique([...label.querySelectorAll<HTMLInputElement>('input[type=radio]')], '主机控件')
-    const [model, ram, ...rest] = txt(gpu)
-      .split(/\n+/)
-      .map((x) => x.trim())
-    check(validModel(model) && ram && rest.length === 0, '主机编号或型号结构变化')
+    const ram = newline < 0 ? '' : spec.slice(newline + 1).trim()
+    check(validModel(model) && ram && !ram.includes('\n'), '主机编号或型号结构变化')
     const vram = /^(\d+(?:\.\d+)?)GB$/.exec(ram)
     const hardware = /^CPU：\s*(\d+)\s*核\s*内存：\s*(\d+)\s*GB$/.exec(txt(alloc))
     const capacity = /^数据盘：\s*(\d+)\s*GB(?:\s*SSD)?\s*可扩容：\s*(\d+)\s*GB$/.exec(txt(disk))
@@ -431,9 +454,9 @@ export function hostRows(
       id,
       gpu: model,
       vram: vram ? Number(vram[1]) : null,
-      ...(quantity ?? stockOf(stock)),
+      ...quantity,
       enabled: enabled(label) && !radio.disabled,
-      selected: radio.checked && label.getAttribute('aria-checked') === 'true',
+      selected: radio.checked,
       region: c.region,
       billing: c.billing,
       cpu: hardware ? Number(hardware[1]) : null,
@@ -443,34 +466,64 @@ export function hostRows(
       expand: capacity ? Number(capacity[2]) : null,
       driver: capabilities?.[1] ?? '',
       cuda: capabilities?.[2] ?? '',
-      cents: price(cost),
+      cents: null,
       at
     }
-    result.push({ host, label })
+    const eligible = probe && matches(host, probe.plan, now, probe.diskGB)
+    if (probe && !eligible && !diagnostics) return
+    host.cents = price(cost)
+    if (eligible && hourly(host, probe.plan.count) !== null) {
+      found = true
+      result.length = 0
+    }
+    if (found || !probe) result.push({ host, label })
+    else if (diagnostics) result[i] = { host, label }
   }
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
+    const identity = row.children[idColumn],
+      gpu = row.children[gpuColumn]
+    const stock = row.children[stockColumn] as HTMLElement
+    check(visibleCell(identity) && visibleCell(gpu), '主机编号或型号列不可见', '加载')
+    const id = txt(one(identity, '.machineId', '主机编号'))
+    check(/^[A-Za-z0-9-]+机$/.test(id) && !ids.has(id), '主机编号异常或同一主机编号出现多次')
+    ids.add(id)
+    const spec = txt(gpu)
+    const newline = spec.indexOf('\n')
+    const model = newline < 0 ? spec : spec.slice(0, newline).trim()
+    if ((probe || target) && !c.models.includes(model)) {
+      // 新文档可能先显示旧筛选的行，交给调用方等同一张表同步。
+      if (diagnostics) return []
+      throw new Fault('加载', '主机表与当前型号不符')
+    }
+    if ((target && target !== id) || i < start) continue
+    if (!minFree || diagnostics || i > start) check(visibleCell(stock), '库存列不可见', '加载')
+    const quantity = stockOf(stock)
+    if (found) continue
+    const basic = { i, id, model, spec, newline, quantity }
+    if (quantity.free >= minFree) detail(basic)
+    else if (diagnostics) skipped.push(basic)
+  }
+  // 同一次同步读表内，只有未命中时才补齐缺货行。不得保留 DOM 引用到下轮。
+  if (!found) for (const basic of skipped) detail(basic)
   return result
 }
-export function readClone(
-  account: string,
-  g?: Guard,
-  options: { minFree?: number; target?: string } = {}
-): ClonePage {
+export function readClone(account: string, g?: Guard, options: HostRead = {}): ClonePage {
   const c = context(account, g)
   check(c.billing === '按量计费', '当前仅支持按量计费，不会自动切换', '费用')
   const hosts = hostRows(c, options).map((x) => x.host)
-  const picked = hosts.filter((x) => x.selected)
-  check(picked.length <= 1, '出现多个已选主机')
   return { ...c, hosts, at: Date.now() }
 }
 export function summary() {
   const details = one(document, '.desc-right', '实例规格')
+  const items = all(details, '.item').map((el) => ({ el, labels: all(el, '.ins-label').map(txt) }))
   const get = (s: string) =>
     txt(
       one(
         unique(
-          all(details, '.item').filter((e) => all(e, '.ins-label').some((l) => txt(l) === s)),
+          items.filter(({ labels }) => labels.includes(s)),
           s
-        ),
+        ).el,
         '.ins-value',
         s + '字段'
       )

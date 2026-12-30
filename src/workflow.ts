@@ -35,7 +35,7 @@ export interface Ports {
   notify(title: string, message: string): Promise<void>
   listSleeping(tab: number): Promise<boolean>
   activeClone(tab: number): Promise<boolean>
-  readJob(): Promise<Job | undefined>
+  readJob(verify: (saved: Job) => boolean): Promise<Job | undefined>
   cancelled(): boolean
 }
 export interface Start {
@@ -160,7 +160,7 @@ export class Workflow {
       '选机文档已更换或时间异常，请重新读取',
       '身份'
     )
-    const expired = received - documentAt > FRESH
+    const expired = received - documentAt >= FRESH
     check(received >= sent, '系统时间发生回拨，请校准后继续', '任务')
     check(received - sent <= FRESH, '读取主机耗时超过 25 秒，未使用本轮数据', '加载')
     check(
@@ -186,8 +186,9 @@ export class Workflow {
       '源实例规格发生变化',
       '身份'
     )
+    if (j.mode === 'once' || j.reopenedList)
+      check(list.complete, '实例列表不完整，请清空筛选并在一页显示全部实例', '身份')
     if (j.mode === 'once') {
-      check(list.complete, '原实例列表不完整，请清空筛选并在一页显示全部实例', '身份')
       const before = new Set(j.baseline)
       // 仅接纳明确无关的变化。等待中若有人创建了同区同型号同卡数的实例，不能再自动下单。
       check(
@@ -203,34 +204,36 @@ export class Workflow {
       )
     }
   }
-  private async verifyList(j: Job, final = false) {
-    const scan = async (capacity = false) => {
+  private async verifyList(j: Job, stage: 'periodic' | 'candidate' | 'final' = 'periodic') {
+    const disk = stage === 'final' && j.plan.copy
+    const scan = async () => {
       const page = await this.io.ask(j.listTab, {
         op: 'scan',
-        diskFor: capacity && j.plan.copy ? j.sourceId : undefined
+        diskFor: disk ? j.sourceId : undefined,
+        freshDisk: disk ? true : undefined
       })
       this.alive(j)
       this.checkSource(j, page)
       return page
     }
-    let list = await scan(final)
-    if (final) {
-      // 命中后才按需刷新完整的后台列表，不能重载用户筛选中的列表。
-      if (list.documentAt && this.io.now() - list.documentAt > FRESH) {
+    let list = await scan()
+    if (stage !== 'periodic') {
+      // 选机前用已读到的列表判断时效。若核价期间跨过期限，页面也会跳过过期浮层。
+      if (list.documentAt && this.io.now() - list.documentAt >= FRESH) {
         check(j.baselineComplete && list.complete, '来源列表已过期，请手动刷新原列表并核对来源', '身份')
         const previous = list.documentKey
         await this.io.reload(j.listTab, true)
         this.alive(j)
-        list = await scan(true)
+        list = await scan()
         check(list.documentKey && list.documentKey !== previous, '原实例列表未完成刷新，请核对后继续', '身份')
       }
       const now = this.io.now()
       check(
-        list.documentAt && list.documentAt <= now + 1000 && now - list.documentAt <= FRESH,
+        list.documentAt && list.documentAt <= now + 1000 && now - list.documentAt < FRESH,
         '无法核实来源页面时间，请刷新原列表后继续',
         '身份'
       )
-      if (j.plan.copy) {
+      if (disk) {
         const source = getSource(list, j.sourceId, j.plan)
         check(
           source.diskGB &&
@@ -241,13 +244,13 @@ export class Workflow {
           '配置'
         )
       }
-      if (j.mode === 'once') j.baseline = list.sources.map((s) => s.id)
+      if (stage === 'final' && j.mode === 'once') j.baseline = list.sources.map((s) => s.id)
     }
     j.sourceCheckedAt = this.io.now()
     return Math.min(j.sourceCheckedAt, list.documentAt ?? 0) + FRESH
   }
 
-  private async submitOnce(j: Job, documentKey: string) {
+  private async submitOnce(j: Job, documentKey: string, sourceUntil: number) {
     const io = this.io,
       h = j.picked
     check(
@@ -255,18 +258,20 @@ export class Workflow {
       '没有可提交的单次任务',
       '任务'
     )
-    const sourceUntil = await this.verifyList(j, true)
     check(await io.activeClone(j.tab), '请先定位至当前选机页', '网页')
     this.alive(j)
     const now = io.now()
     assertAuthorized(j, now)
     check(now < sourceUntil, '来源核实已过期，未发送创建', '身份')
     check(
-      hourly(h, j.plan.count) !== null && !reasons(h, j.plan, now, j.source.diskGB).length,
+      now < h.at + FRESH &&
+        hourly(h, j.plan.count) !== null &&
+        !reasons(h, j.plan, now, j.source.diskGB).length,
       '报价过期或主机不符，请重新核价',
       '费用'
     )
     // 这一笔写入是唯一提交边界。回读不一致、发送中断及未知回执一律只核对。
+    j.errors = 0
     j.attempted = now
     j.phase = 'CONFIRMING'
     j.reason = '已锁定本次提交，正在核对官网确认流程'
@@ -274,20 +279,27 @@ export class Workflow {
       await io.save(j)
     } catch (e) {
       // 仅在未发送指令且能读回原有未提交记录时，才允许回到暂停状态。
-      const prior = await io.readJob().catch(() => undefined)
-      if (prior?.id === j.id && prior.phase === 'VALIDATING' && prior.attempted === undefined) {
+      const prior = await io
+        .readJob(
+          (saved) => saved.id === j.id && saved.phase === 'VALIDATING' && saved.attempted === undefined
+        )
+        .catch(() => undefined)
+      if (prior) {
         delete j.attempted
         throw new Fault('任务', '未能保存提交保护，未发送创建。请检查本地存储后继续')
       }
       throw e
     }
-    const saved = await io.readJob()
-    check(
-      saved?.id === j.id &&
+    const verify = (saved: Job) => {
+      // 按锁定时刻检查授权和存档，成功之后再按实际派发时刻检查时限。
+      assertAuthorized(saved, now)
+      return (
+        saved.id === j.id &&
         saved.phase === 'CONFIRMING' &&
         saved.attempted === now &&
         saved.tab === j.tab &&
         saved.listTab === j.listTab &&
+        saved.reopenedList === j.reopenedList &&
         saved.source.diskGB === j.source.diskGB &&
         saved.source.machine === j.source.machine &&
         saved.source.gpu === j.source.gpu &&
@@ -297,28 +309,25 @@ export class Workflow {
         saved.until === j.until &&
         saved.authorization?.scope === j.authorization?.scope &&
         sameList(saved.baseline, j.baseline) &&
-        saved.picked?.selected &&
+        saved.picked?.selected === true &&
         saved.picked.at === h.at &&
         saved.picked.free === h.free &&
-        sameOffer(saved.picked, h),
-      '无法核实本次提交记录',
-      '任务'
-    )
+        sameOffer(saved.picked, h)
+      )
+    }
+    const saved = await io.readJob(verify)
+    check(saved, '无法核实本次提交记录', '任务')
     // 仅本次尚未调用 confirmOnce 的执行栈能证明未发送。重启后不得走此分支。
-    if (
-      io.cancelled() ||
-      io.now() >= Math.min(j.until, sourceUntil) ||
-      reasons(h, j.plan, io.now(), j.source.diskGB).length
-    ) {
+    const dispatch = io.now()
+    if (io.cancelled() || dispatch < now || dispatch >= Math.min(j.until, sourceUntil, h.at + FRESH)) {
       delete j.attempted
       delete j.picked
-      j.phase = io.now() >= j.until ? 'STOPPED' : 'PAUSED'
+      j.phase = dispatch >= j.until ? 'STOPPED' : 'PAUSED'
       j.reason = io.cancelled() ? '已在发送创建前取消，未下单' : '时限或报价已失效，未发送创建，请重新核对'
       await io.save(j, '警告')
       return
     }
     this.alive(j)
-    assertAuthorized(saved, io.now())
     const submitted = verifyPage(
       await io.ask(j.tab, {
         op: 'confirmOnce',
@@ -480,7 +489,7 @@ export class Workflow {
     }
     if (why === 'change') {
       const page = await this.inventory(j, { ...g, op: 'inspect', diskGB: j.source.diskGB })
-      if (page.expired || page.received - j.last > FRESH) return
+      if (page.expired || page.received - j.last >= FRESH) return
       return page
     }
     let replaced: string | undefined
@@ -492,12 +501,12 @@ export class Workflow {
       this.alive(j)
       await io.ask(j.tab, { ...g, op: 'enter' })
       await io.waitTab(j.tab, 'clone')
-    } else if (initial?.documentAt && io.now() - initial.documentAt > FRESH) {
+    } else if (initial?.documentAt && io.now() - initial.documentAt >= FRESH) {
       replaced = initial.documentKey
     } else if (checking) {
       const live = await this.inventory(j, { ...g, op: 'reloadCheck', diskGB: j.source.diskGB })
       check(!routine || live.configured, '网页筛选条件已变化，请恢复原条件后继续', '配置')
-      const stale = live.expired || (j.last > 0 && live.received - j.last > FRESH)
+      const stale = live.expired || (j.last > 0 && live.received - j.last >= FRESH)
       if (routine && !stale && live.hosts.some((h) => quotable(h, j.plan, live.received, j.source.diskGB)))
         return live
       // 单轮没有定时刷新，但用户明确继续时必须替换过期文档。持续任务遵守已有期限。
@@ -578,7 +587,7 @@ export class Workflow {
       // 提交锁只需要本单的证据，不把其他主机反复写入锁和回执。
       if (j.mode === 'once') j.hosts = [first]
       await this.phase(j, 'VALIDATING', '匹配到 ' + first.id + '，正在核对来源、主机和费用')
-      await this.verifyList(j)
+      await this.verifyList(j, 'candidate')
       this.alive(j)
       const final = await this.inventory(j, {
         ...g,
@@ -596,18 +605,37 @@ export class Workflow {
         '库存'
       )
       check(hourly(h, j.plan.count) !== null, '未核实单卡价及整机报价，请在官网核对', '费用')
-      j.hosts = j.mode === 'once' ? [h] : final.hosts
       j.picked = { ...h, at: first.at }
-      j.errors = 0
-      j.next = 0
+      const sourceUntil = await this.verifyList(j, 'final')
       if (j.mode === 'once') {
-        await this.submitOnce(j, page.documentKey)
+        // 创建指令在原文档复核选中行与费用。此处不再另发只读请求。
+        j.hosts = [h]
+        await this.submitOnce(j, page.documentKey, sourceUntil)
         return
       }
-      // 提醒与模拟也必须基于最终的源盘证据。不能仅凭启动时的容量宣告命中。
-      if (j.plan.copy) await this.verifyList(j, true)
-      this.alive(j)
-      check(quotable(j.picked, j.plan, io.now(), j.source.diskGB), '来源复核期间报价已过期', '库存')
+      // 两个页面无法原子读取。来源核实之后，以原文档最后一次只读核价为准，不再点选。
+      const checked = await this.inventory(j, {
+        ...g,
+        op: 'recheck',
+        documentKey: page.documentKey,
+        expected: j.picked
+      })
+      const current = checked.hosts.find((x) => x.selected)
+      const at = io.now()
+      check(at < sourceUntil, '来源核实已过期，请重新核实', '身份')
+      check(
+        at < first.at + FRESH &&
+          !checked.expired &&
+          current &&
+          sameMachine(h, current) &&
+          quotable(current, j.plan, at, j.source.diskGB) &&
+          quotable(j.picked, j.plan, at, j.source.diskGB),
+        '来源复核期间库存、配置或报价已变化',
+        '库存'
+      )
+      j.hosts = checked.hosts
+      j.picked = { ...current, at: first.at }
+      j.errors = 0
       await this.phase(
         j,
         'READY',
@@ -616,13 +644,13 @@ export class Workflow {
       if (continuous(j))
         await this.notify(
           '发现符合条件的主机',
-          h.id +
+          current.id +
             ' · ' +
-            h.gpu +
+            current.gpu +
             ' × ' +
             j.plan.count +
             ' · ' +
-            formatMoney(hourly(h, j.plan.count)) +
+            formatMoney(hourly(current, j.plan.count)) +
             '/时，最终由你核价创建'
         )
     } catch (error) {

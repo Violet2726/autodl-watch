@@ -68,79 +68,68 @@ function rows<T extends { id: string }>(v: unknown, isRow: (r: unknown) => r is 
     Array.isArray(v) && v.length <= 2000 && v.every(isRow) && new Set(v.map((x) => x.id)).size === v.length
   )
 }
-// 批量传输和保存监控快照时只写值，单行交易证据保留具名字段。
-// 每行保留原时间、地区和计费信息；解码后仍走同一套完整类型和跨字段检查。
-export function batch<T extends { hosts: Host[] }>(value: T) {
-  if (value.hosts.length < 2) return value
-  return {
-    ...value,
-    hosts: value.hosts.map((h) => [
-      h.id,
-      h.gpu,
-      h.vram,
-      h.free,
-      h.total,
-      h.enabled,
-      h.selected,
-      h.region,
-      h.billing,
-      h.cpu,
-      h.memory,
-      h.cpuModel,
-      h.disk,
-      h.expand,
-      h.driver,
-      h.cuda,
-      h.cents,
-      h.at
-    ])
-  }
+// 网页回复保留每行的完整证据。单行及订单锁使用具名字段。
+function tuple(h: Host) {
+  return [
+    h.id,
+    h.gpu,
+    h.vram,
+    h.free,
+    h.total,
+    h.enabled,
+    h.selected,
+    h.region,
+    h.billing,
+    h.cpu,
+    h.memory,
+    h.cpuModel,
+    h.disk,
+    h.expand,
+    h.driver,
+    h.cuda,
+    h.cents,
+    h.at
+  ]
 }
-function hostList(value: unknown): value is Host[] {
+export function batch<T extends { hosts: Host[] }>(value: T) {
+  return value.hosts.length < 2 ? value : { ...value, hosts: value.hosts.map(tuple) }
+}
+
+// 保存前已通过 savedState 验证整表与任务的地区、计费方式相同。
+// 只给多行诊断使用单个 JSON 值，避免浏览器存储逐个转换成千上万个字段。
+const regionIndex = 7
+export function jobSnapshot(j: Job) {
+  if (j.hosts.length < 2 || j.attempted !== undefined) return j
+  const rows = j.hosts.map(tuple)
+  for (const row of rows) row.splice(regionIndex, 2)
+  return { ...j, hosts: JSON.stringify([j.plan.region, j.plan.billing, rows]) }
+}
+function hostList(value: unknown, shared?: Pick<Host, 'region' | 'billing'>): value is Host[] {
   if (!Array.isArray(value) || value.length > 2000) return false
-  if (Array.isArray(value[0])) {
+  if (shared || Array.isArray(value[0])) {
     for (let i = 0; i < value.length; i++) {
       const row: unknown = value[i]
-      if (!Array.isArray(row) || row.length !== 18) return false
-      const [
-        id,
-        gpu,
-        vram,
-        free,
-        total,
-        enabled,
-        selected,
-        region,
-        billing,
-        cpu,
-        memory,
-        cpuModel,
-        disk,
-        expand,
-        driver,
-        cuda,
-        cents,
-        at
-      ] = row
+      if (!Array.isArray(row) || row.length !== (shared ? 16 : 18)) return false
+      let field = 0
       value[i] = {
-        id,
-        gpu,
-        vram,
-        free,
-        total,
-        enabled,
-        selected,
-        region,
-        billing,
-        cpu,
-        memory,
-        cpuModel,
-        disk,
-        expand,
-        driver,
-        cuda,
-        cents,
-        at
+        id: row[field++],
+        gpu: row[field++],
+        vram: row[field++],
+        free: row[field++],
+        total: row[field++],
+        enabled: row[field++],
+        selected: row[field++],
+        region: shared ? shared.region : row[field++],
+        billing: shared ? shared.billing : row[field++],
+        cpu: row[field++],
+        memory: row[field++],
+        cpuModel: row[field++],
+        disk: row[field++],
+        expand: row[field++],
+        driver: row[field++],
+        cuda: row[field++],
+        cents: row[field++],
+        at: row[field]
       } satisfies Host
     }
   }
@@ -189,6 +178,15 @@ export function page(v: unknown): v is Page {
 function jobFields(v: unknown): v is Job {
   if (!object(v) || !int(v.started, 1) || !int(v.until, v.started + 1) || !Array.isArray(v.baseline))
     return false
+  let shared: Pick<Host, 'region' | 'billing'> | undefined
+  if (typeof v.hosts === 'string') {
+    const group: unknown = JSON.parse(v.hosts)
+    if (v.attempted !== undefined || !Array.isArray(group) || group.length !== 3) return false
+    const [region, billing, rows] = group
+    if (!Array.isArray(rows) || rows.length < 2 || rows.length > 2000) return false
+    shared = { region, billing }
+    v.hosts = rows
+  }
   const a = v.authorization,
     result = v.result
   const fields = {
@@ -201,6 +199,7 @@ function jobFields(v: unknown): v is Job {
     plan: !!validate(v.plan),
     tab: int(v.tab, -1),
     listTab: int(v.listTab, -1),
+    reopenedList: v.reopenedList === undefined || (v.reopenedList === true && v.baselineComplete === true),
     started: int(v.started, 1),
     until: int(v.until, v.started + 1),
     ended: v.ended === undefined || int(v.ended, 1),
@@ -218,7 +217,7 @@ function jobFields(v: unknown): v is Job {
       v.baseline.every(id) &&
       new Set(v.baseline).size === v.baseline.length,
     baselineComplete: typeof v.baselineComplete === 'boolean',
-    hosts: hostList(v.hosts),
+    hosts: hostList(v.hosts, shared),
     picked: v.picked === undefined || host(v.picked),
     attempted: v.attempted === undefined || int(v.attempted, v.started, v.until - 1),
     result:
@@ -359,6 +358,7 @@ export function command(v: unknown): asserts v is Command {
   if (v.op === 'scan') {
     check(
       (v.diskFor === undefined || id(v.diskFor)) &&
+        (v.freshDisk === undefined || (v.freshDisk === true && id(v.diskFor))) &&
         (v.contextOnly === undefined || (v.contextOnly === true && v.diskFor === undefined)),
       error
     )
@@ -376,6 +376,7 @@ export function command(v: unknown): asserts v is Command {
     nonempty(v.documentKey, 64) &&
       host(v.expected) &&
       ((v.op === 'select' && (v.taskId === undefined || nonempty(v.taskId))) ||
+        (v.op === 'recheck' && v.taskId === undefined && v.expected.selected) ||
         (v.op === 'confirmOnce' &&
           int(v.sourceUntil, 1) &&
           nonempty(v.taskId) &&

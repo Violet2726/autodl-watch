@@ -100,7 +100,7 @@ chrome.runtime.onMessage.addListener(
         // 仅同一文档中紧接本次选机的提交有效。刷新、取消、其他指令都使凭据失效。
         const last = prepared
         expireSelection()
-        if ((request.op === 'select' || request.op === 'confirmOnce') && request.documentKey !== documentKey)
+        if ('documentKey' in request && request.documentKey !== documentKey)
           throw new Fault('身份', '选机文档已更换，请重新检查库存')
         if (
           request.op === 'confirmOnce' &&

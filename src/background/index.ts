@@ -33,13 +33,13 @@ import {
 } from './browser'
 import { notify } from './notify'
 import { addCatalog, pagePath } from '../catalog'
-import { batch, catalog, object, savedState, startRequest } from '../protocol'
+import { batch, catalog, jobSnapshot, object, savedState, startRequest } from '../protocol'
 
 const WAKE = 'watch-next',
   WATCHDOG = 'watch-guard'
 let wakeTimer: ReturnType<typeof setTimeout> | undefined
-let listenerKey = '',
-  badgeText: string | undefined
+let listener: { key: string; tab: number } | undefined
+let badgeText: string | undefined
 let epoch = 0,
   current = -1,
   working: Job | undefined
@@ -93,12 +93,17 @@ function log(s: State, message: string, kind: Issue = '任务', level: Entry['le
   s.logs.length = Math.min(300, s.logs.length)
 }
 async function observe(j: Job) {
-  if (j.tab < 0 || (!listenerKey && !listening(j))) return
-  listenerKey = listening(j) ? crypto.randomUUID() : ''
-  const cmd = listenerKey
+  if (j.tab < 0) {
+    listener = undefined
+    return
+  }
+  const enabled = listening(j)
+  if (!listener && !enabled) return
+  listener = enabled ? { key: crypto.randomUUID(), tab: j.tab } : undefined
+  const cmd = listener
     ? {
         op: 'listen',
-        key: listenerKey,
+        key: listener.key,
         job: j.id,
         turn: j.checks,
         diskGB: j.source.diskGB,
@@ -118,13 +123,15 @@ async function observe(j: Job) {
 async function schedule(j?: Job) {
   clearTimeout(wakeTimer)
   wakeTimer = undefined
-  if (j?.phase === 'CONFIRMING') {
-    // 即使写回回执持续失败，也让后续唤醒有机会从已落盘的锁进入核对。
+  if (j?.phase === 'VALIDATING' && j.mode === 'once') {
+    // 先安排提交中断后的核对。允许派发的主机证据最多还剩 25 秒。
+    // 必须在选机前成功，写锁和回读之间不再排入其他浏览器操作。
     await chrome.alarms.create(WAKE, { when: Date.now() + 30000 })
     return
   }
   if (!j || !busy(j)) {
-    await Promise.allSettled([chrome.alarms.clear(WAKE), chrome.alarms.clear(WATCHDOG)])
+    // 本扩展只有当前任务的到期和恢复闹钟。
+    await chrome.alarms.clearAll().catch(() => {})
     return
   }
   const next = Math.min(j.until, j.next || Date.now() + 90000)
@@ -142,10 +149,11 @@ async function schedule(j?: Job) {
     )
     wakeTimer = timer
   }
-  const [scheduled, watchdog] = await Promise.all([chrome.alarms.get(WAKE), chrome.alarms.get(WATCHDOG)])
+  const alarms = await chrome.alarms.getAll()
+  const scheduled = alarms.find((a) => a.name === WAKE)
   const when = Math.max(next, Date.now() + 30000)
   if (!scheduled || scheduled.scheduledTime > when + 500) await chrome.alarms.create(WAKE, { when })
-  if (!watchdog) await chrome.alarms.create(WATCHDOG, { periodInMinutes: 2 })
+  if (!alarms.some((a) => a.name === WATCHDOG)) await chrome.alarms.create(WATCHDOG, { periodInMinutes: 2 })
 }
 
 async function store(s: State, change?: 'job' | 'settings') {
@@ -155,7 +163,12 @@ async function store(s: State, change?: 'job' | 'settings') {
   if (change) s.revision++
   savedState(s)
   try {
-    const state = j && listening(j) ? { ...s, job: batch(j) } : s
+    // 多行绑定和监控诊断按批写入，订单锁保留具名字段。
+    const state = {
+      ...s,
+      ...(j && { job: jobSnapshot(j) }),
+      ...(s.bind?.page.kind === 'clone' && { bind: { ...s.bind, page: batch(s.bind.page) } })
+    }
     await chrome.storage.local.set({ state })
     lastRevision = s.revision
   } catch {
@@ -163,7 +176,8 @@ async function store(s: State, change?: 'job' | 'settings') {
     if (change === 'job' && j && !busy(j) && !unresolved(j)) await suspendRecovery()
     throw new Fault('任务', '本地状态未保存，请检查扩展存储并核对官网订单')
   }
-  if (change !== 'job') return
+  // 锁的状态已由存储事件通知面板。交易仍在执行，直到回执或核对时再更新徽标。
+  if (change !== 'job' || j?.phase === 'CONFIRMING') return
   const text = busy(j)
     ? 'ON'
     : locked(j) || s.pendingOrder
@@ -184,6 +198,28 @@ function ports(s: State, token: number, previousDocument?: string, documentId?: 
   working = s.job && !editable(s.job) ? s.job : undefined
   const cancelled = () => token !== epoch || (!!working && stopping.has(working.id))
   let unreadable = false
+  async function replaceList(previous: chrome.tabs.Tab) {
+    // Edge 卸载后原标签可能继续冻结，甚至在两次来源复核之间失去响应。
+    // 用一次新的后台加载替代原地重载。先记录本任务已使用机会，避免中断后重复开页。
+    const j = s.job!
+    check(!cancelled(), '操作已取消', '任务')
+    j.reopenedList = true
+    await store(s)
+    const { tab, path } = await tabInfo(j.listTab, true)
+    check(
+      path === LIST &&
+        tab.url === previous.url &&
+        tab.windowId === previous.windowId &&
+        tab.discarded &&
+        sleepingList(tab),
+      '原实例列表状态已变化，请核对后继续'
+    )
+    const id = await openList(false, cancelled, tab.windowId)
+    check(id !== j.tab && id !== j.listTab, '无法确认新实例列表', '身份')
+    current = j.listTab = id
+    log(s, '原实例列表被浏览器卸载，已在同一窗口补开后台列表，正在核对来源', '网页')
+    return id
+  }
   return {
     now: Date.now,
     openList: (active) => openList(active, cancelled),
@@ -201,15 +237,22 @@ function ports(s: State, token: number, previousDocument?: string, documentId?: 
       const { path, tab } = await tabInfo(id, true)
       return path === LIST && sleepingList(tab)
     },
-    async activeClone(id) {
-      const { path, tab } = await tabInfo(id)
-      return path === CLONE && (await foreground(tab))
-    },
-    async readJob() {
-      // 读回失效时不得用本轮内存副本覆盖存储。交给独立恢复流程核对。
+    activeClone: async (id) => !!(await foreground(id)),
+    async readJob(verify) {
+      // 即使存档格式合法，只有与本次提交相符的盘上记录才能交还写入权。
       unreadable = true
       const saved = await load()
-      check(saved.job?.id === s.job?.id, '提交记录已变化，请核对官网', '任务')
+      try {
+        check(
+          saved.job && saved.revision <= s.revision && verify(saved.job),
+          '提交记录已变化，请核对官网',
+          '任务'
+        )
+      } catch (error) {
+        // 网页唤醒的任务没有面板命令的异常收尾，也要立即处理可信的盘上锁。
+        await recoverOrder(saved)
+        throw error
+      }
       unreadable = false
       return saved.job
     },
@@ -218,10 +261,17 @@ function ports(s: State, token: number, previousDocument?: string, documentId?: 
       current = tab
       try {
         const doc = tab === s.job?.tab ? (documentId ?? previousDocument) : undefined
-        // 只唤醒已核实且完整的原列表。单轮任务和持续任务都可能从暂停恢复。
+        // 选机后或本任务已补开过列表时，不再自动换页。
         const j = s.job
-        const sourceList = !!j && busy(j) && j.baselineComplete && tab === j.listTab && c.op === 'scan'
-        const page = await ask(tab, c, doc, cancelled, sourceList)
+        const canRestore =
+          j &&
+          busy(j) &&
+          j.baselineComplete &&
+          !j.picked &&
+          !j.reopenedList &&
+          tab === j.listTab &&
+          c.op === 'scan'
+        const page = await ask(tab, c, doc, cancelled, canRestore ? replaceList : undefined)
         // 图片等资源加载期间可恢复筛选，整页完成之前不允许下一次刷新或提交。
         if (c.op === 'configure' && page.kind === 'clone' && page.loading) {
           await waitTab(tab, 'clone', cancelled)
@@ -633,7 +683,8 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
       reply(true)
       return
     }
-    if (m.op === 'catalog' && working?.tab === tab && busy(working)) {
+    // 受控页的目录会在任务结束后同步，无需为这个提示重新取出整张监控表。
+    if (m.op === 'catalog' && (listener?.tab === tab || (working?.tab === tab && busy(working)))) {
       reply(true)
       return
     }
@@ -641,19 +692,19 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
     if (!signal && m.op !== 'loaded' && m.op !== 'catalog') return
     if (
       signal &&
-      ((listenerKey && m.key !== listenerKey) ||
+      ((listener && (m.key !== listener.key || listener.tab !== tab)) ||
         !Number.isSafeInteger(m.turn) ||
         typeof m.job !== 'string' ||
         (m.op === 'due' && !Number.isSafeInteger(m.due)))
     )
       return
     const token = epoch,
-      keyAtLoad = listenerKey
+      listenerAtLoad = listener
     void queue(async () => {
       if (
         token !== epoch ||
-        (signal && m.key !== listenerKey) ||
-        (m.op === 'loaded' && keyAtLoad !== listenerKey)
+        (signal && m.key !== listener?.key) ||
+        (m.op === 'loaded' && listenerAtLoad !== listener)
       )
         return
       const s = await load(),
@@ -675,11 +726,11 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
         // 用户手动刷新后，站点会还原源型号。仅对刚加载的顶层文档重新配置。
         return new Workflow(ports(s, token, undefined, sender.documentId)).cycle(j, 'page')
       }
-      if (!signal || !listenerKey || m.key !== listenerKey || m.job !== j.id || m.turn !== j.checks) return
+      if (!signal || !listener || m.key !== listener.key || m.job !== j.id || m.turn !== j.checks) return
       const due = Math.min(j.until, j.next)
       if (m.op === 'due' && (m.due !== due || Date.now() < due)) return
       // 两种信号都在网页自行断开后发出。消费本轮标识，无需再向网页发取消监听。
-      listenerKey = ''
+      listener = undefined
       return new Workflow(ports(s, token, sender.documentId)).cycle(j, m.op === 'due' ? 'alarm' : 'change')
     }).then(
       () => reply(true),

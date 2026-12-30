@@ -123,11 +123,12 @@ export interface Guard {
   until: number
 }
 export type Command =
-  | { op: 'scan'; diskFor?: string; contextOnly?: true }
+  | { op: 'scan'; diskFor?: string; contextOnly?: true; freshDisk?: true }
   | { op: 'scanReady' }
   | ({ op: 'enter' } & Guard)
   | ({ op: 'configure'; diskGB?: number } & Guard)
   | ({ op: 'inspect' | 'reloadCheck'; diskGB?: number } & Guard)
+  | ({ op: 'recheck'; expected: Host; documentKey: string } & Guard)
   | ({ op: 'select'; expected: Host; taskId?: string; documentKey: string } & Guard)
   | ({
       op: 'confirmOnce'
@@ -159,6 +160,7 @@ export interface Job extends Guard {
   mode: Mode
   phase: Phase
   listTab: number
+  reopenedList?: true
   tab: number
   source: Source
   baseline: string[]
