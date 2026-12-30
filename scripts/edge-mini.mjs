@@ -136,6 +136,12 @@ async function exercise(profile) {
     await wait(tree,'重建悬浮窗')
     assert.equal((await rect('card')).width,folded.width)
     await viewport(260,425)
+    // Edge 可在 resize 回调重新定位小窗前返回旧坐标。等展开键进入新视口，只点一次。
+    await wait(async()=>{
+      const {x,y}=await rect('fold')
+      return page.read('innerWidth===260 && innerHeight===425 && document.elementFromPoint(' +
+        x + ',' + y + ')===document.querySelector("html > div")')
+    },'窄屏展开按钮就位')
     await click('fold')
     await wait(async()=> (await stored())?.folded===false,'展开')
     const small=await rect('card')
