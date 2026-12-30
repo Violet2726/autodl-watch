@@ -1,6 +1,7 @@
 // 仅用于发行验收和性能实验。浏览器实例、用户目录和回环站点均为本次测试独占。
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
 import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -8,8 +9,9 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import assert from 'node:assert/strict'
 
-function launchPanel() {
-  chrome.runtime.onInstalled.addListener(() => {
+function launchPanel(checkUpdates) {
+  chrome.runtime.onInstalled.addListener(async () => {
+    if (!checkUpdates) await chrome.storage.local.set({ updates: { auto: false } })
     void chrome.tabs.create({ url: chrome.runtime.getURL('panel.html'), active: true })
   })
 }
@@ -107,7 +109,7 @@ function monitorPanel(site, mode, count) {
   }
 }
 
-export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [] }) {
+export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [], checkUpdates = false }) {
   const edge = ['ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA']
     .map((k) => join(process.env[k] ?? '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'))
     .find(existsSync)
@@ -217,7 +219,7 @@ export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [] }
     }
     write('manifest.json', JSON.stringify(manifest))
     // 未完成的图片会让 Edge 整场持续加载。改用安装事件开页，完成时才向回环站点交付结果。
-    write('worker.js', read('worker.js') + '\n;(' + launchPanel + ')();')
+    write('worker.js', read('worker.js') + '\n;(' + launchPanel + ')(' + checkUpdates + ');')
     const child = spawn(
       edge,
       [
@@ -271,5 +273,85 @@ export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [] }
     assert.equal(resolve(root, '..'), resolve(tmpdir()))
     assert.ok(root.startsWith(join(tmpdir(), 'watch-trial-')))
     await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 })
+  }
+}
+
+// 只连接当前测试进程新建的回环调试端口。
+export async function wait(fn, label, ms = 12000) {
+  const end = performance.now() + ms
+  do {
+    const value = await fn()
+    if (value) return value
+    await delay(60)
+  } while (performance.now() < end)
+  throw Error('等待失败：' + label)
+}
+export async function connect(target, port, online = true) {
+  assert.ok(target.webSocketDebuggerUrl.startsWith('ws://127.0.0.1:' + port + '/devtools/page/'))
+  const socket = new WebSocket(target.webSocketDebuggerUrl)
+  await once(socket, 'open')
+  let id = 0,
+    confirmed = false,
+    permitReload = false,
+    prompts = 0
+  function send(method, params = {}) {
+    const n = ++id
+    return new Promise((resolve, reject) => {
+      const receive = ({ data }) => {
+        const msg = JSON.parse(data)
+        if (msg.id !== n) return
+        clearTimeout(timer)
+        socket.removeEventListener('message', receive)
+        if (msg.error) reject(Error(method + ' ' + msg.error.message))
+        else resolve(msg.result)
+      }
+      const timer = setTimeout(() => {
+        socket.removeEventListener('message', receive)
+        reject(Error(method + ' timed out'))
+      }, 6000)
+      socket.addEventListener('message', receive)
+      socket.send(JSON.stringify({ id: n, method, params }))
+    })
+  }
+  socket.addEventListener('message', ({ data }) => {
+    const e = JSON.parse(data)
+    if (e.method !== 'Page.javascriptDialogOpening') return
+    const recognized =
+      !online &&
+      e.params.type === 'confirm' &&
+      e.params.message.startsWith('确认已将新版文件完整覆盖到原扩展目录')
+    if (recognized) prompts++
+    confirmed = recognized && permitReload
+    socket.send(
+      JSON.stringify({ id: ++id, method: 'Page.handleJavaScriptDialog', params: { accept: confirmed } })
+    )
+  })
+  await send('Page.enable')
+  const read = async (expression) => {
+    const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })
+    if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? '页面执行失败')
+    return r.result.value
+  }
+  async function click(name) {
+    const point = await read(
+      '(()=>{const e=document.getElementById(' +
+        JSON.stringify(name) +
+        ");if(!e||e.disabled||!e.offsetWidth)return;e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;return e.contains(document.elementFromPoint(x,y))?{x,y}:null})()"
+    )
+    assert.ok(point, '按钮不可用：' + name)
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await send('Input.dispatchMouseEvent', { type, button: 'left', clickCount: 1, ...point })
+    }
+  }
+  return {
+    send,
+    read,
+    click,
+    confirmed: () => confirmed,
+    prompts: () => prompts,
+    allowReload: () => {
+      permitReload = true
+    },
+    close: () => socket.close()
   }
 }

@@ -1,12 +1,13 @@
-import { CLONE, Fault, type Command, type Reply } from '../domain'
+import { CLONE, Fault, type Command, type Reply, type MiniView } from '../domain'
 import { FRESH, sameOffer } from '../filters'
 import { scope } from '../authorization'
 import { batch, command, object } from '../protocol'
 import { execute } from './actions'
 import { observeInventory } from './watch'
-import { onTakeover } from './confirmation'
+import { observeOrderNotice, onTakeover } from './confirmation'
 import { observeCatalog } from './catalog'
-import { documentAt } from './dom'
+import { documentAt, inventoryAt } from './dom'
+import { markSelecting, showMini } from './mini'
 
 let running: AbortController | undefined
 const documentKey = crypto.randomUUID()
@@ -51,6 +52,15 @@ chrome.runtime.onMessage.addListener(
     send: (r: Reply | boolean | { ok: true; page: ReturnType<typeof batch> }) => void
   ) => {
     if (sender.id !== chrome.runtime.id || sender.tab || !object(msg) || msg.channel !== 'watch-page') return
+    if (msg.op === 'mini') {
+      try {
+        if (msg.mini && (location.pathname !== CLONE ||
+            new URL(location.href).searchParams.get('id') !== msg.sourceId)) return send(false)
+        showMini(msg.mini as MiniView | undefined)
+        send(true)
+      } catch { send(false) }
+      return
+    }
     if (msg.op === 'cancel') {
       cancel()
       send(true)
@@ -80,6 +90,10 @@ chrome.runtime.onMessage.addListener(
           due,
           run: () => post({ op: 'due', job, turn, due, key })
         })
+      }
+      if (msg.mini) {
+        const same = location.pathname === CLONE && new URL(location.href).searchParams.get('id') === msg.sourceId
+        try { showMini(same ? msg.mini as MiniView : undefined) } catch { /* 不影响库存监听。 */ }
       }
       send(msg.op === 'unlisten' || !!disconnect)
       return
@@ -113,14 +127,21 @@ chrome.runtime.onMessage.addListener(
             last.request.expected.at !== request.expected.at)
         )
           throw new Fault('任务', '本次选机已失效或被接管，请核对官网')
+        if (request.op === 'select' || request.op === 'confirmOnce') markSelecting(request.op === 'confirmOnce')
         const page = await execute(request, controller.signal)
         if (controller.signal.aborted) throw new Fault('任务', '网页操作已取消')
         if (request.op === 'select' && request.taskId && page.kind === 'clone') {
           const selected = page.hosts.find((h) => h.selected)
           if (selected) remember({ ...request, expected: { ...selected, at: request.expected.at } })
         }
+        if (request.op === 'confirmOnce')
+          observeOrderNotice((kind) => post({ op: 'orderNotice', job: request.taskId, kind }))
         page.documentKey = documentKey
         page.documentAt = documentAt()
+        if (page.kind === 'clone') {
+          const at = inventoryAt()
+          if (page.refreshed || at !== page.documentAt) page.inventoryAt = at
+        }
         send({ ok: true, page: page.kind === 'clone' ? batch(page) : page })
       } catch (error) {
         const e = error instanceof Fault ? error : new Fault('网页', '网页结构异常，请检查后重试')
@@ -141,6 +162,7 @@ function attach() {
     'pagehide',
     () => {
       stop()
+      showMini()
       cancel()
     },
     { once: true }

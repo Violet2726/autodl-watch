@@ -19,6 +19,9 @@ import {
   compact,
   context,
   documentAt,
+  inventoryAt,
+  loadingSelector,
+  markInventory,
   enabled,
   exact,
   gpuLabelsReady,
@@ -287,7 +290,7 @@ async function settled(signal: AbortSignal, quiet: number | (() => number) = 650
   const scope = one(document, '.select-server', '选机区')
   await until(
     () =>
-      !all(scope, '.el-loading-mask,[aria-busy=true]').length &&
+      !all(scope, loadingSelector).length &&
       all(scope, '.machine-table table.el-table__body').length === 1,
     signal,
     10000,
@@ -385,6 +388,119 @@ async function configure(g: Extract<Command, { op: 'configure' }>, signal: Abort
     }
   }
 }
+// 只识别官网 GPU 数量旁的独立按钮。存在疑似控件但结构异常时，不能改用整页刷新绕过。
+function inventoryButton() {
+  const items = document.querySelectorAll<HTMLElement>('.create-wrap .select-server .refresh-inventory')
+  if (!items.length) return
+  const button = unique([...items], '刷新库存')
+  const group = button.parentElement
+  check(
+    group?.matches('.filter-item') &&
+      txt(one(group, ':scope > .filter-label', '库存刷新所属栏')) === 'GPU数量:' &&
+      button.matches('button[type=button]') &&
+      !button.closest('form,a') &&
+      visible(button) &&
+      txt(button) === '刷新库存',
+    '无法唯一核实官网刷新库存按钮，已停止操作'
+  )
+  return button
+}
+
+type Reload = Extract<Command, { op: 'reloadCheck' }>
+
+async function refreshInventory(g: Reload, button: HTMLElement, signal: AbortSignal) {
+  const table = one(document, '.create-wrap .select-server .machine-table', '主机表')
+  const owner = accountLabel(),
+    url = location.href
+  const verify = () => {
+    check(
+      button.isConnected && table.isConnected && location.href === url && accountLabel() === owner,
+      '刷新库存期间选机页或账号发生变化',
+      '身份'
+    )
+    check(Date.now() < g.until, '已超过操作时限', '任务')
+  }
+  // 冷却不阻塞库存变化。出现可选候选时直接交还后台，避免刷新掉刚出现的卡。
+  const ready = () => enabled(button) && button.getAttribute('aria-busy') !== 'true'
+  if (!ready()) {
+    let found: ReturnType<typeof readClone> | undefined
+    await until(() => {
+      inspectSafety(false, true)
+      verify()
+      if (loading()) return false
+      if (ready()) return true
+      if (!g.refresh || Date.now() >= inventoryAt() + FRESH) return false
+      const probe = readClone(g.account, g, { probe: g })
+      if (probe.hosts.length) found = probe
+      return !!found
+    }, signal, 9000, 1500, document.body, new Fault('加载', '官网刷新库存仍不可用，等待控件恢复'))
+    active(signal)
+    verify()
+    inspectSafety()
+    check(inventoryButton() === button, '刷新库存按钮已更换')
+    if (found) return found
+    if (g.refresh && Date.now() < inventoryAt() + FRESH) {
+      const probe = readClone(g.account, g, { probe: g })
+      if (probe.hosts.length) return probe
+    }
+  }
+  if (!g.refresh) return
+  assertCriteria(g)
+  check(ready(), '官网刷新控件状态已变化', '加载')
+  const at = Date.now()
+  // 先监听再点击。必须看到本表加载并结束，单独按钮变灰、恢复、汇总变化都不足以续期。
+  await new Promise<void>((resolve, reject) => {
+    let started = false,
+      busy = false
+    const observer = new MutationObserver(checkTable)
+    const timer = setTimeout(
+      () => finish(new Fault('加载', '未确认官网库存刷新完成，本轮未采用原表')),
+      8000
+    )
+    function cancel() {
+      finish(new Fault('任务', '库存刷新已取消'))
+    }
+    function finish(error?: unknown) {
+      observer.disconnect()
+      clearTimeout(timer)
+      signal.removeEventListener('abort', cancel)
+      if (error) reject(error)
+      else resolve()
+    }
+    function checkTable() {
+      try {
+        active(signal)
+        verify()
+        inspectSafety(false, true)
+        if (button.getAttribute('aria-busy') === 'true') busy = true
+        if (loading('.machine-table')) started = true
+        else if (started && busy && !loading()) finish()
+      } catch (error) {
+        finish(error)
+      }
+    }
+    observer.observe(document.body, {
+      subtree: true, childList: true, attributes: true,
+      attributeFilter: ['aria-busy', 'hidden', 'style', 'class']
+    })
+    signal.addEventListener('abort', cancel, { once: true })
+    try {
+      safeClick(button, signal, false, g.until)
+      checkTable()
+    } catch (error) {
+      finish(error)
+    }
+  })
+  active(signal)
+  verify()
+  inspectSafety()
+  check(inventoryButton() === button && document.readyState === 'complete', '选机页正在跳转', '加载')
+  assertCriteria(g)
+  check(Date.now() >= at && Date.now() - at < FRESH, '刷新库存超时或时间异常', '加载')
+  markInventory(table, at)
+  return true
+}
+
 function selectedRow(id: string) {
   const labels = all(document, '.machine-table tbody label[role=radio][aria-checked=true]')
   if (labels.length !== 1 || !labels[0].querySelector('input[type=radio]:checked')) return
@@ -411,7 +527,12 @@ async function selectHost(g: Selection, h: Host, signal: AbortSignal) {
   await until(
     () => {
       inspectSafety(false, true)
-      return !loading() && !!selectedRow(h.id)
+      if (loading()) return false
+      if (selectedRow(h.id)) return true
+      const [current] = hostRows(assertCriteria(g), { target: h.id })
+      check(current && current.host.enabled && current.host.free >= g.plan.count,
+        '点选时主机已不可用或空闲不足', '库存')
+      return false
     },
     signal,
     10000,
@@ -421,6 +542,7 @@ async function selectHost(g: Selection, h: Host, signal: AbortSignal) {
         row?.isConnected &&
         records?.every(({ target }) => {
           const el = target.nodeType === 1 ? (target as Element) : target.parentElement
+          if (el?.closest('.filter-item > button.refresh-inventory')) return true
           const other = el?.closest('.machine-table tbody tr')
           return other?.isConnected && other !== row
         })
@@ -457,11 +579,15 @@ function preview(key: string): Page {
 export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> {
   if (cmd.op === 'confirmOnce') return confirmOnce(cmd, signal)
   // 旧文档可能仍卡在加载遮罩中。先核实页面、账号和选择范围，不能等旧表恢复才允许刷新。
-  if (cmd.op === 'reloadCheck' && Date.now() - documentAt() >= FRESH) {
+  if (cmd.op === 'reloadCheck' && Date.now() - inventoryAt() >= FRESH && (!cmd.refresh || !inventoryButton())) {
     inspectSafety(false, true)
     const key = await account()
     active(signal)
     inspectSafety(false, true)
+    const button = inventoryButton()
+    if (button) {
+      check(enabled(button) && button.getAttribute('aria-busy') !== 'true', '库存控件尚未就绪，暂不重载', '加载')
+    }
     return { ...context(key, cmd), hosts: [], at: Date.now() }
   }
   if (cmd.op === 'reloadCheck') check(document.readyState === 'complete', '选机页尚未加载完成', '加载')
@@ -545,10 +671,20 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
   }
   if (cmd.op === 'reloadCheck') {
     const probe = readClone(key, cmd, { probe: cmd })
-    if (probe.hosts.length) assertCriteria(cmd, probe)
-    return probe
+    if (probe.hosts.length || cmd.refresh) assertCriteria(cmd, probe)
+    if (cmd.refresh && probe.hosts.length && Date.now() < inventoryAt() + FRESH) return probe
+    const button = inventoryButton()
+    if (!button) return probe
+    const refreshed = await refreshInventory(cmd, button, signal)
+    if (!refreshed) return probe
+    if (refreshed !== true) return refreshed
+    if (cmd.plan.extraPage) await configure({ ...cmd, op: 'configure' }, signal)
+    check((await account()) === key, '刷新期间账号变化', '身份')
+    active(signal)
+    inspectSafety()
   }
   const page = readClone(key, cmd, { probe: cmd, diagnostics: true })
+  if (cmd.op === 'reloadCheck') page.refreshed = true
   assertCriteria(cmd, page)
   if (page.hosts.length && page.hosts.every((h) => cmd.plan.models.includes(h.gpu))) return page
   // 异步挂载或筛选后可能短暂显示空表、旧行。只等待 DOM，不再点击或刷新。
@@ -577,6 +713,7 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
   active(signal)
   inspectSafety()
   const settledPage = readClone(key, cmd)
+  if (cmd.op === 'reloadCheck') settledPage.refreshed = true
   assertCriteria(cmd, settledPage)
   check(
     settledPage.hosts.every((h) => cmd.plan.models.includes(h.gpu)),
@@ -610,6 +747,8 @@ async function checkedSelection(g: Selection, expected: Host, signal: AbortSigna
   }
   let current = read()
   const total = hourly(current.selected, g.plan.count)
+  if (g.op === 'select' && g.taskId && total === null && current.quote.day === 0)
+    throw new Fault('库存', '已点选主机，平台尚未提供有效单价')
   if (
     !modal &&
     total !== null &&
@@ -670,7 +809,7 @@ async function confirmOnce(cmd: ConfirmCommand, signal: AbortSignal) {
     cmd.until,
     cmd.sourceUntil,
     cmd.expected.at + FRESH,
-    documentAt() + FRESH
+    inventoryAt() + FRESH
   )
   used.add(document)
   const here = location.href

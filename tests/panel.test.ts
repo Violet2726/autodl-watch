@@ -1481,8 +1481,8 @@ test('已启用邮箱默认显示测试操作，展开引导和复制失败不�
   assert.equal(requests.length, 0)
 })
 
-test('版本卡片默认静默，手动确认与自动偏好分开，纯文本展示并在任务期间拦截操作', async (t) => {
-  const p = await localPanel({})
+test('版本卡片尊重已关闭偏好，手动确认与自动偏好分开，纯文本展示并在任务期间拦截操作', async (t) => {
+  const p = await localPanel({ updates: { auto: false } })
   t.after(() => p.w.close())
   const { node, w, emit, requests } = p
   const modal = w.document.querySelector<HTMLDialogElement>('#updates')!
@@ -1587,5 +1587,27 @@ test('版本自动检测仅在可见时检查，关闭后不重试，首读与�
     visible('visible')
     await nextFrame()
     assert.equal(sent.length, enabled ? 1 : 0)
+  }
+})
+
+test('自动检查默认开启，仅可见侧栏发起，显式关闭与不可识别偏好不联网', async (t) => {
+  for (const updates of [undefined,{ auto: false },null,{ auto: 'yes' }]) {
+    const sent:string[]=[]
+    const w = new JSDOM(readFileSync('dist/panel.html','utf8'),{
+      runScripts:'outside-only',pretendToBeVisual:true
+    }).window
+    t.after(()=>w.close())
+    Object.assign(w, {
+      chrome: {
+        storage: { local: { get:async()=>({updates}) },onChanged:{ addListener(){},removeListener(){} } },
+        runtime: { getManifest:()=>manifest,sendMessage:async(m:{channel:string;op:string})=>{
+          sent.push(m.channel+'/'+m.op)
+          return {ok:true}
+        }}
+      }
+    })
+    w.eval(readFileSync('dist/panel.js','utf8'))
+    await nextFrame()
+    assert.deepEqual(sent,updates === undefined ? ['watch-update/automatic'] : [])
   }
 })

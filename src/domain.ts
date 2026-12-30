@@ -83,6 +83,20 @@ export interface Authorization {
   platformAllowed: true
   acceptPlatformRate: true
 }
+export interface MiniLayout {
+  x: number
+  y: number
+  folded: boolean
+}
+export interface MiniView extends MiniLayout {
+  job: string
+  paid: boolean
+  phase: Phase
+  checks: number
+  last: number
+  model: string
+  count: number
+}
 export type RunSettings = Pick<Plan, 'minutes' | 'interval' | 'failures'>
 export const defaults: Plan = {
   models: [],
@@ -113,6 +127,8 @@ export type ClonePage = {
   counts?: number[]
   hosts: Host[]
   loading?: true
+  inventoryAt?: number
+  refreshed?: true
   at: number
 }
 export type Page = (InstancePage | ClonePage) & { documentKey?: string; documentAt?: number }
@@ -122,12 +138,17 @@ export interface Guard {
   plan: Plan
   until: number
 }
+export interface Probe extends Guard {
+  diskGB?: number
+  onStock?: true
+}
 export type Command =
   | { op: 'scan'; diskFor?: string; contextOnly?: true; freshDisk?: true }
   | { op: 'scanReady' }
   | ({ op: 'enter' } & Guard)
-  | ({ op: 'configure'; diskGB?: number } & Guard)
-  | ({ op: 'inspect' | 'reloadCheck'; diskGB?: number } & Guard)
+  | ({ op: 'configure' } & Probe)
+  | ({ op: 'inspect' } & Probe)
+  | ({ op: 'reloadCheck'; refresh?: true } & Probe)
   | ({ op: 'recheck'; expected: Host; documentKey: string } & Guard)
   | ({ op: 'select'; expected: Host; taskId?: string; documentKey: string } & Guard)
   | ({

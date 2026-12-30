@@ -19,6 +19,9 @@ import { SITE, LIST, CLONE, CREATE_PROMPT, type State } from '../src/domain'
 import { clone, list, plan, source, host } from './fixture'
 
 type Msg = {
+  kind?: string
+  layout?: unknown
+  mini?: unknown
   stamp?: string
   op: string
   channel: string
@@ -61,6 +64,10 @@ function worker(initial = code) {
   let replaceTab!: (added: number, removed: number) => void
   const actions: string[] = []
   const mailbox: { email?: EmailStatus; emailKey?: string; emailLimit?: unknown } = {}
+  const floating = {
+    saved: undefined as unknown, writes: 0, fail: false, show: true, opened: 0,
+    payloads: [] as unknown[], url: SITE + CLONE
+  }
   const upgrade = {
     saved: undefined as Updates | undefined,
     writes: 0,
@@ -165,6 +172,7 @@ function worker(initial = code) {
     activateOnSave: false,
     failReserve: false,
     freezeDuringScan: false,
+    holdFinalSource: false,
     failCreateList: false,
     switchAfterListReload: false,
     emptyTable: false,
@@ -216,7 +224,13 @@ function worker(initial = code) {
         }
       }
     },
-    sidePanel: { setPanelBehavior: ignore },
+    sidePanel: {
+      setPanelBehavior: ignore,
+      open: async ({windowId}:{windowId:number}) => {
+        assert.equal(windowId,7)
+        floating.opened++
+      }
+    },
     windows: { get: focused },
     action: {
       setBadgeText: async ({ text }: { text: string }) => {
@@ -256,10 +270,15 @@ function worker(initial = code) {
       session: {
         get: async () => {
           if (env.failSession) throw new Error('session unavailable')
-          return { active: env.session }
+          return { active: env.session, mini: structuredClone(floating.saved) }
         },
-        set: async ({ active }: { active: boolean }) => {
-          env.session = active
+        set: async ({ active, mini }: { active?: boolean; mini?: unknown }) => {
+          if (active !== undefined) env.session = active
+          if (mini !== undefined) {
+            if (floating.fail) throw Error('session write failed')
+            floating.saved = structuredClone(mini)
+            floating.writes++
+          }
         }
       },
       local: {
@@ -403,7 +422,7 @@ function worker(initial = code) {
           id,
           windowId: 7,
           pendingUrl: sourceTab(id) && env.movingList === 'pending' ? SITE + LIST + '?page=2' : undefined,
-          url: id === env.replacement ? env.replaceUrl : SITE + (id === 2 ? CLONE : LIST),
+          url: id === env.replacement ? env.replaceUrl : id === 2 ? floating.url : SITE + LIST,
           discarded: id === env.replacement && env.discarded,
           frozen: (sourceTab(id) && env.frozenList) || (id === 2 && env.frozenClone),
           active: id === env.tab,
@@ -462,6 +481,8 @@ function worker(initial = code) {
       sendMessage: async (id: number, m: Msg, opts: { documentId?: string }) => {
         actions.push(m.op)
         targets.push([m.op, id, opts.documentId])
+        if (m.mini) floating.payloads.push(structuredClone(m.mini))
+        if (m.op === 'mini') return floating.show
         if (m.op === 'cancel') {
           unblock()
           return true
@@ -472,6 +493,9 @@ function worker(initial = code) {
         }
         if (m.op === 'scan' && env.freezeDuringScan && actions.includes('select')) {
           for (const update of updates) update(id, { frozen: true })
+          await block
+        }
+        if (m.op === 'scan' && env.holdFinalSource && actions.includes('select')) {
           await block
         }
         if (m.op === 'scan' && m.diskFor && sourceTab(id)) {
@@ -648,6 +672,26 @@ function worker(initial = code) {
           )
         )
           resolve({})
+      })
+    },
+    floating,
+    mini(op: string, layout?: unknown, fields: Partial<Sender & {windowId:number}> = {}, job = state.job?.id) {
+      return new Promise<Result>(resolve => {
+        if (!receive(
+          {channel: 'watch-mini', job, op, layout},
+          {id:'test',frameId:0, tab:{id:2, active:true,windowId:7}, url:floating.url, ...fields} as Sender,
+          resolve
+        )) resolve({})
+      })
+    },
+    reportOrder(kind: string, override: Partial<Sender> = {}, job = state.job?.id) {
+      return new Promise<unknown>((resolve) => {
+        if (!receive(
+          { channel: 'watch-stock', op: 'orderNotice', job, kind },
+          { frameId: 0, id: 'test', url: SITE + CLONE + '?id=' + source.id,
+            tab: { id: 2 }, documentLifecycle: 'active', ...override },
+          resolve
+        )) resolve(undefined)
       })
     },
     configure(op: string, fields: Record<string, unknown> = {}, sender: Partial<Sender> = {}) {
@@ -2432,7 +2476,8 @@ if (priorDist)
     const known: Record<string, string> = {
       '1.5.1': '3ef53ea568984c33ea181f07a0246d03e8498e9f46c2d346ce2aee1e38a20959',
       '1.6.1': '2a1ec7d62251fe9aa15f7edb33eeae145ac8aafa789f3d126f86c832fb229b8a',
-      '1.6.2': 'e52888aea4dd0f578df0dd9f972940bb29f41bc54b28427bd33d042e2339d446'
+      '1.6.2': 'e52888aea4dd0f578df0dd9f972940bb29f41bc54b28427bd33d042e2339d446',
+      '1.7.0': '1fa0be3531ad6d0686b75cabd594614f7d93c936b16be7383ac30eb0a95763ee'
     }
     assert.equal(createHash('sha256').update(prior).digest('hex'), known[version])
     const results = []
@@ -3606,12 +3651,29 @@ test('正式数字版本按段比较，拒绝异常标签与损坏的本机记�
     { auto: true, at: 1, version: '2.0.0', notes: 'x'.repeat(481) }
   ])
     assert.equal(updateSettings(raw), undefined)
-  assert.deepEqual(updateSettings(undefined), { auto: false })
+  assert.deepEqual(updateSettings(undefined), { auto: true })
   assert.equal(updateDue({ auto: true, at: 1000 }, 500), false)
 })
-test('更新默认关闭，手动查询不订阅，只向本项目发无凭据 GET，不能自选地址', async () => {
+test('新安装默认自动检查一次，重启不重复；关闭后手动检查不会重开', async () => {
+  const w = worker()
+  w.mail.respond = async () => resultJSON(publish())
+  assert.ok((await w.update('automatic')).ok)
+  assert.equal(w.upgrade.saved?.auto, true)
+  assert.equal(w.mail.requests.length, 1)
+  w.restart()
+  await w.update('automatic')
+  assert.equal(w.mail.requests.length, 1)
+  await w.update('disable')
+  w.restart()
+  await w.update('check')
+  assert.equal(w.upgrade.saved?.auto, false)
+  assert.equal(w.mail.requests.length, 2)
+  assert.equal(w.env.writes, 0)
+})
+test('明确关闭后自动检查静默，手动查询不订阅，只向本项目发无凭据 GET，不能自选地址', async () => {
   const w = worker()
   const initial = structuredClone(w.state)
+  w.upgrade.saved = { auto: false }
   await w.update('automatic')
   assert.equal(w.mail.requests.length, 0)
   assert.equal(w.upgrade.writes, 0)
@@ -3829,6 +3891,7 @@ test('其他侧栏订阅共享手动查询，回执写入失败或中途重启�
   const w = worker()
   let release!: (r: Response) => void
   w.mail.respond = () => new Promise((resolve) => (release = resolve))
+  w.upgrade.saved = { auto: false }
   const manual = w.update('check')
   await flush()
   const enabling = w.update('enable')
@@ -3876,4 +3939,161 @@ test('更新仅保存限长的公开摘要，不携带发布者、任意链接�
   assert.ok(!w.upgrade.saved?.version)
   assert.equal((await w.update('reload', { version: '1.10.0' })).ok, false)
   assert.equal(w.upgrade.reloads, 0)
+})
+
+test('创建后迟到的库存提示只能补充本单核对说明，不改锁、不重提、不覆盖确认结果', async () => {
+  const w = worker()
+  w.env.free = 2
+  await w.start()
+  const before = structuredClone(w.state.job!)
+  assert.equal(before.phase, 'VERIFYING')
+  for (const sender of [
+    { frameId: 1 }, { id: 'alien' }, { documentLifecycle: 'cached' }, { url: SITE + LIST },
+    { url: SITE + CLONE + '?id=' + target.id }, { tab: { id: 3 } }
+  ]) assert.ok(!(await w.reportOrder('stock', sender)))
+  assert.ok(!(await w.reportOrder('stock', {}, 'other')))
+  assert.ok(!(await w.reportOrder('text-not-accepted')))
+  assert.deepEqual(w.state.job, before)
+  assert.equal(await w.reportOrder('stock'), true)
+  assert.match(w.state.job!.reason, /已被占用.*锁定/)
+  const notice = structuredClone(w.state.job!)
+  assert.deepEqual(notice, { ...before, reason: notice.reason, lastError: notice.lastError })
+  const writes = w.env.writes
+  assert.equal(await w.reportOrder('stock'), false)
+  assert.equal(w.env.writes, writes)
+  w.restart()
+  assert.equal((await w.send('resume')).ok, false)
+  assert.equal((await w.start()).ok, false)
+  assert.equal(w.state.job!.phase, 'VERIFYING')
+  assert.ok((await w.send('review', '已核实抢到')).ok)
+  assert.equal(await w.reportOrder('stock'), false)
+  assert.equal(w.state.job!.phase, 'RECORDED')
+  assert.equal(w.paid(), 1)
+})
+
+test('悬浮窗只发最小摘要，位置跟随本任务，更新复用监听，不修改授权或每轮写偏好', async (t) => {
+  t.mock.timers.enable({ apis: ['Date','setTimeout'], now:100000 })
+  const w = worker()
+  w.floating.url = SITE + CLONE + '?id=' + source.id
+  assert.equal((await w.send('float',7)).ok,false)
+  await w.start()
+  assert.equal(w.floating.payloads.length,0)
+  const original = structuredClone(w.state.job)
+  assert.equal((await w.send('float',8)).ok,false)
+  assert.equal((await w.send('float',7)).ok,true)
+  const view = w.floating.payloads.at(-1) as object
+  assert.deepEqual(Object.keys(view).sort(),['checks','count','folded','job','last','model','paid','phase','x','y'])
+  assert.doesNotMatch(JSON.stringify(view),new RegExp(source.id+'|'+list.account+'|authorization|emailKey'))
+  assert.deepEqual(w.state.job,original)
+  assert.equal(w.floating.writes,1)
+  const pos = {x:0.33,y:0.81,folded:true}
+  for (const invalid of [null,{}, {...pos,x:-1},{...pos,y:Infinity},{...pos,folded:'0'}])
+    assert.equal((await w.mini('layout',invalid)).ok,false)
+  assert.ok((await w.mini('layout',pos)).ok)
+  assert.equal(w.floating.writes,2)
+  const before = w.actions.filter(k=>k==='mini').length
+  t.mock.timers.tick(1000)
+  await w.send('due',w.env.armed,2)
+  assert.equal(w.actions.filter(k=>k==='mini').length,before)
+  assert.equal(w.floating.writes,2)
+  assert.equal((w.floating.payloads.at(-1) as {checks:number}).checks,2)
+  w.restart()
+  await flush()
+  const restored = w.floating.payloads.at(-1) as typeof pos
+  assert.deepEqual([restored.x,restored.y,restored.folded],[pos.x,pos.y,true])
+  assert.equal((await w.mini('pause')).ok,true)
+  assert.equal(w.state.job?.phase,'PAUSED')
+  assert.equal((await w.mini('open')).ok,true)
+  assert.equal(w.floating.opened,1)
+  assert.equal(w.floating.saved,null)
+  assert.deepEqual(w.state.job?.authorization,original?.authorization)
+  assert.equal(w.paid(),0)
+})
+test('悬浮窗拒绝错误标签、其他来源、伪造任务和付费命令，已锁定订单不能暂停或清除', async () => {
+  const w = worker()
+  w.floating.url = SITE + CLONE + '?id=' + source.id
+  await w.start()
+  assert.ok((await w.send('float',7)).ok)
+  for (const fields of [
+    {id:'other'}, {tab:{id:3}}, {url:SITE+LIST}, {frameId:1}, {documentLifecycle:'cached'},
+    {url:SITE+CLONE+'?id='+target.id}
+  ]) assert.ok(!(await w.mini('pause',undefined,fields)).ok)
+  assert.ok(!(await w.mini('pause',undefined,{},'unbound')).ok)
+  for(const op of ['start','resume','review','stop','confirmOnce','test','forget','download','reload','enable'])
+    assert.ok(!(await w.mini(op)).ok)
+  assert.equal(w.state.job!.phase,'MONITORING')
+  assert.equal(w.paid(),0)
+  w.env.free=2
+  await w.send('changed',undefined,2)
+  assert.equal(w.state.job!.phase,'VERIFYING')
+  const saved = structuredClone(w.state.job)
+  assert.equal((await w.mini('pause')).ok,false)
+  assert.equal((await w.send('forget')).ok,false)
+  assert.deepEqual(w.state.job,saved)
+  assert.equal(w.paid(),1)
+})
+test('悬浮窗挂载或保存失败不改变监控，隐藏不停止，正式停止后清理位置',async()=>{
+  const w=worker()
+  w.floating.url=SITE+CLONE+'?id='+source.id
+  await w.send('start',w.nonPaid('watch'))
+  const original=structuredClone(w.state.job)
+  w.floating.show=false
+  assert.equal((await w.send('float',7)).ok,false)
+  w.floating.show=true
+  w.floating.fail=true
+  assert.equal((await w.send('float',7)).ok,false)
+  w.floating.fail=false
+  assert.ok((await w.send('float',7)).ok)
+  assert.ok((await w.mini('hide')).ok)
+  assert.deepEqual(w.state.job,original)
+  assert.equal(w.floating.saved,null)
+  assert.ok((await w.send('float',7)).ok)
+  await w.send('stop')
+  assert.equal(w.floating.saved,null)
+  assert.equal(w.paid(),0)
+})
+
+test('悬浮暂停可同时中断点选和来源读盘，结束后没有创建命令或残留页面监听', async () => {
+  const w = worker()
+  w.floating.url = SITE + CLONE + '?id=' + source.id
+  await w.start()
+  assert.ok((await w.send('float', 7)).ok)
+  w.env.hold = true
+  w.env.holdFinalSource = true
+  w.env.free = 2
+  const from = w.targets.length
+  const hit = w.send('changed', undefined, 2)
+  await w.selecting
+  await flush()
+  const calls = w.targets.slice(from).map(([key]) => key)
+  assert.deepEqual(calls, ['inspect', 'scan', 'select', 'scan'])
+  const paused = w.mini('pause')
+  await hit
+  assert.ok((await paused).ok)
+  const interrupted = w.targets.slice(from).filter(([key]) => key === 'cancel').map(([,tab]) => tab)
+  assert.deepEqual(interrupted.sort(), [1,2])
+  assert.equal(w.state.job!.phase,'PAUSED')
+  assert.equal(w.state.job!.attempted,undefined)
+  assert.equal(w.updates.size,0)
+  assert.equal(w.paid(),0)
+})
+
+test('非本任务或不在前台的标签不能打开悬浮窗，迟到的操作不影响下一单', async () => {
+  const w = worker()
+  await w.start()
+  const original = w.state.job!.id
+  w.floating.url = SITE+CLONE+'?id='+target.id
+  assert.equal((await w.send('float',7)).ok,false)
+  w.floating.url = SITE+CLONE+'?id='+source.id
+  w.env.tab = 1
+  assert.equal((await w.send('float',7)).ok,false)
+  w.env.tab = 2
+  assert.ok((await w.send('float',7)).ok)
+  await w.send('stop')
+  await w.send('autoScan')
+  await w.start()
+  assert.notEqual(w.state.job!.id,original)
+  assert.ok(!(await w.mini('pause', undefined, {}, original)).ok)
+  assert.equal(w.state.job!.phase,'MONITORING')
+  assert.equal(w.paid(),0)
 })

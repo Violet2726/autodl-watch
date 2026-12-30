@@ -15,6 +15,9 @@ import {
   type State,
   type Entry,
   type Issue,
+  continuous,
+  type MiniLayout,
+  type MiniView,
   type Job
 } from '../domain'
 import { presets, runSettings, sameRow } from '../filters'
@@ -52,8 +55,13 @@ let wakeTimer: ReturnType<typeof setTimeout> | undefined
 let listener: { key: string; tab: number } | undefined
 let badgeText: string | undefined
 let epoch = 0,
-  current = -1,
   working: Job | undefined
+// 只有选中与来源复核可能同时进行。停止操作同时中断原列表与选机页。
+const activeReads = new Set<number>()
+function cancelReads() {
+  if (!activeReads.size) cancel(-1)
+  for (const tab of activeReads) cancel(tab)
+}
 const stopping = new Set<string>()
 let chain = Promise.resolve(),
   initialized = false
@@ -72,7 +80,7 @@ function queue<T>(run: () => Promise<T>) {
     })
     .finally(() => {
       working = undefined
-      current = -1
+      activeReads.clear()
     })
   chain = task.then(
     () => {},
@@ -103,13 +111,42 @@ function log(s: State, message: string, kind: Issue = '任务', level: Entry['le
   s.logs.unshift({ time: Date.now(), message: diagnostic(message).slice(0, 220), kind, level })
   s.logs.length = Math.min(300, s.logs.length)
 }
+// 仅在用户主动切换后，记住本次任务、本标签的位置。工作进程回收可恢复，浏览器重启不继承。
+type Mini = MiniLayout & { job: string; tab: number }
+let mini: Mini | undefined
+function validLayout(v: unknown): v is MiniLayout {
+  const fraction = (n: unknown) => typeof n === 'number' && n >= 0 && n <= 1
+  return object(v) && fraction(v.x) && fraction(v.y) && typeof v.folded === 'boolean'
+}
+function miniView(j: Job, layout: Mini): MiniView {
+  return {
+    x: layout.x, y: layout.y, folded: layout.folded, job: j.id, paid: j.mode === 'once',
+    phase: j.phase, checks: j.checks, last: j.last, count: j.plan.count,
+    model: j.plan.models.length === 1 ? j.plan.models[0] : j.plan.models[0] + ' 等 ' + j.plan.models.length + ' 种'
+  }
+}
+function showMini(tab: number, view?: MiniView, sourceId?: string) {
+  return chrome.tabs.sendMessage(tab, { channel: 'watch-page', op: 'mini', mini: view, sourceId }, { frameId: 0 })
+}
+async function hideMini() {
+  const old = mini
+  if (!old) return
+  mini = undefined
+  void showMini(old.tab).catch(() => {})
+  await chrome.storage.session.set({ mini: null })
+}
+
 async function observe(j: Job) {
   if (j.tab < 0) {
     listener = undefined
     return
   }
   const enabled = listening(j)
-  if (!listener && !enabled) return
+  if (!listener && !enabled) {
+    if (mini && j.phase !== 'VALIDATING')
+      void showMini(j.tab, miniView(j, mini), j.sourceId).catch(() => {})
+    return
+  }
   listener = enabled ? { key: crypto.randomUUID(), tab: j.tab } : undefined
   const cmd = listener
     ? {
@@ -117,6 +154,7 @@ async function observe(j: Job) {
         key: listener.key,
         job: j.id,
         turn: j.checks,
+        onStock: j.mode === 'once' ? true : undefined,
         diskGB: j.source.diskGB,
         account: j.account,
         sourceId: j.sourceId,
@@ -126,7 +164,10 @@ async function observe(j: Job) {
       }
     : { op: 'unlisten' }
   await limit(
-    chrome.tabs.sendMessage(j.tab, { channel: 'watch-page', ...cmd }, { frameId: 0 }),
+    chrome.tabs.sendMessage(j.tab, {
+      channel: 'watch-page', ...cmd,
+      ...(mini && { mini: miniView(j, mini), sourceId: j.sourceId })
+    }, { frameId: 0 }),
     1500,
     '网页监听超时'
   ).catch(() => {})
@@ -190,6 +231,8 @@ async function store(s: State, change?: 'job' | 'settings' | 'forget') {
   }
   // 锁的状态已由存储事件通知面板。交易仍在执行，直到回执或核对时再更新徽标。
   if (!change || change === 'settings' || j?.phase === 'CONFIRMING') return
+  if (mini && (j?.id !== mini.job || j.tab !== mini.tab || s.pendingOrder || j.phase === 'STOPPED'))
+    void hideMini().catch(() => {})
   const text = busy(j)
     ? 'ON'
     : locked(j) || s.pendingOrder
@@ -228,7 +271,8 @@ function ports(s: State, token: number, previousDocument?: string, documentId?: 
     )
     const id = await openList(false, cancelled, tab.windowId)
     check(id !== j.tab && id !== j.listTab, '无法确认新实例列表', '身份')
-    current = j.listTab = id
+    activeReads.add(id)
+    j.listTab = id
     log(s, '原实例列表被浏览器卸载，已在同一窗口补开后台列表，正在核对来源', '网页')
     return id
   }
@@ -268,9 +312,9 @@ function ports(s: State, token: number, previousDocument?: string, documentId?: 
       unreadable = false
       return saved.job
     },
-    async ask(tab, c) {
+    async ask(tab, c, finalSource) {
       check(!cancelled(), '已取消', '任务')
-      current = tab
+      activeReads.add(tab)
       try {
         const doc = tab === s.job?.tab ? (documentId ?? previousDocument) : undefined
         // 选机后或本任务已补开过列表时，不再自动换页。
@@ -279,10 +323,17 @@ function ports(s: State, token: number, previousDocument?: string, documentId?: 
           j &&
           busy(j) &&
           j.baselineComplete &&
+          !finalSource &&
           !j.picked &&
           !j.reopenedList &&
           tab === j.listTab &&
           c.op === 'scan'
+        if (finalSource && j && activeReads.has(j.tab)) {
+          // 两页操作重叠期间若原清单被卸载或跳转，不替换为另一张来源页。
+          const source = await tabInfo(tab)
+          check(source.path === LIST && !source.tab.pendingUrl && source.tab.status === 'complete',
+            '实例列表正在加载或跳转，请核对页面后继续')
+        }
         const page = await ask(tab, c, doc, cancelled, canRestore ? replaceList : undefined)
         // 图片等资源加载期间可恢复筛选，整页完成之前不允许下一次刷新或提交。
         if (c.op === 'configure' && page.kind === 'clone' && page.loading) {
@@ -292,7 +343,7 @@ function ports(s: State, token: number, previousDocument?: string, documentId?: 
         }
         return page
       } finally {
-        current = -1
+        activeReads.delete(tab)
       }
     },
     async save(job, level = '信息', kind = '任务') {
@@ -661,6 +712,27 @@ async function run(msg: Message, token: number, clicked?: Promise<chrome.tabs.Ta
       case 'test':
         await notify('AutoDL Watch', '这是本机提醒测试')
         return
+      case 'float': {
+        const job = currentJob()
+        check(!s.pendingOrder && continuous(job) && job.tab >= 0 &&
+          ['MONITORING', 'BACKOFF', 'PAUSED'].includes(job.phase), '请在持续等卡时打开悬浮窗', '任务')
+        const { tab, path } = await tabInfo(job.tab)
+        check(path === CLONE && tab.active && tab.windowId === input && !tab.pendingUrl &&
+          tab.status === 'complete' && new URL(tab.url!).searchParams.get('id') === job.sourceId,
+          '请先定位到本次选机页，等待加载完成后再切换', '网页')
+        const next = mini ?? { job: job.id, tab: job.tab, x: 0.98, y: 0.18, folded: false }
+        const mounted = await limit(showMini(job.tab, miniView(job, next), job.sourceId), 1800, '悬浮窗加载超时')
+          .catch(() => false)
+        check(mounted === true, '未能打开悬浮窗，已保留侧栏', '网页')
+        try {
+          await chrome.storage.session.set({ mini: next })
+          mini = next
+        } catch {
+          void showMini(job.tab).catch(() => {})
+          throw new Fault('任务', '未能保存悬浮位置，已保留侧栏')
+        }
+        return
+      }
       case 'focus': {
         const list = input === 'list'
         const job = list ? reviewTarget(s) : currentJob()
@@ -710,6 +782,53 @@ async function run(msg: Message, token: number, clicked?: Promise<chrome.tabs.Ta
 
 chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
   if (sender.id !== chrome.runtime.id || !object(m)) return
+  // 悬浮窗仅能管理自身、打开侧栏或暂停当前任务，绝不接受通用面板命令。
+  if (m.channel === 'watch-mini') {
+    const tab = sender.tab
+    if (sender.frameId !== 0 || !tab?.active || tab.id === undefined || pagePath(sender.url) !== CLONE ||
+        (sender.documentLifecycle && sender.documentLifecycle !== 'active') ||
+        typeof m.job !== 'string' || typeof m.op !== 'string' ||
+        !['pause', 'open', 'hide', 'layout'].includes(m.op) ||
+        !Object.keys(m).every((k) => ['channel', 'job', 'op', 'layout'].includes(k)) ||
+        (m.op !== 'layout' && m.layout !== undefined) ||
+        (initialized && (mini?.job !== m.job || mini.tab !== tab.id))) return
+    // open 必须直接使用来自顶层内容脚本的这次点击，不能等异步队列耗尽用户激活。
+    const ids = new URL(sender.url!).searchParams.getAll('id')
+    if (ids.length !== 1 || (working?.id === m.job && working.sourceId !== ids[0])) return
+    const opening = m.op === 'open' && chrome.sidePanel.open
+      ? chrome.sidePanel.open({ windowId: tab.windowId }).then(() => true, () => false)
+      : undefined
+    const pauseId = m.op === 'pause' && mini?.job === m.job && tab.id === mini.tab ? m.job : ''
+    if (pauseId) {
+      stopping.add(pauseId)
+      if (working?.id === pauseId && busy(working) && !unresolved(working)) {
+        epoch++
+        cancelReads()
+      }
+    }
+    void queue(async () => {
+      if (!mini || mini.job !== m.job || mini.tab !== tab.id) return false
+      if (m.op === 'hide' || m.op === 'open') {
+        if (m.op === 'open' && !(await opening)) return false
+        await hideMini()
+      } else if (m.op === 'layout') {
+        const v = m.layout
+        if (!validLayout(v)) return false
+        const next = { ...mini, x: v.x, y: v.y, folded: v.folded }
+        await chrome.storage.session.set({ mini: next })
+        mini = next
+      } else {
+        const job = (await load()).job
+        if (!job || job.id !== m.job || job.tab !== tab.id || !busy(job) || unresolved(job) ||
+            ids[0] !== job.sourceId) return false
+        await run({ op: 'pause', job: job.id }, epoch)
+      }
+      return true
+    }).finally(() => {
+      if (pauseId) stopping.delete(pauseId)
+    }).then((ok) => reply({ ok }), () => reply({ ok: false }))
+    return true
+  }
   if (m.channel === 'watch-stock') {
     const tab = sender.tab?.id
     if (
@@ -719,6 +838,26 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
       (sender.documentLifecycle && sender.documentLifecycle !== 'active')
     )
       return
+    if (m.op === 'orderNotice') {
+      if (typeof m.job !== 'string' || (m.kind !== 'stock' && m.kind !== 'error') || !sender.url) return
+      const ids = new URL(sender.url).searchParams.getAll('id')
+      if (ids.length !== 1) return
+      void queue(async () => {
+        const s = await load()
+        const j = s.job
+        if (
+          !j || j.id !== m.job || j.tab !== tab || j.sourceId !== ids[0] ||
+          j.mode !== 'once' || j.phase !== 'VERIFYING' || j.attempted === undefined ||
+          j.lastError || Date.now() < j.attempted || Date.now() - j.attempted > 20000
+        ) return false
+        j.lastError = m.kind === 'stock' ? '官网提示空闲 GPU 不足或已被占用' : '官网显示错误提示'
+        j.reason = '点击「继续」后' + j.lastError + '。创建结果未确认，已锁定，请核对订单，勿重复下单'
+        log(s, j.reason, m.kind === 'stock' ? '库存' : '网页', '警告')
+        await store(s, 'job')
+        return true
+      }).then(reply, () => reply(false))
+      return true
+    }
     if (m.op === 'loaded' && acceptDocument(sender)) {
       reply(true)
       return
@@ -804,7 +943,7 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
     stopping.add(stop)
     if (working?.id === stop) {
       epoch++
-      cancel(current)
+      cancelReads()
     }
   }
   const token = epoch
@@ -828,7 +967,7 @@ function detached(id: number, replacement = -1) {
     (working.phase === 'VALIDATING' || working.phase === 'CONFIRMING')
   ) {
     epoch++
-    cancel(current)
+    cancelReads()
   }
   void queue(async () => {
     const s = await load(),
@@ -876,7 +1015,11 @@ async function initialize() {
   await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {})
   const s = await load(),
     j = s.job
-  const { active } = await chrome.storage.session.get('active')
+  const { active, mini: saved } = await chrome.storage.session.get(['active', 'mini'])
+  mini = active === true && j && !s.pendingOrder && object(saved) && saved.job === j.id &&
+    saved.tab === j.tab && validLayout(saved)
+      ? { job: j.id, tab: j.tab, x: saved.x, y: saved.y, folded: saved.folded }
+      : undefined
   // 浏览器重启和扩展更新后，旧标签与当前页不再等价。订单证据始终由 job 自身保留。
   if (active !== true && s.bind) {
     delete s.bind

@@ -1,4 +1,4 @@
-# AutoDL Watch 1.7.0 网页适配
+# AutoDL Watch 1.8.0 网页适配
 
 扩展仅操作 `https://www.autodl.com` 上的可见网页。定位依据是页面路径、控件关系、列名、选中状态和可见文本。表头、身份或费用无法唯一核实时，停止相关操作。
 
@@ -55,7 +55,23 @@
 
 读取时间表示扩展实际读表的时刻。文档时间采用页面导航起点，表示本地可核实的保守时限。网页没有向扩展证明平台库存的采集时刻。刷新后的新文档也可能展示缓存内容，不能据此承诺有卡。
 
+### 刷新库存
+
+在已登录的 Edge 独立克隆表单中，只点击「刷新库存」三次，没有选机或创建。按钮位于 GPU 数量所在的 `.filter-item` 下，是 `button.refresh-inventory[type=button]`。表格加载遮罩在 `.machine-table .loading-box` 内。按钮可能在表格已完成后继续显示忙碌，不能用它决定何时允许点选。
+
+| 观察 | 表格遮罩消失 | 按钮恢复 |
+| --- | ---: | ---: |
+| 第一次，短观察 | 至 409 ms 仍有遮罩 | 观察结束时仍禁用 |
+| 第二次 | 579–593 ms | 941–955 ms |
+| 第三次 | 377–396 ms | 745–766 ms |
+
+时间从浏览器点击调用返回后起算，区间为相邻两次界面采样。三次点击调用本身分别用时 266、1,083、274 ms，包含工具调度。只支持比较同次操作内的先后顺序，没有测服务端采集周期、请求数或缓存时间。后两次按钮分别晚约 0.36 秒恢复，不能据此推断固定冷却时间或建议统一刷新频率。
+
+持续任务遵循用户许可和配置的间隔。到期已有候选时不覆盖它。原地刷新只点一次，未见完整加载过程时不提高旧库存的时效。收到新表后立即匹配，下一轮仍须等按钮恢复。整页缺少该控件时使用正常导航，不能用重载规避禁用或限流。
+
 ## 创建确认与结果
+
+抢卡会优先点选已显示有效单价的合规候选。若表中仅有待报价的候选，可以先点选。是否有卡与是否允许支付分开判断。创建前仍须能核对实际费用和零扩容。
 
 「创建并开机」属于可能计费的操作。扩展要求原按钮处于加载和禁用状态，确认框为本次点击后新出现的首个 `.el-overlay.is-message-box > .el-message-box`。分别核对 `.el-message-box__message` 正文和 `.el-message-box__btns` 操作区，最多自动点击一次「继续」。
 
@@ -68,6 +84,7 @@
 | RTX 5090 | 32 GB | Blackwell 兼容说明 | 12.8 |
 
 - **费用提示**和表外型号的提示一律人工核对。仅凭「继续」按钮、相似的正文或报价数字不能授权第二次点击。
+- **竞争失败**。官网可能在用户操作期间失去空闲 GPU。扩展识别限定的完整库存短句。没有此次真实错误原文，无法将泛化提示断定为抢占。提交前已识别的缺货可退避，提交后任何报错都只能辅助人工核对。
 - **结果核对**依据同账号完整清单、提交前的 ID 集合和目标规格。仅凭点击、出现新 ID 或显示运行中，不能确认订单归属或磁盘复制完成。详见[核对结果](user-guide.md#核对结果)。
 
 ## 浏览器机制与取舍
@@ -80,6 +97,12 @@
 | [扩展工作进程生命周期](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle)允许约 30 秒空闲后回收。生命周期文档记录了 Chrome 120 的 30 秒最小周期，当前[闹钟文档](https://developer.chrome.com/docs/extensions/reference/api/alarms#method-create)对调用频率的说明已变化，仍允许任意延迟。这里自己给兜底闹钟留出至少 30 秒，不把某个版本的最短周期当成准点保证。[本地存储与会话存储](https://developer.chrome.com/docs/extensions/reference/api/storage)寿命不同 | 页面单次计时与后台短计时按同一截止时间工作，闹钟只兜底。恢复用持久任务和会话标记判断。提交前必须写入并读回，不能从内存恢复执行权 |
 | [链式计时器节流](https://developer.chrome.com/blog/timer-throttling-in-chrome-88)会影响隐藏页。[冻结](https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab)会暂停可冻结任务，[卸载](https://developer.chrome.com/docs/web-platform/page-lifecycle-api)会回收页面。[Edge 休眠策略](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-browser-policies/sleepingtabsenabled)还受内存压力影响 | 不承诺后台准点到达。完整后台列表缺货时允许休眠，命中时唤醒并复核。受控选机标签被替换则暂停。没有常驻音频保活、后台轮询接口或反节流设置 |
 | [Playwright 的可操作性检查](https://playwright.dev/docs/actionability)以目标状态决定等待结束。[React 的稳定列表键](https://react.dev/learn/rendering-lists#keeping-list-items-in-order-with-key)区分项目身份。[Chrome 的渲染建议](https://developer.chrome.com/docs/modern-web-guidance/guides/performance/defer-rendering-heavy-content)讨论了跳过屏幕外内容的布局 | 借用判断方法，不引入框架。新报价到达时立即核实，未证明报价更新时保留稳定期。主机编号对应卡片，内容未变时保留节点，屏幕外卡片由浏览器自行选择何时布局 |
+
+### 悬浮方式
+
+[Edge 侧栏](https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/sidebar)可容纳整份配置，但会压缩官网可用宽度。[工具栏弹窗](https://developer.chrome.com/docs/extensions/develop/ui/add-popup)在点击其他区域后关闭，不能持续显示进度。[独立浏览器窗口](https://developer.chrome.com/docs/extensions/reference/api/windows)可能切换焦点。[文档画中画](https://developer.chrome.com/docs/web-platform/document-picture-in-picture)依赖打开它的页面，不能保证关闭侧栏后仍存在。
+
+因此只将等卡进度放在任务所属网页。使用[隔离内容脚本](https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#work_in_isolated_worlds)创建轻量控件，不暴露可供网页加载的扩展资源。浏览器支持时通过 [sidePanel.close](https://developer.chrome.com/docs/extensions/reference/api/sidePanel#method-close) 按窗口收起全局侧栏，返回入口由用户点击触发。
 
 ### 活动标签与导航
 
@@ -160,7 +183,7 @@
 
 [Edge 本地安装和重载](https://learn.microsoft.com/en-us/microsoft-edge/extensions/getting-started/extension-sideloading#locally-updating-an-extension-reload)要求先更新本地目录，再重新加载。[Edge 自动更新机制](https://learn.microsoft.com/en-us/microsoft-edge/extensions/update/auto-update)针对商店或受支持的已打包分发。本项目提供普通解压版 ZIP，浏览器不会将 GitHub 附件当作已签名的自动更新包。侧栏调用 [runtime.reload](https://developer.chrome.com/docs/extensions/reference/api/runtime#method-reload) 只重载扩展，不能写入用户的安装目录。内容脚本需要在新网页文档中载入，参见[扩展重载说明](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#reload)。
 
-[GitHub 最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)读取公开仓库不需要令牌。它与主分支文件和最近一次代码提交没有必然对应关系。只看本项目 Latest，不遍历历史版本。发布者应把新版本设为正式版并附上名称正确的安装包。按 [Chromium 版本规则](https://developer.chrome.com/docs/extensions/reference/manifest/version)逐段比较，不按字符串比较。项目仅处理三或四段数字标签，例如 `v1.7.0`。预发布、草稿和不合规则的标签不会提供下载。
+[GitHub 最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)读取公开仓库不需要令牌。它与主分支文件和最近一次代码提交没有必然对应关系。只看本项目 Latest，不遍历历史版本。发布者应把新版本设为正式版并附上名称正确的安装包。按 [Chromium 版本规则](https://developer.chrome.com/docs/extensions/reference/manifest/version)逐段比较，不按字符串比较。项目仅处理三或四段数字标签，例如 `v1.8.0`。预发布、草稿和不合规则的标签不会提供下载。
 
 GitHub REST API 的 [CORS 策略](https://docs.github.com/en/rest/using-the-rest-api/using-cors-and-jsonp-to-make-cross-origin-requests)允许普通跨源读取。实测无 GitHub 主机权限时，原连接策略阻止访问，精确允许版本路径后请求成功。查询只使用固定的 HTTPS 地址，省略凭据和引荐信息，不跟随重定向。CORS 或站点策略发生变化时，检查可能失败，不会退回抓取其他网页。[匿名请求有共享额度](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)，自动检查取本机时钟，每 24 小时至多一次。网络或限流异常不重试，接口拒绝或限流时至少等待一分钟，并参考服务端可读取的限流时间。
 

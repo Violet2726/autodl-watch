@@ -1,6 +1,6 @@
 import { check, CLONE, Fault, type Command } from '../domain'
 import { hourly, versionOK } from '../filters'
-import { all, compact, enabled, exact, inspectSafety, one, visibleDialogs } from './dom'
+import { all, compact, enabled, exact, inspectSafety, one, stockNotice, visibleDialogs } from './dom'
 
 type Confirm = Extract<Command, { op: 'confirmOnce' }>
 const boxSelector = '.el-overlay.is-message-box > .el-message-box[aria-modal=true][aria-label=dialog]'
@@ -160,4 +160,27 @@ export function waitForPrompt(signal: AbortSignal, deadline: number, click: () =
       finish(e instanceof Error ? e : new Fault('任务', '创建时出现异常，请核对官网'))
     }
   })
+}
+
+// 「继续」回执不等待平台网络。只补充本页紧随其后的提示，不凭提示解除提交锁。
+export function observeOrderNotice(report: (kind: 'stock' | 'error') => void) {
+  const url = location.href
+  const observer = new MutationObserver(probe)
+  const timer = setTimeout(stop, 8000)
+  function stop() {
+    clearTimeout(timer)
+    observer.disconnect()
+    window.removeEventListener('pagehide', stop)
+  }
+  function probe() {
+    if (location.href !== url) return stop()
+    const alerts = all(document, '.el-message,.el-notification,[role=alert]')
+    const lost = alerts.some(stockNotice)
+    if (!lost && !alerts.some((e) => e.matches('.el-message--error,.el-notification--error'))) return
+    stop()
+    report(lost ? 'stock' : 'error')
+  }
+  window.addEventListener('pagehide', stop, { once: true })
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true })
+  probe()
 }

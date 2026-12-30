@@ -899,7 +899,7 @@ function drawConnection() {
     waiting && editable
       ? '等待网页加载…'
       : connected
-        ? (editable ? '当前页 ' : '') + '#' + tab + ' · ' + label
+        ? (editable ? '当前页 #' + tab + ' · ' + label : label + ' · #' + tab)
         : j?.phase === 'LOGIN_REQUIRED'
           ? '需重新登录'
           : editable
@@ -908,6 +908,8 @@ function drawConnection() {
               ? '准备连接选机页'
               : '任务标签已关闭'
   )
+  const connection = $('connected')
+  if (connection.title !== connection.textContent) connection.title = connection.textContent ?? ''
   $('connection').classList.toggle('good', connected && !waiting)
   if (!s.bind && editable) {
     write('sourceState', waiting ? '加载中' : '未连接')
@@ -1027,6 +1029,9 @@ function render(state: State) {
   if (page || !editable) waiting = undefined
   drawConnection()
   visible('focus', !editable && !!j && j.tab >= 0)
+  visible('float', !!j && j.tab >= 0 && !s.pendingOrder && continuous(j) &&
+    ['MONITORING', 'BACKOFF', 'PAUSED'].includes(j.phase))
+  disable('float', pending)
   const refreshing =
     j && continuous(j) && j.checks && (j.phase === 'PRECHECK' || (j.phase === 'MONITORING' && !j.next))
   let hits = 0
@@ -1417,6 +1422,23 @@ $('start').onclick = async (event) => {
   }
 }
 for (const op of ['pause', 'stop', 'focus']) on(op, () => send(op))
+$('float').onclick = async (event) => {
+  if (!event.isTrusted || $('float').hidden || input('float').disabled || !s.job) return
+  disable('float', true)
+  const id = s.job.id
+  try {
+    const win = await chrome.windows.getCurrent()
+    if (win.id === undefined || !(await send('float', win.id, id))) return
+    if (closed || s.job?.id !== id || unresolved(s.job) || s.pendingOrder) return
+    // Edge 版本可能只支持打开。确认浮窗已挂载后才收起当前浏览器的侧栏。
+    if (!chrome.sidePanel?.close) throw Error()
+    await chrome.sidePanel.close({ windowId: win.id })
+  } catch {
+    notice('无法自动收起侧栏。若已看到悬浮窗，可点侧栏右上角 ×。')
+  } finally {
+    disable('float', pending)
+  }
+}
 $('openList').onclick = async (event) => {
   if (!event.isTrusted || s.bind || !canEdit(s.job) || reviewTarget(s)) return
   try {

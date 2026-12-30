@@ -1,5 +1,5 @@
-import { CLONE, sameList, type Guard } from '../domain'
-import { account, context, documentAt, hostRows, inspectSafety } from './dom'
+import { CLONE, sameList, type Probe } from '../domain'
+import { account, context, inventoryAt, hostRows, inspectSafety } from './dom'
 import { FRESH } from '../filters'
 
 const warnings =
@@ -8,13 +8,13 @@ const relevantNode = '.machine-table,.filter-item,.user-info,.create-wrap .card 
 
 // 只在后台已绑定的克隆页上运行。每次信号只唤醒一次，后台重新检查后才重新布防。
 export function observeInventory(
-  guard: Guard & { diskGB?: number },
+  guard: Probe,
   wake: () => void,
   deadline?: { due: number; run: () => void }
 ) {
   let stopped = false
   const url = location.href
-  const expires = documentAt() + FRESH
+  const expires = inventoryAt() + FRESH
   let timer: ReturnType<typeof setTimeout> | undefined
   const observer = new MutationObserver((mutations) => {
     if (location.href !== url) return signal()
@@ -34,6 +34,7 @@ export function observeInventory(
         value = change.addedNodes[0].nodeValue
       }
       if (value != null && value === old) continue
+      if (change.type === 'attributes' && el?.matches('button.refresh-inventory')) continue
       // 明确的库存文本变化只发一次信号。后台会读完整页面，不在观察器内再解析一遍。
       if (
         change.type === 'attributes' &&

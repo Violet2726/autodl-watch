@@ -131,7 +131,7 @@ function setup({ source, plan, host, list, scope, cards }) {
         updates: {
           auto: false,
           at: Date.now(),
-          version: '1.8.0',
+          version: '1.9.0',
           notes: '调整选择型号时的提示。\n改善窄侧栏中的文字排版。'
         }
       })

@@ -160,6 +160,8 @@ export function page(v: unknown): v is Page {
     v.kind === 'clone' &&
     catalog(v) &&
     (v.loading === undefined || (v.loading === true && Array.isArray(v.hosts) && !v.hosts.length)) &&
+    (v.inventoryAt === undefined || (int(v.inventoryAt, 1) && int(v.at, v.inventoryAt))) &&
+    (v.refreshed === undefined || (v.refreshed === true && !v.loading && v.inventoryAt !== undefined)) &&
     id(v.sourceId) &&
     text(v.name, 256) &&
     typeof v.copy === 'boolean' &&
@@ -371,6 +373,8 @@ export function command(v: unknown): asserts v is Command {
   validate(v.plan)
   if (v.op === 'configure' || v.op === 'inspect' || v.op === 'reloadCheck') {
     check(v.diskGB === undefined || int(v.diskGB, 1), error)
+    check(v.onStock === undefined || v.onStock === true, error)
+    check(v.refresh === undefined || (v.op === 'reloadCheck' && v.refresh === true), error)
     return
   }
   if (v.op === 'enter') return
@@ -537,7 +541,7 @@ export interface Updates {
   retryAt?: number
 }
 export function updateSettings(v: unknown): Updates | undefined {
-  if (v === undefined) return { auto: false }
+  if (v === undefined) return { auto: true }
   if (
     !object(v) ||
     typeof v.auto !== 'boolean' ||

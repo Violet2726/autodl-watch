@@ -7,6 +7,7 @@ import {
   instancePattern,
   type ClonePage,
   type Guard,
+  type Probe,
   type Host,
   type InstancePage,
   type Source
@@ -15,6 +16,16 @@ import { hourly, matches, money, validModel } from '../filters'
 
 // 文档导航起点是保守的本地时限，重复读取、选中或重绘都不能延长它。
 export const documentAt = () => Math.floor(window.performance.timeOrigin)
+
+// 只记录本选机表最近一次已完成的原地刷新起点。换表、换地址或新文档不继承。
+const refreshTimes = new WeakMap<Element, { url: string; at: number }>()
+export function inventoryAt(table = document.querySelector('.create-wrap .select-server .machine-table')) {
+  const latest = table && refreshTimes.get(table)
+  return latest && latest.url === location.href ? latest.at : documentAt()
+}
+export function markInventory(table: HTMLElement, at: number) {
+  refreshTimes.set(table, { url: location.href, at })
+}
 
 export const txt = (e: Element) => (e as HTMLElement).innerText.trim()
 export const compact = (e: Element) => txt(e).replace(/\s/g, '')
@@ -47,14 +58,25 @@ export function exact(root: ParentNode, selector: string, name: string) {
 export const enabled = (e: Element) =>
   !e.matches(':disabled,.is-disabled,[aria-disabled="true"]') &&
   !e.closest('.is-disabled,[aria-disabled="true"]')
+// 刷新控件在表格完成后仍可能保持忙碌。它限制下一次刷新，不阻塞当前行的读取和选中。
+export const loadingSelector =
+  '.el-loading-mask,[aria-busy=true]:not(.create-wrap .select-server .filter-item > button.refresh-inventory[type=button])'
 export const loading = (scope?: '.machine-table') =>
-  all(document, '.el-loading-mask,[aria-busy=true]').some((e) => {
+  all(document, loadingSelector).some((e) => {
     if (scope && !e.closest(scope)) return false
     const rect = e.getBoundingClientRect()
     return rect.width > 0 && rect.height > 0
   })
 export const visibleDialogs = () =>
   all(document, '[role="dialog"],[role="alertdialog"],dialog,.el-message-box,[aria-modal=true]')
+// 只识别完整的缺货短句。其他错误和混合消息不能被当作可以自动重试的空轮。
+export function stockNotice(e: HTMLElement) {
+  return (
+    location.pathname === CLONE &&
+    e.matches('.el-message,.el-notification,[role=alert]') &&
+    /^(?:(?:当前|所选|该)?主机)?(?:空闲GPU(?:数量|卡数)?不足|(?:GPU|显卡)?库存不足|(?:GPU|显卡)已被(?:占用|抢占)|没有足够的空闲GPU)(?:[，,]请重新选择(?:主机)?)?[！!。]?$/i.test(compact(e))
+  )
+}
 export function inspectSafety(dialogAllowed: boolean | HTMLElement = false, allowLoading = false) {
   check(location.origin === SITE, '仅支持 AutoDL 官网', '权限')
   if (!navigator.onLine) throw new Fault('网络', '网络已断开，请检查网络连接')
@@ -79,11 +101,16 @@ export function inspectSafety(dialogAllowed: boolean | HTMLElement = false, allo
     check(allowed, '存在未处理弹窗，请先在网页核对', '权限')
   }
   // 这些是保守拦截关键词，非对平台报错原文的断言。
+  let lost = false
   for (const e of all(document, '[role=alert],.el-message,.el-notification,[aria-live=assertive]')) {
     const s = txt(e)
     if (/余额不足|欠费/.test(s)) throw new Fault('费用', '网页提示余额或欠费问题，请人工核查')
     if (/登录|登陆/.test(s)) throw new Fault('登录', '请检查登录状态')
     if (/频繁|限流|验证|限制|稍后|权限/.test(s)) throw new Fault('权限', '网页出现限制或验证提示，请人工处理')
+    if (stockNotice(e)) {
+      lost = true
+      continue
+    }
     if (
       e.matches('.el-message,.el-notification') ||
       (!s.includes('克隆实例仅能在同一地区内进行') &&
@@ -92,6 +119,7 @@ export function inspectSafety(dialogAllowed: boolean | HTMLElement = false, allo
     )
       throw new Fault('网页', '网页出现未知消息，请在官网核实后继续')
   }
+  if (lost) throw new Fault('库存', '官网提示空闲 GPU 不足或已被占用')
   if (!allowLoading && loading()) throw new Fault('加载', '页面仍在加载')
 }
 export function accountLabel() {
@@ -396,7 +424,7 @@ function stockOf(cell: HTMLElement) {
 }
 type HostRead = {
   target?: string
-  probe?: Pick<Guard, 'plan'> & { diskGB?: number }
+  probe?: Pick<Probe, 'plan' | 'diskGB' | 'onStock'>
   diagnostics?: boolean
 }
 export function hostRows(
@@ -428,7 +456,7 @@ export function hostRows(
         })
       : 0
   if (start === -1) return []
-  const at = documentAt(),
+  const at = inventoryAt(root),
     now = Date.now()
   const ids = new Set<string>()
   const result: { host: Host; label: HTMLElement }[] = []
@@ -450,6 +478,7 @@ export function hostRows(
     newline: number
     quantity: ReturnType<typeof stockOf>
   }
+  let pending: (typeof result)[number] | undefined
   const skipped: Basic[] = []
   function detail({ i, id, model, spec, newline, quantity }: Basic) {
     const row = rows[i]
@@ -491,6 +520,7 @@ export function hostRows(
       found = true
       result.length = 0
     }
+    if (eligible && probe.onStock && !found && !diagnostics) pending ??= { host, label }
     if (found || !probe) result.push({ host, label })
     else if (diagnostics) result[i] = { host, label }
   }
@@ -520,6 +550,7 @@ export function hostRows(
     else if (diagnostics) skipped.push(basic)
   }
   // 同一次同步读表内，只有未命中时才补齐缺货行。不得保留 DOM 引用到下轮。
+  if (!found && pending) return [pending]
   if (!found) for (const basic of skipped) detail(basic)
   return result
 }

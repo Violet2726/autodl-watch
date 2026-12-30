@@ -342,6 +342,15 @@ header strong {
   gap: 4px;
   white-space: nowrap;
 }
+#connection #focus {
+  gap: 0;
+}
+@media (max-width: 355px) {
+  #focus span {
+    display: none;
+  }
+}
+#float svg,
 #scan svg {
   width: 15px;
 }

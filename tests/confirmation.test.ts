@@ -382,3 +382,28 @@ test('提交前变价时小时费先同步、日费稍后出现，禁止点击�
   await assert.rejects(run(), /日费/)
   assert.deepEqual(events, [])
 })
+
+test('点创建后官网立即提示缺货，不再点继续或再次创建', async (t) => {
+  const { w, events, run } = await simulate('<div class="el-message el-message--error" role="alert">当前主机空闲 GPU 不足，请重新选择主机。</div>')
+  t.after(() => w.close())
+  await assert.rejects(run(), {kind:'库存'})
+  await assert.rejects(run(), /禁止重复/)
+  assert.deepEqual(events, ['first'])
+})
+test('点击继续后的官网警告只上报分类一次，切换来源后忽略迟到消息', async (t) => {
+  const { observeOrderNotice } = await import('../src/content/confirmation')
+  for (const kind of ['stock','error','navigated','hidden']) {
+    const w = install()
+    t.after(() => w.close())
+    const notices: string[] = []
+    observeOrderNotice(value => notices.push(value))
+    if (kind === 'navigated') w.history.pushState({}, '', '/console/instance/list')
+    if (kind === 'hidden') w.dispatchEvent(new w.Event('pagehide'))
+    document.body.insertAdjacentHTML('beforeend','<div class="el-message el-message--error">' +
+      (kind === 'stock' ? 'GPU 库存不足' : '不应上报的原始错误内容') + '</div>')
+    await new Promise<void>((ok) => setImmediate(ok))
+    document.body.append(document.createElement('p'))
+    await new Promise<void>((ok) => setImmediate(ok))
+    assert.deepEqual(notices, kind === 'stock' || kind === 'error' ? [kind] : [])
+  }
+})

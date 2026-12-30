@@ -14,6 +14,8 @@ const refresh = process.argv[3] === '--refresh'
 const replay = process.argv[4] === '--page'
 const dormant = process.argv[4] === '--idle'
 const timeline = dormant || process.argv[4] === '--lifecycle'
+const native = process.argv[4] === '--inventory' ? Number(process.argv[6] || 1) : 0
+if (process.argv[4] === '--inventory') assert.ok(native >= 0.1 && native <= 2)
 const discardFrozen = process.argv[6] === '--discard-frozen'
 const discardNow = process.argv[6] === '--discard-now'
 assert.ok(!(discardNow || discardFrozen) || process.argv[4] === '--lifecycle')
@@ -33,7 +35,7 @@ const shell =
   '<!doctype html><meta charset="utf-8"><style>body,td{white-space:pre-line}label,span{display:inline-block}</style><body>'
 
 // 第一种型号默认选中。每次切换后异步返回主机，加载途中的库存不算最终结果。
-function website(round, last, prompt, rowCount, stall, tail, race, replay) {
+function website(round, last, prompt, rowCount, stall, tail, race, replay, native) {
   const table = document.querySelector('.machine-table')
   const row = table.querySelector('tbody tr')
   const controls = document.querySelectorAll('.filter-item input[type=checkbox]')
@@ -108,6 +110,43 @@ function website(round, last, prompt, rowCount, stall, tail, race, replay) {
       if (round < last) location.reload()
       else new Image().src = '/done'
     })()
+    return
+  }
+  if (native) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'el-button refresh-inventory'
+    button.textContent = '刷新库存'
+    button.setAttribute('aria-busy', 'false')
+    const group = [...document.querySelectorAll('.filter-item')].find(
+      (e) => e.querySelector('.filter-label').innerText === 'GPU数量:'
+    )
+    group.append(button)
+    let number = 0
+    button.onclick = () => {
+      if (button.disabled || table.querySelector('.el-loading-mask')) return mark('unexpected')
+      mark('refresh')
+      number++
+      button.disabled = true
+      button.setAttribute('aria-busy', 'true')
+      const mask = document.createElement('div')
+      mask.className = 'el-loading-mask'
+      mask.style.cssText = 'width:40px;height:18px'
+      table.append(mask)
+      // 加载期间在旧行制造假阳性，只有最后一次完成时才真的有卡。
+      row.cells[3].textContent = '2 / 4'
+      setTimeout(() => {
+        row.cells[3].textContent = number === last - 1 ? '2 / 4' : '0 / 4'
+        mask.remove()
+        mark('painted')
+        if (number === last - 1) mark('available')
+      }, 400)
+      setTimeout(() => {
+        button.disabled = false
+        button.setAttribute('aria-busy', 'false')
+        mark('enabled')
+      }, 1000)
+    }
     return
   }
   // 从实际开始监听起计时，避免把慢机器仍在启动时的库存算成监听命中。
@@ -208,7 +247,8 @@ async function panel(
   poll,
   timeline,
   dormant,
-  discardBefore
+  discardBefore,
+  native
 ) {
   if (document.readyState !== 'complete')
     await new Promise((resolve) => window.addEventListener('load', resolve, { once: true }))
@@ -548,6 +588,7 @@ async function panel(
       return
     }
 
+    if (native) set('interval', String(native))
     set('models', model)
     if (dormant) {
       set('interval', '47')
@@ -832,6 +873,7 @@ function serve(u, res, req) {
         JSON.stringify(race) +
         ',' +
         JSON.stringify(replay) +
+        ',' + JSON.stringify(native) +
         ')</script>' +
         (refresh && round === 2
           ? `<script>
@@ -932,7 +974,8 @@ const { output: raw, version } = await runEdgeTrial(dist, {
           poll,
           timeline,
           dormant,
-          discardFrozen ? rounds : discardNow ? -1 : 0
+          discardFrozen ? rounds : discardNow ? -1 : 0,
+          native
         ]
           .map((v) => JSON.stringify(v))
           .join(',') +
@@ -979,6 +1022,23 @@ if (replay) {
     assert.ok(r.waitMs >= 1900 && r.waitMs < r.totalMs)
     assert.equal(events.length, 0)
     console.log(JSON.stringify({ version, round, listLoads, ...r }))
+  } else if (native) {
+    const times = (key) => events.filter((e) => e.key === key).map((e) => Number(e.time)).sort((a,b) => a-b)
+    const requests = times('refresh'), painted = times('painted'), picked = times('selected')
+    assert.equal(r.phase, 'READY', r.reason)
+    assert.equal(round, 1, '不能叠加整页刷新')
+    assert.equal(requests.length, rounds - 1)
+    assert.equal(painted.length, requests.length)
+    assert.equal(r.checks, rounds)
+    assert.equal(r.match, 'Z2机')
+    assert.equal(picked.length, 1)
+    assert.ok(!r.attempted && !events.some((e) => ['create','continue','unexpected'].includes(e.key)))
+    assert.ok(requests.every((v,i) => !i || v >= times('enabled')[i-1]))
+    const selectMs = picked[0] - painted.at(-1)
+    assert.ok(selectMs >= 0 && selectMs < 600, '选机不可等待按钮恢复')
+    console.log(JSON.stringify({version, interval: native, rowCount, round, checks:r.checks, requests, painted,
+      enabled:times('enabled'), selectMs, gaps: requests.slice(1).map((v,i) => v-requests[i]),
+      matched:r.match, writes:r.writes, errors:r.errors, attempted:r.attempted}))
   } else if (recovery) {
     assert.equal(events.filter((e) => e.key === 'stalled').length, 1)
     assert.deepEqual(r.single, ['PAUSED', 'READY', 1])

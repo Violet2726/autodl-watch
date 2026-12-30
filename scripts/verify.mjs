@@ -141,6 +141,8 @@ for (const name of ['panel.html', 'audio.html']) {
       assert.equal(nodes('dialog').length, 6)
       assert.equal(nodes('header button#version[aria-controls="updates"][aria-haspopup="dialog"]').length, 1)
       assert.equal(nodes('#updates input#autoUpdate:not([checked])').length, 1)
+      assert.match(window.document.getElementById('updatePrivacy').textContent, /默认开启/)
+      assert.equal(nodes('#connection button#float[hidden]').length, 1)
       for (const id of ['downloadUpdate', 'reloadUpdate'])
         assert.equal(nodes('#updates #' + id + '[hidden]').length, 1)
       for (const card of nodes('dialog')) {
@@ -225,6 +227,8 @@ for (const name of names.filter((n) => n.endsWith('.js'))) {
   )
   if (name === 'content.js') {
     assert.equal((code.match(/\.click\(\)/g) ?? []).length, 1)
+    assert.match(code, /attachShadow\(\{mode:"closed"\}\)/)
+    assert.doesNotMatch(code, /watch-panel|\binnerHTML\b|\bouterHTML\b|insertAdjacentHTML|chrome\.sidePanel/)
     assert.doesNotMatch(code, /https?:\/\/(?!www\.autodl\.com)/)
   }
 }

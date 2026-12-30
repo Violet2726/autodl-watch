@@ -171,7 +171,7 @@ async function probe({ setup, list, plan, source, host, scope, site, key, versio
       step = 'protected updates'
       $('version').click()
       check(
-        $('updates').open && !$('updateGuard').hidden && $('checkUpdate').disabled && $('autoUpdate').disabled
+        $('updates').open && !$('updateGuard').hidden && $('checkUpdate').disabled && $('autoUpdate').checked && !$('autoUpdate').disabled
       )
       $('updates').close()
       for (const op of ['check', 'automatic', 'enable', 'download', 'reload']) {
@@ -207,7 +207,8 @@ async function run(folder, setup) {
     const sha = {
       '1.5.1': '3ef53ea568984c33ea181f07a0246d03e8498e9f46c2d346ce2aee1e38a20959',
       '1.6.1': '2a1ec7d62251fe9aa15f7edb33eeae145ac8aafa789f3d126f86c832fb229b8a',
-      '1.6.2': 'e52888aea4dd0f578df0dd9f972940bb29f41bc54b28427bd33d042e2339d446'
+      '1.6.2': 'e52888aea4dd0f578df0dd9f972940bb29f41bc54b28427bd33d042e2339d446',
+      '1.7.0': '1fa0be3531ad6d0686b75cabd594614f7d93c936b16be7383ac30eb0a95763ee'
     }[manifest.version]
     assert.equal(createHash('sha256').update(read('worker.js')).digest('hex'), sha)
   } else assert.equal(manifest.version, JSON.parse(readFileSync('manifest.json', 'utf8')).version)

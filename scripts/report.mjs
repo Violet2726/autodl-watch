@@ -16,10 +16,11 @@ const version = JSON.parse(readFileSync('manifest.json')).version
 const scenarios = ['off', 'ok', 'timeout', 'error']
 const names = ['关闭', '正常受理', '超时', 'HTTP 503']
 const sides = ['before', 'after']
+const controlOrder = ['before','after','button','button','after','before']
 const baseline = {
-  version: '1.6.2',
-  commit: '907bfd16335fd43d6aabe814d73d133b5b996847',
-  edge: '66acdabee55ce8c68c1fa4b08b2fed0a074715940a17c185df9f1dc1df8774d5'
+  version: '1.7.0',
+  commit: 'b51c790decd1c1f1ced5c5caa492328cc3d081d9',
+  edge: 'a14b9888b4e4cb50c25a95450acab9983c548f95b2da8310d5ffb91f82cb917f'
 }
 const definitions = {
   paid: ['measure', '250', 5, 'normal'],
@@ -217,7 +218,7 @@ function collect(directory) {
     'docs/preview-dark.png',
     'docs/preview-order.png',
     'docs/preview-narrow.png',
-    'docs/preview-update.png'
+    'docs/preview-mini.png', 'docs/preview-folded.png', 'docs/preview-update.png'
   ])
   const steady = sides.map((side) => {
     const prefix = side === 'before' ? 'initial-soak' : 'final-soak'
@@ -240,7 +241,21 @@ function collect(directory) {
     builds,
     runs: runs.sort((a, b) => a.start - b.start),
     steady,
+    control: controlOrder.map((mode, i) => {
+      const prefix = 'control/' + (i+1) + '-' + mode
+      return {
+        mode,
+        code: JSON.parse(read(prefix + '.exit')),
+        watch: JSON.parse(read(prefix + '.jsonl').split(/\r?\n/).at(-1)),
+        memory: read(prefix + '.memory').split(/\r?\n/).map((line) => JSON.parse(line))
+      }
+    }),
     navigation,
+    inventory: [0.1, 0.5, 1].map((interval) => JSON.parse(read('inventory-' + interval + '.json'))),
+    orders: read('order.jsonl').split(/\r?\n/).map((row) => JSON.parse(row)),
+    orderTool: digest('scripts/edge-order.mjs'),
+    mini: JSON.parse(read('mini.json')),
+    miniTool: digest('scripts/edge-mini.mjs'),
     ui,
     images,
     interrupted,
@@ -257,7 +272,7 @@ function validate(data) {
       'docs/preview-dark.png',
       'docs/preview-order.png',
       'docs/preview-narrow.png',
-      'docs/preview-update.png'
+      'docs/preview-mini.png', 'docs/preview-folded.png', 'docs/preview-update.png'
     ])
   )
   assert.deepEqual(ui.errors, [])
@@ -320,13 +335,64 @@ function validate(data) {
   assert.deepEqual(builds.after, dist(), '受测扩展与发行目录不一致')
   assert.equal(
     sha(JSON.stringify(sorted(builds.before))),
-    'b36f68137e78396fe1274af1b3123c80c3fc178949579b6550ff3c1f83d4ab9f'
+    '0da564badfbc44883b91dc254c54d4c0efe5eee5fc714649ff34ac862dae2c12'
   )
   assert.deepEqual(
     runs.map((r) => [r.task, r.index, r.side, r.mail]),
     expectedOrder()
   )
   assert.ok(runs.every((r, i) => !i || r.start >= runs[i - 1].finish))
+  assert.deepEqual(data.inventory.map((r) => r.interval), [0.1, 0.5, 1])
+  for (const r of data.inventory) {
+    const n = r.interval === 0.1 ? 32 : 12
+    assert.equal(r.version, version)
+    assert.ok(r.round === 1 && r.rowCount === 10 && r.checks === n && r.writes === n - 1)
+    assert.ok(!r.attempted && !r.errors && r.matched === 'Z2机')
+    assert.equal(r.requests.length, n - 1)
+    assert.equal(r.painted.length, n - 1)
+    assert.ok(r.enabled.length >= n - 2 && r.enabled.length <= n - 1)
+    assert.equal(r.gaps.length, n - 2)
+    assert.ok(r.requests.every((t, i) =>
+      Number.isSafeInteger(t) && r.painted[i] >= t &&
+      (!i || (r.gaps[i - 1] === t - r.requests[i - 1] && t >= r.enabled[i - 1] &&
+        t >= r.painted[i - 1] + r.interval * 1000 - 2))))
+    assert.ok(r.selectMs >= 0 && r.selectMs < 600)
+  }
+  assert.equal(data.miniTool, digest('scripts/edge-mini.mjs'))
+  const mini = data.mini
+  assert.equal(mini.version, version)
+  assert.ok(mini.restored && mini.paused && mini.returned && !mini.attempted)
+  assert.ok(mini.width === 980 && mini.moved.x < mini.card.x && mini.moved.y > mini.card.y)
+  assert.ok(mini.folded.width < mini.card.width && mini.folded.height < mini.card.height)
+  assert.ok(mini.small.x + mini.small.width/2 <= 260 && mini.small.y + mini.small.height/2 <= 425)
+  assert.equal(data.orderTool, digest('scripts/edge-order.mjs'))
+  assert.deepEqual(data.orders.map((r) => r.stage), ['create', 'continue'])
+  for (const r of data.orders) {
+    const t = r.trace
+    assert.equal(r.version, version)
+    assert.ok(r.phase === 'VERIFYING' && r.locked && r.clicksProtected && r.stock && r.checks === 2)
+    for (const k of ['refresh','available','selected','create','shortage']) assert.equal(t[k].length, 1)
+    assert.equal(t.continue?.length ?? 0, r.stage === 'continue' ? 1 : 0)
+    const events = [t.refresh, t.available, t.selected, t.create, t.continue ?? [], t.shortage].flat()
+    assert.ok(events.every((v,i) => Number.isSafeInteger(v) && (!i || v >= events[i-1])))
+  }
+  assert.deepEqual(data.control.map((r) => r.mode), controlOrder)
+  let end = 0
+  for (const r of data.control) {
+    const w = r.watch
+    memory(r)
+    assert.equal(r.code, 0)
+    assert.equal(w.version, r.mode === 'before' ? baseline.version : version)
+    assert.ok(r.memory[0][10] >= end && !w.attempted && w.rowCount === 250 && !w.errors)
+    end = r.memory.at(-1)[10]
+    if (r.mode === 'button') {
+      assert.ok(w.interval === 1 && w.round === 1 && w.checks === 12 &&
+        w.requests.length === 11 && w.painted.length === 11 && w.writes === 11 && w.matched === 'Z2机')
+    } else {
+      assert.ok(w.interval === 1 && w.round === 12 && w.checks === 13 &&
+        w.writes === 12 && !w.clicks.length && w.phase === 'READY')
+    }
+  }
   const nav = data.navigation
   assert.equal(nav.version, version)
   assert.ok(nav.round === 2 && nav.listLoads === 2 && nav.clone === 'R2机' && nav.list === '刷新后')
@@ -385,7 +451,7 @@ function validate(data) {
         'help',
         'plans',
         'run',
-        ...(r.side === 'after' ? ['updates'] : [])
+        'updates'
       ])
       for (const xs of Object.values(r.dialogs)) assert.equal(xs.length, 30)
       continue
@@ -464,7 +530,7 @@ function summary(data) {
   const out = [
     '# AutoDL Watch ' + version + ' 性能分布',
     '',
-    '基线为 v1.6.2 本机安装包（提交 `907bfd1`）。每行比较同一条件下的两个版本，均由[脱敏原始记录](samples.json.gz)复算。详细口径见[测试报告](test-report.md)。',
+    '基线为 v' + baseline.version + ' 正式安装包（提交 `' + baseline.commit.slice(0, 7) + '`）。每行比较同一条件下的两个版本，均由[脱敏原始记录](samples.json.gz)复算。详细口径见[测试报告](test-report.md)。',
     '',
     '隔离 Edge 主动延迟了实例列表。侧栏在测试端观测到的 ' +
       data.navigation.waitMs +
@@ -475,6 +541,46 @@ function summary(data) {
     '每格为 **P50 / P95 / P99 / 最小值–最大值**，时间为毫秒，其余单位见行名。差值为新版中位数减去基线中位数。P50 取中位数，P95、P99 取向上取整的经验秩。n 为每个版本的观测数，同一配置内的重复读数相关。n 小于 100 时 P99 等于最大值。',
     ''
   ]
+  out.push(
+    '## 官网按钮时序的隔离回放',
+    '',
+    '每组只载入一个 10 行选机文档。夹具在点击后约 400 毫秒结束表内加载，约 1 秒才再次启用按钮。加载中制造临时假库存，末轮放出真实可选行。这里的计时从模拟网页控件回调开始，无法推断官网服务器刷新频率。',
+    '',
+    '| 读完后等待 | 点击 / 完成 | 实际点击间隔 n | 实际间隔分布 | 点击到表格完成分布 | 末轮有卡到选中 |',
+    '|---|---:|---:|---|---|---:|'
+  )
+  for (const r of data.inventory) {
+    out.push('| ' + [r.interval + ' 秒', r.requests.length + ' / ' + r.painted.length,
+      r.gaps.length, format(r.gaps), format(r.painted.map((t,i) => t-r.requests[i])), r.selectMs].join(' | ') + ' |')
+  }
+  out.push('', '## 提交阶段掉卡的隔离回放', '',
+    '| 网页报错时机 | 有卡至点选 | 有卡至模拟创建 | 创建 / 继续次数 | 最终状态 |',
+    '|---|---:|---:|---|---|')
+  for (const r of data.orders) {
+    const t = r.trace
+    out.push('| ' + [r.stage === 'create' ? '创建后立即' : '继续后异步', t.selected[0]-t.available[0],
+      t.create[0]-t.available[0], '1 / ' + (t.continue?.length ?? 0), '已锁定，待核对'].join(' | ') + ' |')
+  }
+  out.push('', '每种报错只做功能验证，不能据此估计成功率或尾延迟。', '')
+  const mini = data.mini
+  const size = (c) => c.width + ' × ' + c.height
+  out.push('## 网页内悬浮窗', '',
+    '展开 ' + size(mini.card) + '，收起 ' + size(mini.folded) +
+    '，窄窗口展开 ' + size(mini.small) + '，单位为 CSS 像素。挂载前后测试页面的视口宽度保持 ' +
+    mini.width + '。验证了拖动、换文档恢复、暂停、隐藏和返回侧栏。' +
+    (mini.closeAPI ? '本机支持自动收起侧栏。' : '本机需要手动收起侧栏。'), '')
+  out.push('## 重载与原地刷新短组复核', '',
+    '每组 250 行、等待 1 秒，独立启动，六次会话按表内顺序串行。整页组含首次加载及 11 次重载，收到最后一次库存变化后另读一次。原地组含首次加载及 11 次刷新，末轮直接出现候选。两种模拟页的资源、加载延迟和事件不同，只在相同页面内作版本比较。', '',
+    '| 顺序 | 版本 | 模拟页 | 文档数 | 读表 | CPU 秒 | 墙钟秒 | 峰值私有 MiB | 系统 CPU 中位数 % |',
+    '|---:|---|---|---:|---:|---:|---:|---:|---:|')
+  for (const [i,r] of data.control.entries()) {
+    const { watch:w, memory:m } = r
+    out.push('| ' + [
+      i+1,w.version, r.mode === 'button' ? '原地刷新' : '整页重载', w.round, w.checks, m.at(-1)[1], m.at(-1)[0],
+      Math.max(...m.map((x) => x[2])), distribution(m.map((x) => x[7]))[0]
+    ].join(' | ') + ' |')
+  }
+  out.push('')
   function heading(title) {
     out.push(
       '## ' + title,
@@ -513,6 +619,16 @@ function summary(data) {
       }
     out.push('')
   }
+  function sourceTiming(c) {
+    const [, click, selection] = c.wire.findLast((item) => item[0] === 'select')
+    const [, from, duration] = c.wire.findLast((item) => item[0] === 'scan')
+    assert.ok([click, selection, from, duration].every(Number.isFinite))
+    return {
+      start: from-click,
+      duration,
+      overlap: Math.max(0, Math.min(click+selection, from+duration) - Math.max(click,from))
+    }
+  }
   table(
     'paid',
     '250 行同价，库存出现至模拟订单',
@@ -524,6 +640,9 @@ function summary(data) {
       ['到货至后台信号', 'wake'],
       ['至候选', 'candidate'],
       ['至选中', 'select'],
+      ['点选指令至最终来源请求发起', (c) => sourceTiming(c).start],
+      ['最终来源请求耗时', (c) => sourceTiming(c).duration],
+      ['点选与最终来源请求重叠', (c) => sourceTiming(c).overlap],
       ['至核价回信', 'quote'],
       ['选中至核价回信', (c) => c.quote - c.select],
       ['页面发出报价至后台收到', (c) => c.quote - c.content.sentQuote],

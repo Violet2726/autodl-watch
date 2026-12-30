@@ -33,6 +33,7 @@ function mock() {
         assert.equal(env.job?.phase, 'CONFIRMING')
         assert.ok(env.job?.attempted)
         if (env.fault === 'unknown') throw new Fault('网络', '结果不明')
+        if (env.fault === 'taken') throw new Fault('库存', '官网提示空闲 GPU 不足或已被占用')
       }
       if (env.fault === 'login') throw new Fault('登录', '需要登录')
       if (env.fault === 'offline') throw new Fault('网络', '断线')
@@ -49,6 +50,7 @@ function mock() {
         if (env.fault === 'expiredSource') env.now += 25000
         if (env.fault === 'updated') p.hosts[0].cents = 411
       }
+      if (c.op === 'select' && env.fault === 'afterPick') p.hosts[0].cents = 320
       if (c.op === 'select' && env.fault === 'count') p.count++
       if (c.op === 'select' && env.fault === 'baseline') env.list.sources.push(target)
       for (const h of p.hosts) {
@@ -553,7 +555,7 @@ test('首行库存合格但单卡价缺失、为零或整机溢出时，选择�
 })
 
 test('只有未报价行时单轮解释原因，持续模式等报价更新，不点选或误报费用异常', async () => {
-  for (const mode of ['watch', 'simulate', 'once'] as const) {
+  for (const mode of ['watch', 'simulate'] as const) {
     const { env, start, resume } = mock()
     env.clone.hosts[0].cents = null
     await start(mode, true, true)
@@ -565,7 +567,7 @@ test('只有未报价行时单轮解释原因，持续模式等报价更新，�
     env.clone.hosts[0].cents = 1000
     await resume('change')
     assert.equal(env.job?.picked?.cents, 1000)
-    assert.equal(env.job?.phase, mode === 'watch' ? 'READY' : 'VERIFYING')
+    assert.equal(env.job?.phase, 'READY')
   }
 })
 
@@ -612,4 +614,28 @@ test('最终只读核对要求同一文档、同机同规格和有效时间，�
       assert.ok(!env.notes.includes('发现符合条件的主机'))
     }
   }
+})
+
+test('单次抢卡先点选只有库存未显示单价的主机，读取点选后生成的有效费用再提交', async () => {
+  const { env, start } = mock()
+  env.clone.hosts[0].cents = null
+  env.fault = 'afterPick'
+  await start('once', true, true)
+  assert.equal(env.calls.filter(c => c === 'select').length, 1)
+  assert.equal(env.calls.filter(c => c === 'confirmOnce').length, 1)
+  assert.equal(env.job!.picked?.cents, 320)
+  assert.equal(env.job!.phase, 'VERIFYING')
+})
+test('创建指令后出现明确缺货也只允许核对，不恢复监测或重复付费', async () => {
+  const { env, start, resume } = mock()
+  env.fault = 'taken'
+  await start('once', true, true)
+  assert.equal(env.job!.phase, 'VERIFYING')
+  assert.match(env.job!.reason, /库存.*锁定/)
+  assert.ok(env.job!.attempted && env.job!.picked)
+  await resume('alarm')
+  await resume('change')
+  await resume('resume')
+  assert.equal(env.calls.filter(c => c === 'confirmOnce').length, 1)
+  assert.equal(env.notes.length, 1)
 })

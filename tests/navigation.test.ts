@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { install, listMarkup, plan, source } from './fixture'
 import { execute } from '../src/content/actions'
-import { account, sourceDisk } from '../src/content/dom'
+import { account, sourceDisk, documentAt, inventoryAt } from '../src/content/dom'
 
 function mockMenu(quota: number, sparse = false) {
   const html = listMarkup.replace(
@@ -294,4 +294,147 @@ test('源盘由双零变为正数后继续补齐付费容量，最终复核不�
   assert.ok(page.kind === 'list' && page.sources[0].diskGB === 30)
   assert.equal(reads, 1)
   assert.equal(panel.hidden, true)
+})
+
+async function refreshFixture() {
+  const w = install()
+  if (document.readyState !== 'complete')
+    await new Promise<void>((ok) => w.addEventListener('load', () => ok(), { once: true }))
+  const group = document.querySelectorAll('.filter-item')[1]
+  const button = document.createElement('button')
+  button.type = 'button'
+  button.className = 'el-button refresh-inventory'
+  button.setAttribute('aria-busy', 'false')
+  button.textContent = ' 刷新库存'
+  group.append(button)
+  const table = document.querySelector<HTMLElement>('.machine-table')!
+  const stock = table.querySelectorAll('tbody td')[3]
+  stock.textContent = '0 / 4'
+  const mask = document.createElement('div')
+  mask.className = 'el-loading-mask'
+  mask.getBoundingClientRect = () => new w.DOMRect(0, 0, 100, 50)
+  const ctrl = new AbortController()
+  const cmd = { op: 'reloadCheck' as const, account: await account(), sourceId: source.id, plan,
+    until: Date.now() + 60000, refresh: true as const }
+  const run = () => execute(cmd, ctrl.signal)
+  const start = () => {
+    button.disabled = true
+    button.setAttribute('aria-busy', 'true')
+    table.append(mask)
+  }
+  return { w, button, stock, mask, ctrl, cmd, run, start }
+}
+
+test('官网原地刷新以表内加载完成为准，冷却不挡选机，旧文档只更新库存时间', async (t) => {
+  const { w, button, stock, mask, run, start } = await refreshFixture()
+  t.after(() => w.close())
+  const old = Date.now() - 30000
+  Object.defineProperty(w.performance, 'timeOrigin', { value: old })
+  let clicks = 0
+  button.onclick = () => {
+    clicks++
+    start()
+    stock.textContent = '4 / 4'
+    setTimeout(() => {
+      stock.textContent = '2 / 4'
+      mask.remove()
+    }, 30)
+  }
+  const began = Date.now()
+  const page = await run()
+  assert.ok(page.kind === 'clone' && page.refreshed)
+  assert.equal(page.hosts[0].free, 2)
+  assert.equal(page.hosts[0].at, inventoryAt())
+  assert.ok(page.hosts[0].at >= began && page.hosts[0].at <= Date.now())
+  assert.equal(documentAt(), old)
+  assert.equal(button.getAttribute('aria-busy'), 'true')
+  const next = await run()
+  assert.ok(next.kind === 'clone' && !next.refreshed && next.hosts[0].at === page.hosts[0].at)
+  assert.equal(clicks, 1)
+  document.querySelector('.machine-table')!.replaceWith(document.createElement('div'))
+  assert.equal(inventoryAt(), old)
+})
+
+test('只读指令、重复或伪装的刷新控件、筛选不符均不点击', async (t) => {
+  for (const issue of ['read', 'disabled', 'duplicate', 'submit', 'form', 'model', 'owner', 'label']) {
+    const { w, button, stock, cmd, run } = await refreshFixture()
+    t.after(() => w.close())
+    let clicks = 0
+    button.onclick = () => { clicks++ }
+    if (issue === 'read') {
+      const p = await execute({ ...cmd, refresh: undefined }, new AbortController().signal)
+      assert.ok(p.kind === 'clone' && !p.refreshed)
+    } else if (issue === 'disabled') {
+      button.disabled = true
+      button.setAttribute('aria-busy','true')
+      setTimeout(() => (stock.textContent = '2 / 4'), 20)
+      const page = await run()
+      assert.ok(page.kind === 'clone' && page.hosts[0].free === 2 && !page.refreshed)
+    } else {
+      if (issue === 'duplicate') button.after(button.cloneNode(true))
+      if (issue === 'submit') button.type = 'submit'
+      if (issue === 'form') {
+        const form = document.createElement('form')
+        button.before(form)
+        form.append(button)
+      }
+      if (issue === 'owner') document.querySelector('.filter-item')!.append(button)
+      if (issue === 'model') document.querySelector<HTMLInputElement>('.filter-item input[type=checkbox]')!.checked = false
+      if (issue === 'label') button.textContent = '创建并开机'
+      await assert.rejects(run(), Error, issue)
+    }
+    assert.equal(clicks, 0)
+    assert.equal(inventoryAt(), documentAt())
+  }
+})
+
+test('刷新失败、控件单独变化、加载未结束、身份或筛选变化不能采用旧库存', async (t) => {
+  for (const issue of ['account','plan','warning','button','abort','table']) {
+    const { w, button, stock, mask, ctrl, run, start } = await refreshFixture()
+    t.after(() => w.close())
+    let clicks = 0
+    button.onclick = () => {
+      clicks++
+      if (issue === 'button') button.setAttribute('aria-busy', 'true')
+      else start()
+      stock.textContent = '4 / 4'
+      setTimeout(() => {
+        if (issue === 'abort' || issue === 'button') return ctrl.abort()
+        if (issue === 'account') document.querySelector('.user-info span')!.textContent = 'other'
+        if (issue === 'table') document.querySelector('.machine-table')!.remove()
+        if (issue === 'plan') document.querySelector<HTMLInputElement>('.filter-item input[type=checkbox]')!.checked = false
+        if (issue === 'warning') document.body.insertAdjacentHTML('beforeend','<div class="el-message">请求频繁</div>')
+        mask.remove()
+      }, 20)
+    }
+    await assert.rejects(run(), Error, issue)
+    assert.equal(clicks, 1)
+    assert.equal(inventoryAt(), documentAt())
+  }
+})
+
+test('点击仅触发按钮冷却，未观察到主机表真实加载时超时退出，不采用旧行或再次点击', async (t) => {
+  const { w, button, stock, run } = await refreshFixture()
+  t.after(() => w.close())
+  let submit!: () => void
+  const sent = new Promise<void>((ok) => { submit=ok })
+  let count=0
+  button.onclick = () => {
+    count++
+    button.disabled=true
+    button.setAttribute('aria-busy','true')
+    stock.textContent='2 / 4'
+    submit()
+  }
+  t.mock.timers.enable({apis:['setTimeout']})
+  const pending = run()
+  await sent
+  await new Promise((r)=>setImmediate(r))
+  button.disabled=false
+  button.setAttribute('aria-busy','false')
+  await new Promise((r)=>setImmediate(r))
+  t.mock.timers.tick(8000)
+  await assert.rejects(pending,/未确认官网库存刷新完成/)
+  assert.equal(count,1)
+  assert.equal(inventoryAt(),documentAt())
 })

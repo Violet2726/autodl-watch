@@ -1116,3 +1116,23 @@ test('数据盘详情浮层由多个按钮共用时不采信其容量', async (t
     /引用|归属|标识|唯一|共用/
   )
 })
+
+test('仅完整缺货短句触发库存退避，未知、限流、余额、混合消息不可吞掉', (t) => {
+  const w = install()
+  t.after(() => w.close())
+  const messages = document.createElement('div')
+  document.body.append(messages)
+  for (const [message, kind] of [
+    ['空闲 GPU 不足', '库存'], ['当前主机空闲 GPU 数量不足，请重新选择。', '库存'],
+    ['库存不足，余额不足', '费用'], ['库存不足，请稍后再试', '权限'],
+    ['库存不足，请确认是否付费购买', '网页'], ['部分主机已售出', '网页']
+  ]) {
+    messages.innerHTML = '<div class="el-message">' + message + '</div>'
+    assert.throws(() => inspectSafety(), {kind})
+  }
+  messages.innerHTML = '<div class="el-message">库存不足</div><div role="alert">访问频繁</div>'
+  assert.throws(() => inspectSafety(), {kind:'权限'})
+  w.history.pushState({}, '', '/console/instance/list')
+  messages.innerHTML = '<div class="el-message">库存不足</div>'
+  assert.throws(() => inspectSafety(), {kind:'网页'})
+})

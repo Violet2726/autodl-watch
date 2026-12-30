@@ -25,6 +25,7 @@ const run = spawnSync(
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-background-networking',
+    '--host-resolver-rules=MAP api.github.com ~NOTFOUND',
     '--user-data-dir=' + join(stage, 'profile'),
     '--load-extension=' + extension,
     '--dump-dom',
