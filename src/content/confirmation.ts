@@ -9,7 +9,7 @@ const boxSelector = '.el-overlay.is-message-box > .el-message-box[aria-modal=tru
 function permitted(text: string, cmd: Confirm) {
   const normalized = text.replaceAll('（', '(').replaceAll('）', ')').replaceAll('，', ',').replace(/。$/, '')
   const { gpu, vram, cuda, driver } = cmd.expected
-  if (!driver || /^99(?:\.|$)/.test(cuda)) return false
+  if (!versionOK(driver, '') || /^99(?:\.|$)/.test(cuda)) return false
   if (normalized === '您当前选择的为Ada架构的GPU(40系列、H800等),该架构的GPU需使用CUDA11.3及以上版本的CUDA')
     return ((gpu === 'RTX 4090' && vram === 24) || (gpu === 'vGPU-32GB' && vram === 32)) && versionOK(cuda, '11.3')
   return (

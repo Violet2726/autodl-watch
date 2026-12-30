@@ -456,7 +456,7 @@ function draft(): Plan | string {
     if (!item)
       return lastSource ? '上次来源不可用或规格已变化，请核对列表后重新选择' : '请选择一个已关机的源实例'
     if (item.status !== '已关机') return '该来源未关机，请切换到已关机的实例'
-    if (mode !== 'watch' && !p.complete) return '请清空列表筛选并在同一页显示全部实例'
+    if (mode === 'once' && !p.complete) return '请清空列表筛选并在同一页显示全部实例'
   }
   try {
     const plan = fromForm()
@@ -646,10 +646,8 @@ function renderRows() {
         (!val('source') || val('source') === j.sourceId) &&
         p.sources.some((x) => x.id === j.sourceId)))
   const rows = useJob ? j.hosts : p?.kind === 'clone' ? p.hosts : []
-  write(
-    'total',
-    useJob && rows.length && (!busy(j) || j.phase === 'BACKOFF') ? '历史 ' + rows.length : rows.length
-  )
+  const count = !useJob && p?.kind === 'clone' ? (p.scanned ?? rows.length) : rows.length
+  write('total', useJob && count && (!busy(j) || j.phase === 'BACKOFF') ? '历史 ' + count : count)
   if ($('hosts').hidden || document.visibilityState === 'hidden') return
   let plan: Plan | undefined
   try {
@@ -685,9 +683,9 @@ function renderRows() {
     : !useJob && p?.kind === 'clone'
       ? p.loading
         ? '正在等待主机表与网页筛选同步。'
-        : '当前网页暂未显示主机行，请在加载完成后重读。'
+        : p.scanned ? '正在读取主机详情…' : '当前网页暂未显示主机行，请在加载完成后重读。'
       : useJob && j.last
-        ? '本轮未读到主机行。'
+        ? '本轮没有足量候选。等卡时仅展示空闲卡数足够的主机。'
         : '读取克隆选机页后，这里会显示已加载的主机。'
   const rule = useJob ? j.mode : mode
   const stockOnly = rule === 'watch'
@@ -841,8 +839,7 @@ function picked(j?: Job) {
       j.plan.region +
       (order ? '\n上次核实的整机报价 ' : '\n网页整机报价 ') +
       formatMoney(total) +
-      '/时 · 无额外日费' +
-      (order && j.attempted && j.last ? '\n匹配至提交准备 ' + (j.attempted - j.last) + ' 毫秒' : '')
+      '/时 · 无额外日费'
   )
   if (j.result) write('outcome', j.result.id ? j.result.id + ' · ' + j.result.status : j.result.status)
   visible('outcome', !!j.result)
@@ -1046,9 +1043,7 @@ function render(state: State) {
       ? !h
         ? hits
           ? '有库存，待核价'
-          : j.hosts.length
-            ? '本轮未匹配'
-            : '本轮未读到主机行'
+          : '本轮未匹配'
         : j.mode === 'watch'
           ? '发现匹配库存'
           : '模拟命中'
@@ -1063,7 +1058,7 @@ function render(state: State) {
     j?.result?.id ??
     (h && j?.phase === 'READY'
       ? h.id + ' · ' + h.gpu + ' × ' + j.plan.count +
-        (j.picked ? ' · ' + formatMoney(hourly(h, j.plan.count)) + '/时' : ' · 未选机')
+        (j.picked ? ' · ' + formatMoney(hourly(h, j.plan.count)) + '/时' : ' · 扩展未点选')
       : j?.phase === 'READY'
         ? '仅查一轮，未提交'
         : '')
@@ -1131,6 +1126,7 @@ function view(name: string) {
   timing()
   renderRows()
   if (name === 'logs') renderLogs()
+  if (name === 'hosts' && s.bind?.page.kind === 'clone' && s.bind.page.scanned) pageSync?.schedule()
   document.querySelector('main')!.scrollTop = 0
 }
 for (const b of document.querySelectorAll<HTMLButtonElement>('[data-view]'))
@@ -2010,6 +2006,7 @@ void chrome.storage.local
             const r = await chrome.runtime.sendMessage({
               channel: 'watch-panel',
               op: 'autoScan',
+              summary: $('hosts').hidden,
               input: waiting
             })
             if (closed || !canEdit(s.job)) return true
@@ -2018,7 +2015,7 @@ void chrome.storage.local
                 waiting = r.waiting
                 drawConnection()
               }
-              return !r.retry
+              return !r.retry && ($('hosts').hidden || s.bind?.page.kind !== 'clone' || !s.bind.page.scanned)
             }
             if (!s.bind && (last || r?.message?.includes('读取当前页'))) {
               if (last) waiting = undefined

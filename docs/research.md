@@ -1,4 +1,4 @@
-# AutoDL Watch 1.8.4 网页适配
+# AutoDL Watch 1.9.0 网页适配
 
 扩展仅操作 `https://www.autodl.com` 上的可见网页。定位依据是页面路径、控件关系、列名、选中状态和可见文本。表头、身份或费用无法唯一核实时，停止相关操作。
 
@@ -10,9 +10,9 @@
 
 ## 证据来源与限制
 
-2026 年 12 月 30 日查阅了平台的[同地区迁移说明](https://autodl.com/docs/migrate_instance_2/)、[充值与计费说明](https://autodl.com/docs/price/)与[服务协议](https://www.autodl.com/docs/agreements/)。公开说明支持先关闭来源、以系统盘为模板、可选复制数据盘的流程。未找到统一适用于所有用户的自动刷新频率或自动下单许可。
+2026 年 12 月 31 日复核了平台的[同地区迁移说明](https://autodl.com/docs/migrate_instance_2/)、[充值与计费说明](https://autodl.com/docs/price/)与[服务协议](https://www.autodl.com/docs/agreements/)。公开说明支持先关闭来源、以系统盘为模板、可选复制数据盘的流程。未找到统一适用于所有用户的自动刷新频率或自动下单许可。
 
-在已登录的 Edge 中验证了实例列表和临时克隆表单。本人确认许可后，以每轮读完等待 1 秒的设置做短时监控。只操作网页可见控件，未点击创建，未修改源实例。已启用的本人邮箱接收了命中和异常暂停提醒。没有将账号、页面原文、访问参数或邮件配置收录到测试样本。
+在已登录的 Edge 中验证了实例列表和临时克隆表单。本人确认许可后，以每轮读完等待 1 秒的设置做短时监控。只操作网页可见控件，未点击创建，未修改源实例。已启用的本人邮箱收到两次库存提醒。没有将账号、页面原文、访问参数或邮件配置收录到测试样本。
 
 - 「查看详情」通过 `ariadescribedby` 指向详情浮层。实机中，同一编号还出现在普通提示上。仅在 `.el-popover[role=tooltip]` 中要求唯一，保留同类隐藏副本与多个按钮引用的冲突检查。悬停已关机实例后可见免费、付费容量以及 SSD 标记。若多个按钮共用同一标识无法归属，停止读取。双零仅视为可能的加载占位。
 - 表单初次显示时系统盘选中且不可取消，数据盘未勾选，稀疏优化关闭。扩展默认双盘是产品选择，进入已有克隆页时以官网选项为准。
@@ -42,8 +42,8 @@
 | 目标 | 网页依据 | 判断规则 |
 | --- | --- | --- |
 | 地区、卡数、型号 | `.create-wrap .select-server` 中的 `.filter-item` 与 `.filter-label` | 读取选中的地区与卡数。去除型号后的库存数字后，标签文本须与复选框值一致，排除「全部」 |
-| 主机 | `.machine-table` 中的 `.machineId`、单选框和「空闲GPU」列 | 仅检查当前已加载的行。按网页顺序选第一台同机空闲卡数足够、控件可用、符合方案且单价可核实的主机 |
-| 配置 | 算力型号、显存、每 GPU 分配、CPU 型号、硬盘、驱动与 CUDA 列 | 核对完整字段、单位、正数和版本格式，扩容余量可为 0。缺少显存或驱动、CUDA 显示为 `99` 等异常行不参与选机 |
+| 主机 | `.machine-table` 中的 `.machineId`、单选框和「空闲GPU」列 | 仅检查当前已加载的行。同机空闲卡数、控件和方案满足时，监控直接提醒。模拟与抢卡按网页顺序优先首台已报价候选，没有时试选首台待报价候选 |
+| 配置 | 算力型号、显存、每 GPU 分配、CPU 型号、硬盘、驱动与 CUDA 列 | 核实整机账单需要的每卡 CPU、内存与免费容量。可扩容余量、驱动和 CUDA 下限只按填写内容判断，CUDA 99 不能证明达到指定门槛。显存与版本仍用于核实已知的兼容提示 |
 | 价格 | `.price-slot .price`、`.desc-right .item`、`.pay-wrap .sum` | 排除划线价。按分核对单卡现价乘卡数、整机小时费、零日费和免费盘。只在首次点击前允许正常变价后重新核实 |
 
 小时费单位之后，只接受相邻的末尾 `span.price-tooltip`，可见纯文本须恰为「费用明细」，无子元素。货币、单价、数量、时间单位、日费和计费摘要照常逐项核对。其他费用文字、错位入口、复合链接或附加金额不通过。
@@ -56,11 +56,29 @@
 
 按样本，表格可滚动加载。切换型号时先勾选目标，再取消多余选项。表头、型号和数据行可以分批出现。页面刷新后重新读取实际选项，不能沿用上次选中项或用地区汇总推算主机库存。
 
-读取时间表示扩展实际读表的时刻。文档时间采用页面导航起点，表示本地可核实的保守时限。网页没有向扩展证明平台库存的采集时刻。刷新后的新文档也可能展示缓存内容，不能据此承诺有卡。
+读取时间表示扩展实际读表的时刻。文档时间采用页面导航起点或已核实的原地刷新发起时刻，表示本地可核实的保守时限。网页没有向扩展证明平台库存的采集时刻。刷新后的新文档也可能展示缓存内容，不能据此承诺有卡。
+
+### 官网预选与扩展点选
+
+在登录后的个人 Edge 中，当前表仅含无货型号时，官网没有显示整机报价。开启只报库存的提醒并加入有货型号后，第一行出现选中标记及报价。结束任务，在同一张临时克隆页只取消再恢复该型号，不触碰主机单选框，官网同样从无配置费变为 19.76 元/时、零日费。官网自行预选能解释这个现象。扩展只报告自己没有点选，不推断网页未选中。隔离测试另用 DOM 点击事件、命令类型和金额读取次数区分两者。
+
+实机表格中出现过驱动显示短横线的行。未填写驱动下限时不用这个占位阻止点选。指定下限或需要自动处理 GPU 兼容提示时，仍要求能核实相应版本。
+
+### 哪些等待可以结束
+
+| 情况 | 当前做法 | 原因 |
+| --- | --- | --- |
+| 已经符合型号和卡数 | 直接读表 | 没有发起新的筛选，跳过切换等待 |
+| 切换后本表加载开始、结束，表格就绪 | 收到完成变化后继续 | 回环测试覆盖新旧表编号相同，换批不用再额外等静默窗口 |
+| 未观察到完整加载 | 卡数切换按 650 毫秒静默，切型号按 950 毫秒。原表非空、新编号有效且行数恢复并出现新编号时，型号切换缩至 100 毫秒。用户开启的额外一批滚动使用 1100 毫秒兜底 | 只看到选项勾选并不能证明表格已切换。平台还可能追加行。数值是本地等待策略，没有证据表明这些数值是全局最优 |
+| 官网按钮冷却 | 优先处理当前表的控件和库存变化，没有新候选时才等按钮恢复。9 秒仍不可用则按加载异常处理 | 按钮仍禁用时不能再次刷新。已完成的表可能在按钮之前就绪 |
+| 点选后费用异步变化 | 只关注当前行、账单和表结构，稳定 120 毫秒后核对 | 日费与小时费可能分批渲染，网页没有提供报价完成的可验证标识 |
+
+这些条件属于不同步骤，不会在每次命中时依次执行。浏览器调度可以使实际等待更长。
 
 ### 刷新库存
 
-在已登录的 Edge 独立克隆表单中，只点击「刷新库存」三次，没有选机或创建。按钮位于 GPU 数量所在的 `.filter-item` 下，是 `button.refresh-inventory[type=button]`。表格加载遮罩在 `.machine-table .loading-box` 内。按钮可能在表格已完成后继续显示忙碌，不能用它决定何时允许点选。
+在此前独立克隆表单的三次手动采样中，只点击「刷新库存」，没有选机或创建。按钮位于 GPU 数量所在的 `.filter-item` 下，是 `button.refresh-inventory[type=button]`。表格加载遮罩在 `.machine-table .loading-box` 内。按钮可能在表格已完成后继续显示忙碌，不能用它决定何时允许点选。
 
 | 观察 | 表格遮罩消失 | 按钮恢复 |
 | --- | ---: | ---: |
@@ -70,7 +88,7 @@
 
 时间从浏览器点击调用返回后起算，区间为相邻两次界面采样。三次点击调用本身分别用时 266、1,083、274 ms，包含工具调度。只支持比较同次操作内的先后顺序，没有测服务端采集周期、请求数或缓存时间。后两次按钮分别晚约 0.36 秒恢复，不能据此推断固定冷却时间或建议统一刷新频率。
 
-持续任务遵循用户许可和配置的间隔。到期已有候选时不覆盖它。原地刷新只点一次，未见完整加载过程时不提高旧库存的时效。收到新表后立即匹配，下一轮仍须等按钮恢复。整页缺少该控件时使用正常导航，不能用重载规避禁用或限流。
+观察器通过 [attributeFilter](https://developer.mozilla.org/en-US/docs/Web/API/MutationObserver/observe) 覆盖 class、style、disabled、aria-disabled 等属性。按钮仍忙时表内控件解禁即可重新匹配。用户手动继续已经到期的持续等待时，优先刷新本页库存。持续任务遵循用户许可和配置的间隔。到期已有候选时不覆盖它。原地刷新只点一次，未见完整加载过程时不提高旧库存的时效。收到新表后立即匹配，下一轮仍须等按钮恢复。整页缺少该控件时使用正常导航，不能用重载规避禁用或限流。
 
 ## 创建确认与结果
 
@@ -87,7 +105,7 @@
 | RTX 5090 | 32 GB | Blackwell 兼容说明 | 12.8 |
 
 - **费用提示**和表外型号的提示一律人工核对。仅凭「继续」按钮、相似的正文或报价数字不能授权第二次点击。
-- **竞争失败**。官网可能在用户操作期间失去空闲 GPU。扩展识别限定的完整库存短句。没有此次真实错误原文，无法将泛化提示断定为抢占。提交前已识别的缺货可退避，提交后任何报错都只能辅助人工核对。
+- **竞争失败**。官网可能在用户操作期间失去空闲 GPU。扩展识别限定的完整库存短句。没有此次真实错误原文，无法将泛化提示断定为抢占。确定没点创建且已经缺货，按原间隔继续等卡。可能点过创建时任何报错都只能辅助人工核对。
 - **结果核对**依据同账号完整清单、启动时的 ID 集合和目标规格。仅凭点击、出现新 ID 或显示运行中，不能确认订单归属或磁盘复制完成。详见[核对结果](user-guide.md#核对结果)。
 
 ## 浏览器机制与取舍
@@ -98,7 +116,7 @@
 | [DOM 标准](https://dom.spec.whatwg.org/#mutation-observers)使用微任务投递变更记录。[事件循环](https://html.spec.whatwg.org/multipage/webappapis.html#event-loops)会在任务和渲染之间执行微任务检查点 | 不能从看到单选框勾选推出费用已更新。直接余量变动先做数字判断，相关结构变化再查候选。监听安装时重新检查，以弥合存储和回信期间的空隙 |
 | [innerText 与 textContent](https://developer.mozilla.org/en-US/docs/Web/API/Node/textContent#differences_from_innertext)对隐藏文字、样式和换行的处理不同。[布局与重排](https://web.dev/articles/avoid-large-complex-layouts-and-layout-thrashing)受 DOM 规模及读写顺序影响 | 保留可见文字和单位。用 [checkVisibility](https://developer.mozilla.org/en-US/docs/Web/API/Element/checkVisibility) 核实布局盒与 CSS 可见性，另查 hidden、inert、aria-hidden。避免只为判断可见性创建矩形集合。它无法证明元素未被任意其他图层遮挡 |
 | [扩展工作进程生命周期](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle)允许约 30 秒空闲后回收。生命周期文档记录了 Chrome 120 的 30 秒最小周期，当前[闹钟文档](https://developer.chrome.com/docs/extensions/reference/api/alarms#method-create)对调用频率的说明已变化，仍允许任意延迟。这里自己给兜底闹钟留出至少 30 秒，不把某个版本的最短周期当成准点保证。[本地存储与会话存储](https://developer.chrome.com/docs/extensions/reference/api/storage)寿命不同 | 页面单次计时与后台短计时按同一截止时间工作，闹钟只兜底。恢复用持久任务和会话标记判断。提交前必须写入并读回，不能从内存恢复执行权 |
-| [链式计时器节流](https://developer.chrome.com/blog/timer-throttling-in-chrome-88)会影响隐藏页。[冻结](https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab)会暂停可冻结任务，[卸载](https://developer.chrome.com/docs/web-platform/page-lifecycle-api)会回收页面。[Edge 休眠策略](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-browser-policies/sleepingtabsenabled)还受内存压力影响 | 不承诺后台准点到达。完整后台列表缺货时允许休眠，命中时唤醒并复核。受控选机标签被替换则暂停。没有常驻音频保活、后台轮询接口或反节流设置 |
+| [链式计时器节流](https://developer.chrome.com/blog/timer-throttling-in-chrome-88)会影响隐藏页。[冻结](https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab)会暂停可冻结任务，[卸载](https://developer.chrome.com/docs/web-platform/page-lifecycle-api)会回收页面。[Edge 休眠策略](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-browser-policies/sleepingtabsenabled)还受内存压力影响 | 不承诺后台准点到达。任务启动后原实例列表可以休眠。库存命中不唤醒或重读它。受控选机标签被替换则暂停。没有常驻音频保活、后台轮询接口或反节流设置 |
 | [Playwright 的可操作性检查](https://playwright.dev/docs/actionability)以目标状态决定等待结束。[React 的稳定列表键](https://react.dev/learn/rendering-lists#keeping-list-items-in-order-with-key)区分项目身份。[Chrome 的渲染建议](https://developer.chrome.com/docs/modern-web-guidance/guides/performance/defer-rendering-heavy-content)讨论了跳过屏幕外内容的布局 | 借用判断方法，不引入框架。新报价到达时立即核实，未证明报价更新时保留稳定期。主机编号对应卡片，内容未变时保留节点，屏幕外卡片由浏览器自行选择何时布局 |
 
 ### 悬浮方式
@@ -127,7 +145,7 @@
 
 ### 来源与选机的时间边界
 
-模拟和抢卡在启动时核对来源及复制容量。命中后只操作当前选机页。额外读取后台列表会把导航、页面异步加载和详情浮层渲染时间都带进抢卡过程。把原列表文档时刻提前 30 秒的回环实验会统计请求次数和点选到结果的时间，详见[隔离对照](test-report.md#过期来源的隔离对照)。
+模拟和抢卡在启动时核对来源及复制容量。只有付费授权另需完整清单。命中后只操作当前选机页。额外读取后台列表会把导航、页面异步加载和详情浮层渲染时间都带进抢卡过程。回环实验使原列表的文档年龄多出 30 秒，并分别记录加载次数和点选到结果的时间，详见[隔离对照](test-report.md#隔离验证)。
 
 用户负责在任务期间保持来源关机、磁盘不变，不在别处重复购买。模拟或抢卡期间的账户切换、目标页源 ID 变化、无效库存及费用变化仍按当前页面证据核对。实例列表中发生而未显示在选机页的变化无法被发现。
 
@@ -135,7 +153,7 @@
 
 页面没有向扩展提供可验证的报价版本。原生单选框和 ARIA 一致只能证明网页选中了谁。金额相同、改写格式、重排标签，甚至小时费数值发生变化，都不能单独证明日费已同步。隔离 Edge 重放了三种分批渲染。网页预先勾选目标、点选时只改小时费、点选时同步替换整份账单。这三种情况下都可以先显示正确小时费和零日费，稍后才将日费改为非零。
 
-即使在点击返回前同时换掉小时费和日费节点，新节点也可能复制旧日费。只凭全面重绘提前复核的实验构建在 4 次独立测试中均先触发了模拟创建。由此保留统一的报价稳定期。点击和创建前仍需核对目标的原生勾选和 ARIA、加载状态、完整型号与规格、免费盘、货币单位、单价乘卡数、日费、零扩容、按钮状态和其他可见收费说明。
+即使在点击返回前同时换掉小时费和日费节点，新节点也可能复制旧日费。隔离测试在 80 毫秒后才写入日费，因此不把整份账单重绘当作同步完成。点击和创建前仍需核对目标的原生勾选和 ARIA、加载状态、完整型号与规格、免费盘、货币单位、单价乘卡数、日费、零扩容、按钮状态和其他可见收费说明。
 
 选机后，报价相关区域必须连续 **120 毫秒**没有观察到相关变动。网页预先选中时不重复点击。只有其他主机行在变化时不重新计时，换表、当前行或费用区变化则重新评估。选中后价格仍未对齐或提交前再变价时，限时等待费用区稳定并复读同一台主机。这个时长是保守的本地防护，未查到平台承诺的最迟渲染时间。整份账单重绘也不能排除其后另一次更新，任何客户端都不能由这些信息推导服务端已锁价。
 
@@ -145,9 +163,9 @@
 
 ### 跟踪如何解释
 
-对照 [DevTools 性能面板](https://developer.chrome.com/docs/devtools/performance/reference)、[Edge 调试协议](https://learn.microsoft.com/en-us/microsoft-edge/devtools/protocol/)和 [Chromium 多进程模型](https://www.chromium.org/developers/design-documents/multi-process-architecture/)，在每批独立配置中收集任务、页面布局、绘制、V8 采样与 GC。带追踪的批次单列。时间轴包含嵌套事件，不能把 JavaScript、布局、计时器与进程 CPU 直接相加。进程 CPU 计入浏览器、网页和驱动测试的开销，GPU 进程 CPU 也不能解释为显卡利用率。
+对照 [DevTools 性能面板](https://developer.chrome.com/docs/devtools/performance/reference)、[Edge 调试协议](https://learn.microsoft.com/en-us/microsoft-edge/devtools/protocol/)和 [Chromium 多进程模型](https://www.chromium.org/developers/design-documents/multi-process-architecture/)，可以另开一次跟踪，定位页面布局、绘制、V8 调用与 GC。正式对照只使用分段埋点和进程组采样，不混入开着 DevTools 的计时。时间轴包含嵌套事件，不能把 JavaScript、布局、计时器与进程 CPU 直接相加。进程 CPU 计入浏览器、网页和驱动测试的开销，GPU 进程 CPU 也不能解释为显卡利用率。
 
-连续运行同时按浏览器、渲染、GPU 和其他进程统计。发现其他进程在第 3 分钟附近短时增长后，另按隔离 Edge 子进程声明的服务类型复测。观察到的 `on_device_model.mojom.OnDeviceModelService` 名称对应 [Chromium 本机模型服务接口](https://github.com/chromium/chromium/blob/main/services/on_device_model/public/mojom/on_device_model_service.mojom)。此处只确认进程种类与资源数值，无法由此得知 Edge 具体使用的模型、启动原因或某次历史峰值的归属。正式扩展没有进程采样能力，也不启动模型服务。
+连续运行按浏览器、渲染、GPU 和其他进程统计。历史诊断中观察到的 `on_device_model.mojom.OnDeviceModelService` 名称对应 [Chromium 本机模型服务接口](https://github.com/chromium/chromium/blob/main/services/on_device_model/public/mojom/on_device_model_service.mojom)。此处只确认进程种类与资源数值，无法由此得知 Edge 具体使用的模型、启动原因或某次历史峰值的归属。正式扩展没有进程采样能力，也不启动模型服务。
 
 ## 验证边界
 
@@ -157,7 +175,7 @@
 
 ## EmailJS 依据与边界
 
-2026 年 12 月 30 日核对官方说明。实际浏览器检查了三个控制台入口、服务与模板卡片字段及 Account → General 的 Public Key 标签。未修改账号。自动化测试只向本机回环服务发信。另在已授权的个人安装中，对照命中和异常暂停的事件时间与收件箱摘要。接口受理和真实到达分别核实，不能保证将来送达。
+2026 年 12 月 31 日核对官方说明。扩展链接到服务、模板和 Account → General 的 Public Key。自动化测试只向本机回环服务发信。在已授权的个人安装中，对照两次库存命中的事件时间与收件箱摘要。接口受理和真实到达分别核实，不能保证将来送达。
 
 - [免费计划](https://www.emailjs.com/pricing/)当前包含每月 200 次请求和 2 个模板，注册无需信用卡，用完不自动收取超额费用。用户使用自己的账号和额度。发件邮箱有独立限制，选用收费服务时需自行核对成本。没有承诺第三方的价格永不改变。
 - [发件服务](https://www.emailjs.com/docs/user-guide/connecting-email-services/)由用户自行连接，低频个人提醒可以使用已有邮箱。扩展不部署后端、SMTP 或中转。官方控制台可以设置通用 SMTP，也可以选择支持的个人邮箱服务。
@@ -190,7 +208,7 @@
 
 [Edge 本地安装和重载](https://learn.microsoft.com/en-us/microsoft-edge/extensions/getting-started/extension-sideloading#locally-updating-an-extension-reload)要求先更新本地目录，再重新加载。[Edge 自动更新机制](https://learn.microsoft.com/en-us/microsoft-edge/extensions/update/auto-update)针对商店或受支持的已打包分发。本项目提供普通解压版 ZIP，浏览器不会将 GitHub 附件当作已签名的自动更新包。侧栏调用 [runtime.reload](https://developer.chrome.com/docs/extensions/reference/api/runtime#method-reload) 只重载扩展，不能写入用户的安装目录。内容脚本需要在新网页文档中载入，参见[扩展重载说明](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#reload)。
 
-[GitHub 最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)读取公开仓库不需要令牌。它与主分支文件和最近一次代码提交没有必然对应关系。只看本项目 Latest，不遍历历史版本。发布者应把新版本设为正式版并附上名称正确的安装包。按 [Chromium 版本规则](https://developer.chrome.com/docs/extensions/reference/manifest/version)逐段比较，不按字符串比较。项目仅处理三或四段数字标签，例如 `v1.8.4`。预发布、草稿和不合规则的标签不会提供下载。
+[GitHub 最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)读取公开仓库不需要令牌。它与主分支文件和最近一次代码提交没有必然对应关系。只看本项目 Latest，不遍历历史版本。发布者应把新版本设为正式版并附上名称正确的安装包。按 [Chromium 版本规则](https://developer.chrome.com/docs/extensions/reference/manifest/version)逐段比较，不按字符串比较。项目仅处理三或四段数字标签，例如 `v1.9.0`。预发布、草稿和不合规则的标签不会提供下载。
 
 GitHub REST API 的 [CORS 策略](https://docs.github.com/en/rest/using-the-rest-api/using-cors-and-jsonp-to-make-cross-origin-requests)允许普通跨源读取。实测无 GitHub 主机权限时，原连接策略阻止访问，精确允许版本路径后请求成功。查询只使用固定的 HTTPS 地址，省略凭据和引荐信息，不跟随重定向。CORS 或站点策略发生变化时，检查可能失败，不会退回抓取其他网页。[匿名请求有共享额度](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)，自动检查取本机时钟，每 24 小时至多一次。网络或限流异常不重试，接口拒绝或限流时至少等待一分钟，并参考服务端可读取的限流时间。
 

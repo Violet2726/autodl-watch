@@ -31,6 +31,10 @@ assert.ok(
     'dense',
     'invalid',
     'tail',
+    'middle',
+    'pending',
+    'choice',
+    'first',
     'storm',
     'probe',
     'hidden',
@@ -60,6 +64,10 @@ function inventory(n, scenario, prompt, fullBill) {
     if (scenario === 'invalid') row.querySelector('.price span').textContent = '待报价'
     row = rows[scenario === 'tail' ? n - 1 : 1]
   }
+  if (scenario === 'middle') row = rows[Math.floor(n / 2)]
+  const choice = scenario === 'first' || scenario === 'choice'
+  if (choice || scenario === 'pending') row.querySelector('.price span').textContent = '待报价'
+  if (scenario === 'choice') row = rows.at(-1)
   const mark = (key) => document.dispatchEvent(new Event('measure-' + key))
   if (fast) document.querySelector('.sum .num').textContent = '0.00'
   const chargeLater = () =>
@@ -72,6 +80,7 @@ function inventory(n, scenario, prompt, fullBill) {
   row.querySelector('input').onchange = () => {
     row.querySelector('label').setAttribute('aria-checked', 'true')
     mark('select')
+    if (choice || scenario === 'pending') row.querySelector('.price span').textContent = '￥3.20'
     if (scenario === 'noisy') {
       const cell = rows.at(-1).cells[3]
       for (let i = 1; i <= 8; i++) setTimeout(() => (cell.textContent = (i % 2) + ' / 4'), 40 * i)
@@ -105,7 +114,7 @@ function inventory(n, scenario, prompt, fullBill) {
         } else {
           mark('stock')
           const dense = ['dense', 'invalid', 'storm'].includes(scenario)
-          for (const r of dense ? rows : [row]) r.cells[3].textContent = '2 / 4'
+          for (const r of dense ? rows : choice ? [rows[0], rows.at(-1)] : [row]) r.cells[3].textContent = '2 / 4'
           if (scenario === 'preselected' || scenario === 'latefee') {
             row.querySelector('input').checked = true
             row.querySelector('label').setAttribute('aria-checked', 'true')
@@ -175,7 +184,7 @@ function contentProbe(light, profileObservers) {
   globalThis.measureRows = (fn, ...args) => {
     const t = performance.now()
     const result = fn(...args)
-    reads.push([result.length, +(performance.now() - t).toFixed(3), performance.timeOrigin + t])
+    reads.push([result.length ?? result.rows.length, +(performance.now() - t).toFixed(3), performance.timeOrigin + t])
     return result
   }
   globalThis.pricesRead = 0
@@ -231,7 +240,7 @@ function contentProbe(light, profileObservers) {
                 : tail
                   ? 'B' + (rows.length - 1) + '机'
                   : 'T1机'
-            if (picked?.id !== expected || (action === 'full' && page.hosts.length !== rows.length))
+            if (picked?.id !== expected || (action === 'full' && (page.scanned ?? page.hosts.length) !== rows.length))
               throw Error('同页对照结果不一致')
           }
           result.push(pair)
@@ -254,9 +263,9 @@ function contentProbe(light, profileObservers) {
           const page = await executeProbe({ ...guard, op }, signal)
           const expected = tail ? 'B' + (rows.length - 1) + '机' : action === 'unpriced' ? 'B1机' : 'T1机'
           const picked = tail ? page.hosts.at(-1) : page.hosts[0]
-          if (action === 'empty' ? page.hosts.length : picked?.id !== expected)
+          if (action === 'empty' || action === 'full' ? !!page.hosts.find(h => h.free >= guard.plan.count) : picked?.id !== expected)
             throw Error('探测结果异常 ' + action)
-          if (action === 'full' && page.hosts.length !== rows.length) throw Error('诊断行数错误')
+          if (action === 'full' && (page.scanned ?? page.hosts.length) !== rows.length) throw Error('诊断行数错误')
         }
         result.push({
           action,
@@ -575,11 +584,11 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
           true
         )
         const opened = time()
-        await send('autoScan')
+        await send('autoScan', { summary: true })
         const bound = time()
         const s = await state()
         const stateRead = time() - bound
-        if (s.bind?.tab !== tab || s.bind.page.hosts.length !== n) throw Error('绑定失败')
+        if (s.bind?.tab !== tab || (s.bind.page.scanned ?? s.bind.page.hosts.length) !== n) throw Error('绑定失败')
         const prior = await measure()
         writes = []
         hidden = 0
@@ -684,6 +693,12 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
             candidate: stockOnly ? null : ms(candidate - start),
             selected: stockOnly ? null : ms(t.select - start),
             quote: stockOnly ? null : ms(select.end - start),
+            preflight: stockOnly || light ? null : ms(t.prepared - t.select),
+            fromMatch: stockOnly || light ? null : ms(t.prepared - candidate),
+            observed: stockOnly || light ? null : ms(t.mutation - t.stock),
+            readyStamp: stockOnly || light ? null : ms(t.prepared - start),
+            reads: reads.length,
+            preflightReply: stockOnly ? null : ms(last.end - start),
             preparation: stockOnly ? null : Number(j.reason.match(/提交准备 (\d+) 毫秒/)?.[1] ?? NaN),
             finalRead: last ? ms(last.end - last.t) : 0,
             finalChecks: counts.recheckStart ?? 0,
@@ -718,9 +733,15 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
           j.picked.id !== 'B' + (scenario === 'tail' ? n - 1 : 1) + '机'
         )
           throw Error('未选中指定候选')
+        if (['choice','first'].includes(scenario) && j.picked.id !== (scenario === 'choice' ? 'B' + (n-1) + '机' : 'T1机'))
+          throw Error('待报价实验偏离指定策略')
+        if (scenario === 'middle' && j.picked.id !== 'B' + Math.floor(n / 2) + '机')
+          throw Error('未选中中间行')
         const quote = last('select').end
         const start = t.stock
         const offset = (stamp) => round(stamp - start)
+        const [, writeStart, written] = storage.find(([op]) => op === 'CONFIRMING')
+        const [, readStart, readBack] = storage.find(([op, a]) => op === 'read' && a >= written)
         const result = {
           n,
           i,
@@ -730,7 +751,7 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
           bindBytes: new TextEncoder().encode(JSON.stringify(s.bind)).length,
           bindScan: round(prior.messages.findLast((m) => m.op === 'scanReady').end - opened),
           startToListen: round(t.armed - started),
-          firstRead: reads[0]?.[1],
+          firstRead: reads.find(([, , at]) => at >= t.configureStart)?.[1],
           stockWrite: round(t.stockEnd - start),
           stamp: +start.toFixed(3),
           content: Object.fromEntries(Object.entries(t).map(([k, v]) => [k, offset(v)])),
@@ -745,6 +766,12 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
           lock: round(lock - t.stock),
           send: round(last('confirmOnce').t - t.stock),
           preparation: j.attempted-j.last,
+          preflight: preset || light ? null : round(t.prepared - t.select),
+          fromMatch: light ? null : round(t.prepared - candidate),
+          reported: Number(j.reason.match(/提交准备 (\d+) 毫秒/)?.[1] ?? NaN),
+          readyStamp: light ? null : round(t.prepared - start),
+          lockWrite: round(written - writeStart),
+          lockRead: round(readBack - readStart),
           create: round(t.create - t.stock),
           confirm: round(t.continue - t.stock),
           verify: round(phase('VERIFYING') - t.stock),
@@ -765,7 +792,7 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
           checks: j.checks
         }
         if (
-          result.hidden ||
+          result.hidden || (!light && (!Number.isFinite(result.content.prepared) || result.content.prepared > result.create)) ||
           [result.select, result.quote, result.lock, result.send, result.create, result.confirm].some(
             (v, i, x) => v < 0 || (i && v < x[i - 1])
           )
@@ -828,6 +855,12 @@ const { output } = await runEdgeTrial(dist, {
       return code
     }
     let content = local('content.js')
+    if (scenario === 'first') {
+      // 单项对照。只在回环副本中改为首个符合硬条件即选，和 choice 使用相同首尾库存。
+      const pattern = /probe\.mode==="watch"\|\|hourly\((\w+),probe\.plan\.count\)!==null\?winner=entry/
+      assert.match(content, pattern)
+      content = content.replace(pattern, 'true?winner=entry')
+    }
     if (scenario === 'probe' || scenario === 'paired') {
       assert.ok(cases.every((n) => n > 1))
       content = content.replace(
@@ -861,6 +894,7 @@ const { output } = await runEdgeTrial(dist, {
           'send({ok:!0,page:page.kind',
           '(request.op==="select"&&markContent("sentQuote"),send)({ok:!0,page:page.kind'
         )
+        .replace(',cmd.op==="recheck")return', ',(markContent("prepared"),cmd.op==="recheck"))return')
         .replace(/function price\([^)]*\)\s*\{/, '$& globalThis.pricesRead++;')
         .replace(
           /function hostRows\(/,
@@ -882,7 +916,8 @@ const { output } = await runEdgeTrial(dist, {
           'markContent("mutation")',
           'markContent("posted")',
           'markContent("sentQuote")',
-          'markContent("timer")'
+          'markContent("timer")',
+          'markContent("prepared")'
         ].every((s) => content.includes(s))
     )
     write('content.js', '(' + contentProbe + ')(' + light + ',' + (scenario === 'probe') + ');\n' + content)
@@ -900,10 +935,7 @@ const { output } = await runEdgeTrial(dist, {
       .replaceAll('chrome.alarms.create(', 'measureApi("alarms","create",')
       .replaceAll('chrome.storage.local.get("state")', 'measureStorage("read","get","state")')
       .replaceAll('chrome.storage.local.set({state})', 'measureStorage(state.job?.phase,"set",{state})')
-      .replace(
-        /async phase\(j,\s*p,\s*s\)\s*\{/,
-        '$& if(p==="VALIDATING")globalThis.candidateTime=probeTime();'
-      )
+      .replaceAll('j.hosts=[first]', '(globalThis.candidateTime=probeTime(),j.hosts=[first])')
       .replace(/\bsaved\s*=\s*await io.readJob\([^;]*?\);/, '$&globalThis.lockTime=probeTime();')
       .replace(/async function notify\([^)]*\)\s*\{/, '$& return [];')
     assert.ok(

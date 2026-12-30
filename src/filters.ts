@@ -135,29 +135,16 @@ export function reasons(h: Host, p: Plan, now: number, sourceDiskGB?: number, mo
   else if (h.free < p.count) r.push('空闲不足')
   if (!h.enabled) r.push('页面不可选')
   if (!/^[A-Za-z0-9-]+机$/.test(h.id)) r.push('主机编号未知')
-  if (mode === 'watch') {
-    if (p.minExpand && (h.expand === null || h.expand < p.minExpand)) r.push('可扩容不足或未知')
-    if (p.cuda && (/^99(?:\.|$)/.test(h.cuda) || !versionOK(h.cuda, p.cuda))) r.push('CUDA 不符或未知')
-    if (p.driver && !versionOK(h.driver, p.driver)) r.push('驱动不符或未知')
-    return r
-  }
+  if (p.minExpand && (h.expand === null || h.expand < p.minExpand)) r.push('可扩容不足或未知')
+  if (p.cuda && (/^99(?:\.|$)/.test(h.cuda) || !versionOK(h.cuda, p.cuda))) r.push('CUDA 不符或未知')
+  if (p.driver && !versionOK(h.driver, p.driver)) r.push('驱动不符或未知')
+  if (mode === 'watch') return r
   if (p.copy && sourceDiskGB !== undefined && h.disk !== null && h.disk < sourceDiskGB)
     r.push('免费盘小于源数据盘 ' + sourceDiskGB + ' GB')
-  if (h.vram === null || !Number.isFinite(h.vram) || h.vram <= 0) r.push('显存未知')
-  if (!h.cpuModel.trim() || /^[-—]+$|^未知$/.test(h.cpuModel)) r.push('CPU 型号未知')
-  for (const [v, name, min] of [
-    [h.cpu, 'CPU', 1],
-    [h.memory, '内存', 1],
-    [h.disk, '数据盘', 1],
-    [h.expand, '可扩容', 0]
-  ] as const)
-    if (v === null || !Number.isSafeInteger(v) || v < min || !Number.isSafeInteger(v * p.count))
+  // 只有这三项要与整机配置摘要逐项相符。兼容性弹窗有自己的显存和版本检查。
+  for (const [v, name] of [[h.cpu, 'CPU'], [h.memory, '内存'], [h.disk, '数据盘']] as const)
+    if (v === null || v < 1 || !Number.isSafeInteger(v) || !Number.isSafeInteger(v * p.count))
       r.push(name + '未知')
-  if (h.expand !== null && h.expand < p.minExpand) r.push('可扩容不足')
-  if (/^99(?:\.|$)/.test(h.cuda)) r.push('CUDA 99 无法核实')
-  else if (!versionOK(h.cuda, p.cuda))
-    r.push(h.cuda && p.cuda ? 'CUDA ' + h.cuda + ' 不满足 ≥ ' + p.cuda : 'CUDA 版本未知')
-  if (!versionOK(h.driver, p.driver)) r.push(h.driver && p.driver ? '驱动不符' : '驱动版本未知')
   return r
 }
 // 热路径先排除空闲不足和禁用行。详细诊断只在需要显示或可能命中时计算。
@@ -173,18 +160,16 @@ export function sameMachine(a: Host, b: Host) {
     a.gpu === b.gpu &&
     a.region === b.region &&
     a.billing === b.billing &&
-    a.vram === b.vram &&
     a.cpu === b.cpu &&
-    a.cpuModel === b.cpuModel &&
     a.memory === b.memory &&
     a.disk === b.disk &&
-    a.expand === b.expand &&
-    a.driver === b.driver &&
-    a.cuda === b.cuda &&
     a.total === b.total
   )
 }
-export const sameOffer = (a: Host, b: Host) => sameMachine(a, b) && a.cents === b.cents
+// 已锁定的记录和弹窗仍须与当时看到的完整报价相同。
+export const sameOffer = (a: Host, b: Host) =>
+  sameMachine(a, b) && a.cents === b.cents && a.vram === b.vram && a.cpuModel === b.cpuModel &&
+  a.expand === b.expand && a.driver === b.driver && a.cuda === b.cuda
 // 仅用于展示去重，不参与时效、库存或交易核实。
 export const sameRow = (a: Host, b: Host) =>
   a.free === b.free && a.enabled === b.enabled && a.selected === b.selected && sameOffer(a, b)
@@ -201,10 +186,11 @@ export function verifyQuote(
     disk: string
   }
 ) {
-  check(!reasons(h, p, now).length && h.selected, '主机已变化，请重新核对', '库存')
+  check(matches(h, p, now) && h.selected, '主机库存、规格或时间已变化，请重新核对', '配置')
   check(q.day === 0, '日费非零或无法核实，请核对磁盘及其他费用', '费用')
-  check(q.hour !== null && hourly(h, p.count) !== null, '当前价格或计费单位不明确，请核对网页', '费用')
-  check(q.hour === hourly(h, p.count), '单卡现价和整机报价尚未同步，请重新核价', '费用')
+  const total = hourly(h, p.count)
+  check(q.hour !== null && total !== null, '当前价格或计费单位不明确，请核对网页', '费用')
+  check(q.hour === total, '单卡现价和整机报价尚未同步，请重新核价', '费用')
   check(
     h.cpu !== null &&
       h.memory !== null &&
@@ -212,7 +198,7 @@ export function verifyQuote(
       q.cpu === h.cpu * p.count + '核心' &&
       q.memory === h.memory * p.count + 'GB',
     '实例规格与主机行不符',
-    '库存'
+    '配置'
   )
   check(
     q.disk === '免费' + h.disk + 'GB' || q.disk === '免费' + h.disk + 'GB SSD',

@@ -21,7 +21,7 @@ async function seed(site, id, plan) {
   const end = Date.now() + 14000
   while (Date.now() < end) {
     const s = (await chrome.storage.local.get('state')).state
-    if (s?.bind?.tab === tab.id && s.bind.page.hosts?.length) {
+    if (s?.bind?.tab === tab.id && (s.bind.page.scanned ?? s.bind.page.hosts?.length)) {
       const reply = await chrome.runtime.sendMessage({
         channel:'watch-panel',op:'start',revision:s.revision,input:{
           mode:'watch',tab:tab.id,documentKey:s.bind.page.documentKey,permission:true,

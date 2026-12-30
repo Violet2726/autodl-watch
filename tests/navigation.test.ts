@@ -447,3 +447,51 @@ test('官网普通提示与磁盘详情重用同一编号，仍只读唯一可�
     assert.throws(()=>sourceDisk(button), /标识重复/)
   }
 })
+
+test('按钮处于冷却时只发生属性解禁也可读到库存，不等计时器或再次点击', async (t) => {
+  for (const attr of ['disabled', 'aria-disabled', 'class', 'style']) {
+    const { w, button, stock, run } = await refreshFixture()
+    t.after(() => w.close())
+    let attempts = 0
+    button.disabled = true
+    button.setAttribute('aria-busy', 'true')
+    button.onclick = () => { attempts++ }
+    stock.textContent = '2 / 4'
+    const el = attr === 'disabled' ? document.querySelector('tbody input')! : document.querySelector('tbody label')!
+    if (attr === 'style') el.setAttribute(attr, 'display:none')
+    else el.setAttribute(attr, attr === 'class' ? 'is-disabled' : 'true')
+    const promise = run()
+    await new Promise((r) => setImmediate(r))
+    el.removeAttribute(attr)
+    const page = await Promise.race([promise, new Promise<never>((_, fail) =>
+      setTimeout(() => fail(Error('错过解禁信号')), 1000).unref())])
+    assert.ok(page.kind === 'clone' && page.hosts[0]?.enabled && !page.refreshed)
+    assert.ok(button.disabled)
+    assert.equal(attempts, 0)
+  }
+})
+
+test('接管过期且型号不符的克隆页只在启动时同步筛选，不能把勾选当作新库存', async (t) => {
+  const { w, button, stock, mask, cmd, start } = await refreshFixture()
+  t.after(() => w.close())
+  Object.defineProperty(w.performance, 'timeOrigin', { value: Date.now() - 40000 })
+  const option = document.querySelectorAll<HTMLInputElement>('.filter-item input[type=checkbox]')[1]
+  option.checked = false
+  const order: string[] = []
+  option.onchange = () => {
+    order.push('filter')
+    stock.closest('.machine-table')!.append(mask)
+    setTimeout(() => { stock.textContent = '4 / 4'; mask.remove() }, 15)
+  }
+  button.onclick = () => {
+    order.push('refresh')
+    start()
+    setTimeout(() => { stock.textContent = '2 / 4'; mask.remove() }, 15)
+  }
+  const signal = new AbortController().signal
+  await assert.rejects(execute(cmd, signal), /筛选/)
+  assert.deepEqual(order, [])
+  const page = await execute({ ...cmd, documentKey: 'initial' }, signal)
+  assert.ok(page.kind === 'clone' && page.refreshed && page.hosts[0].free === 2)
+  assert.deepEqual(order, ['filter','refresh'])
+})

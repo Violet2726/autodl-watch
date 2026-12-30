@@ -173,7 +173,7 @@ async function schedule(j?: Job) {
   wakeTimer = undefined
   if (j?.phase === 'VALIDATING') {
     // 先安排提交中断后的核对。允许派发的主机证据最多还剩 25 秒。
-    // 必须在选机前成功，写锁和回读之间不再排入其他浏览器操作。
+    // 与非付费点选并行，必须在写锁前成功。写锁和回读之间不插入其他操作。
     await chrome.alarms.create(WAKE, { when: Date.now() + 30000 })
     return
   }
@@ -241,6 +241,11 @@ async function store(s: State, change?: 'job' | 'settings' | 'forget') {
     await chrome.action.setBadgeText({ text })
     if (text) await chrome.action.setBadgeBackgroundColor({ color: text === '!' ? '#bf5418' : '#5145ca' })
     badgeText = text
+  }
+  // 进入选机时徽标仍是 ON，旧监听即使迟到也不能再次进入队列。
+  if (j?.phase === 'VALIDATING') {
+    void observe(j).catch(() => {})
+    return schedule(j)
   }
   // 徽标与监听独立于落盘和到期调度，页面无响应时不延后短间隔兜底。
   await Promise.all([schedule(j), Promise.allSettled([badge(), j && observe(j)])])
@@ -310,7 +315,7 @@ function ports(s: State, token: number, previousDocument?: string, documentId?: 
       // 周期内的中间状态在面板显示。日志保留首次和结果变化，避免空轮挤掉异常。
       const checking =
         job.checks > 0 && job.phase === 'MONITORING' && !job.next
-      if ((!checking || level !== '信息') && s.logs[0]?.message !== job.reason)
+      if (job.phase !== 'VALIDATING' && (!checking || level !== '信息') && s.logs[0]?.message !== job.reason)
         log(s, job.reason, kind, level)
       await store(s, 'job')
     },
@@ -360,7 +365,7 @@ async function tick(state?: State) {
 }
 const activeTab = async () => (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]
 const navigating = (tab: chrome.tabs.Tab) => tab.status === 'loading' || !!tab.pendingUrl
-async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefined>, pending?: unknown) {
+async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefined>, pending?: unknown, summary = false) {
   const automatic = !clicked
   if (!editable(s.job)) {
     if (automatic) return
@@ -412,7 +417,10 @@ async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefine
       started = Date.now()
       await reload(id, { expected: path, activeUrl: tab.url })
     }
-    page = await ask(id, { op: refresh ? 'scan' : 'scanReady' })
+    const detail = s.bind?.tab === id && s.bind.page.kind === 'clone' && s.bind.page.hosts.length
+    page = await ask(id, refresh ? { op: 'scan' } : {
+      op: 'scanReady', summary: summary && !detail && !sameTab && path === CLONE ? true : undefined
+    })
     const latest = await activeTab()
     check(id === latest?.id && latest.url === tab.url, '页面发生切换，请等待读取新页面', '加载')
     if (navigating(latest)) return waitForPage()
@@ -440,7 +448,7 @@ async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefine
   const at = Date.now()
   if (page.kind === 'clone') s.catalogs = addCatalog(s.catalogs ?? [], page, at)
   // 官网可能先渲染表头和空表，再插入实际记录。只请求侧栏有限次补读 DOM。
-  const retry = !(page.kind === 'clone' ? page.hosts.length : page.sources.length)
+  const retry = !(page.kind === 'clone' ? (page.scanned ?? page.hosts.length) : page.sources.length)
   if (
     automatic &&
     s.bind?.tab === tab.id &&
@@ -473,6 +481,7 @@ async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefine
       page.kind === 'clone' &&
       old.kind === 'clone' &&
       page.loading === old.loading &&
+      page.scanned === old.scanned &&
       page.name === old.name &&
       at >= s.bind.at &&
       (retry || at - s.bind.at < 3000) &&
@@ -602,7 +611,7 @@ async function run(msg: Message, token: number, clicked?: Promise<chrome.tabs.Ta
   try {
     switch (msg.op) {
       case 'autoScan':
-        return readActive(s, undefined, input)
+        return readActive(s, undefined, input, msg.summary === true)
       case 'scan':
         return await readActive(s, clicked, input)
       case 'start': {

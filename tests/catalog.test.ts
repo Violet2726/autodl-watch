@@ -76,7 +76,7 @@ test('只改勾选框未更新主机时维持保守等待，暂停后不再点�
   await tick(10000)
   assert.equal(controls.length, 1)
 })
-test('相同主机行需要等到表内加载结束后才能缩短静默期', async (t) => {
+test('表内加载完成直接继续切换，相同编号不需要额外静默期', async (t) => {
   const { controls, row, tick, update, result } = await switchGpu(t)
   const table = row.closest('.machine-table')!
   const mask = document.createElement('div')
@@ -86,9 +86,7 @@ test('相同主机行需要等到表内加载结束后才能缩短静默期', as
   await tick(1200)
   assert.equal(controls.length, 1)
   mask.remove()
-  await tick(39)
-  assert.equal(controls.length, 1)
-  await tick(1)
+  await tick(0)
   assert.equal(controls.length, 2)
   update('Z4机')
   await tick(99)
@@ -264,7 +262,8 @@ test('慢资源仍在加载时只应用筛选，完成后才读取主机，瞬�
   Object.defineProperty(document, 'readyState', { value: 'complete' })
   const final = await execute({ ...cmd, op: 'inspect' }, signal)
   assert.ok(final.kind === 'clone' && !final.loading)
-  assert.equal(final.hosts[0].free, 0)
+  assert.equal(final.scanned, 1)
+  assert.deepEqual(final.hosts, [])
 })
 
 test('实例表明确为零条时可读取，搜索中的空结果不算完整列表', async (t) => {
@@ -437,4 +436,22 @@ test('首批已有可用型号，稍后才挂载目标型号时不误判为不�
   )
   assert.ok(result.kind === 'clone' && result.models.length === 2)
   assert.equal(clicks, 0)
+})
+
+test('自动绑定只取主机行数，用户打开主机时才读详细报价，手动刷新仍返回完整行', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  const price = document.querySelector('.price')!
+  let reads = 0
+  Object.defineProperty(price, 'innerText', { get() { reads++; return this.textContent } })
+  const signal = new AbortController().signal
+  const compact = await execute({ op: 'scanReady', summary: true }, signal)
+  assert.ok(compact.kind === 'clone' && compact.scanned === 1 && !compact.hosts.length)
+  assert.deepEqual(compact.models, plan.models)
+  assert.equal(reads, 0)
+  for (const op of ['scanReady', 'scan'] as const) {
+    const details = await execute({ op }, signal)
+    assert.ok(details.kind === 'clone' && details.hosts[0].cents === 320 && !details.scanned)
+  }
+  assert.equal(reads, 2)
 })

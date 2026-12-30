@@ -13,7 +13,7 @@ import type { TaskNotice } from '../workflow'
 
 const permission = { origins: [EMAIL_ORIGIN] }
 const messages = {
-  stock: ['发现匹配库存', '已停止刷新，未选机或创建。请到官网确认库存、迁移条件和费用。'],
+  stock: ['发现匹配库存', '已停止刷新，扩展未点选或创建。请到官网确认库存、迁移条件和费用。'],
   submitted: ['请核对新实例', '已点击创建和继续，平台是否受理尚未确认。请查看官网订单和实例列表。'],
   uncertain: ['创建结果不明', '本次提交已锁定，可能已经计费。请先核对官网，勿重复提交。'],
   pause: ['持续任务已暂停', '请在侧栏查看暂停原因，核对官网页面后再决定是否继续。'],

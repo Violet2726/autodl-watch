@@ -78,7 +78,7 @@ test('硬筛选逐项独立拒绝，禁止合并多台主机的空闲卡', () =>
   assert.ok(reasons(host, plan, 40000).length)
 })
 test('CUDA 门槛仅在填写后生效，逐段比较且包含边界', () => {
-  assert.ok(reasons({ ...host, driver: '', cuda: '99' }, plan, 10000).includes('CUDA 99 无法核实'))
+  assert.deepEqual(reasons({ ...host, driver: '', cuda: '99' }, plan, 10000), [])
   assert.equal(plan.cuda, '')
   assert.deepEqual(reasons({ ...host, cuda: '12.6' }, plan, 10000), [])
   const accepts = (cuda: string, min = '13.0') =>
@@ -226,6 +226,20 @@ test('报价摘要额外出现收费项时不接受已知两项价格', (t) => {
   }
 })
 
+test('辅助规格缺失不阻塞点选，显式筛选和已知弹窗仍各自核实', (t) => {
+  for (const patch of [{ cpuModel: '' }, { vram: null }, { expand: null }, { cuda: '99' }, { driver: '' }])
+    assert.deepEqual(reasons({ ...host, ...patch }, plan, 10000), [])
+  const w = install(markup.replace('16GB', '未知GB').replace('600.23.1', '不明').replace('13.2', '99.0'))
+  t.after(() => w.close())
+  const h = readClone(list.account).hosts[0]
+  assert.equal(h.vram, null)
+  assert.deepEqual(reasons(h, plan, h.at), [])
+  for (const mode of ['once', 'simulate', 'watch'] as const) {
+    for (const filter of [{ cuda: '12.8' }, { driver: '501' }, { minExpand: 81 }])
+      assert.ok(reasons(h, { ...plan, ...filter }, h.at, 20, mode).length)
+  }
+})
+
 test('业务规格须为可辨认的正数，畸形单位和拼接字段不能产生合格报价', (t) => {
   for (const [from, to] of [
     ['CPU：8核', 'CPU：0核'],
@@ -233,12 +247,7 @@ test('业务规格须为可辨认的正数，畸形单位和拼接字段不能�
     ['内存：32GB', '内存：0GB'],
     ['内存：32GB', '内存：32GB/节点'],
     ['数据盘：20GB', '数据盘：0GB'],
-    ['可扩容：80GB', '可扩容：80GB 付费'],
-    ['16GB', '未知GB'],
-    ['16GB', '0GB'],
-    ['CUDA：13.2', 'CUDA：13.2beta'],
-    ['驱动：600.23.1', '驱动：不明'],
-    ['CUDA：13.2', 'CUDA：99.0']
+    ['可扩容：80GB', '可扩容：80GB 付费']
   ]) {
     const w = install(markup.replace(from, to))
     t.after(() => w.close())
@@ -431,7 +440,7 @@ test('批量主机回复保留所有字段和时间，损坏、混用、重复�
     assert.equal(reply(msg), false)
   }
 })
-test('付费局部核价仍验证全表 ID、选中控件、可见性和实际型号', async (t) => {
+test('局部核价保留全表 ID 与选中唯一性，隐藏或错型的目标行不可用，其他行不读详情', async (t) => {
   for (const issue of ['duplicate', 'radio', 'hidden', 'model', 'ok']) {
     const w = install()
     t.after(() => w.close())
@@ -441,8 +450,10 @@ test('付费局部核价仍验证全表 ID、选中控件、可见性和实际�
       row.querySelector('input')!.checked = false
       row.querySelector('label')!.setAttribute('aria-checked', 'false')
     }
-    if (issue === 'model') row.children[2].textContent = 'Different\n16GB'
-    if (issue === 'hidden') row.hidden = true
+    const target = document.querySelector<HTMLElement>('tbody tr')!
+    if (issue === 'model') target.children[2].textContent = 'Different\n16GB'
+    if (issue === 'hidden') target.hidden = true
+    if (issue === 'ok') row.children[2].textContent = '其他行不读详情'
     let reads = 0
     Object.defineProperty(row.querySelector('.price')!, 'innerText', {
       get() {
@@ -755,7 +766,7 @@ test('命中前只读复核不重新勾选或点击创建，拒绝掉卡、选�
   }
 })
 
-test('新文档首轮逐行找目标，跳过禁用与缺价行。无匹配才保留所有诊断', async (t) => {
+test('足量行优先核价，唯一可选行待报价时仍返回它，其他情况只回传足量诊断', async (t) => {
   const w = install()
   t.after(() => w.close())
   if (document.readyState !== 'complete')
@@ -805,13 +816,17 @@ test('新文档首轮逐行找目标，跳过禁用与缺价行。无匹配才�
     ['T5机']
   )
   rows[4].children[3].textContent = '1 / 4'
+  const pending = await read()
+  assert.ok(pending.kind === 'clone')
+  assert.deepEqual(pending.hosts.map((h) => [h.id, h.cents]), [['T2机', null]])
+  rows[1].children[3].textContent = '1 / 4'
   const none = await read()
   assert.ok(none.kind === 'clone')
-  assert.equal(none.hosts.length, 5)
+  assert.equal(none.scanned, 5)
+  assert.deepEqual(none.hosts.map((h) => h.id), ['T1机', 'T3机'])
   assert.equal(none.hosts[0].enabled, false)
-  assert.equal(none.hosts[1].cents, null)
-  assert.equal(none.hosts[2].disk, 5)
-  assert.equal(none.hosts[4].free, 1)
+  assert.equal(none.hosts[1].disk, 5)
+  assert.equal(reads, 1, '仅尾行实际成为候选时读取一次单价')
 })
 
 test('导航时间仍在未来时，即使报价完全一致也不能认定库存有效', async (t) => {
@@ -831,7 +846,7 @@ test('导航时间仍在未来时，即使报价完全一致也不能认定库�
   assert.equal(clicks, 0)
 })
 
-test('新表仅末行够卡时只解析目标价格，落空时补全同一轮所有诊断和原始顺序', async (t) => {
+test('有足量可选行时只读候选价格，其他主机与空轮不解析价格', async (t) => {
   const w = install()
   t.after(() => w.close())
   if (document.readyState !== 'complete')
@@ -867,13 +882,17 @@ test('新表仅末行够卡时只解析目标价格，落空时补全同一轮�
   prices = 0
   const result = await execute({ ...g, op: 'inspect' }, new AbortController().signal)
   assert.ok(result.kind === 'clone')
-  assert.deepEqual(
-    result.hosts.map((h) => h.id),
-    rows.map((_, i) => 'S' + i + '机')
-  )
-  assert.equal(prices, rows.length)
-  assert.equal(result.hosts[4].enabled, false)
-  assert.equal(result.hosts[11].cents, null)
+  assert.deepEqual(result.hosts.map((h) => h.id), ['S11机'])
+  assert.equal(prices, 1)
+  assert.equal(result.hosts[0].cents, null)
+  for (const row of rows) row.children[3].textContent = '0 / 4'
+  const none = await execute({ ...g, op: 'inspect' }, new AbortController().signal)
+  assert.ok(none.kind === 'clone')
+  assert.equal(none.scanned, 12)
+  assert.equal(none.hosts.length, 0)
+  assert.equal(prices, 1)
+  assert.equal(readClone(list.account).hosts.length, rows.length)
+  assert.equal(prices, rows.length + 1)
 })
 
 test('多行监控记录逐项还原，错误地区、错误计费、重复编号、残缺快照全部拒绝', () => {
@@ -1149,7 +1168,7 @@ test('数据盘详情浮层由多个按钮共用时不采信其容量', async (t
   )
 })
 
-test('仅完整缺货短句触发库存退避，未知、限流、余额、混合消息不可吞掉', (t) => {
+test('仅完整缺货短句归为库存竞争，未知、限流、余额、混合消息不可吞掉', (t) => {
   const w = install()
   t.after(() => w.close())
   const messages = document.createElement('div')
@@ -1199,4 +1218,12 @@ test('当前官网账单包含小时费明细入口和日费问号，严格核�
   hour.lastElementChild!.remove()
   day.querySelector('.num')!.textContent='0.01'
   assert.throws(()=>verifyQuote({...host,at:Date.now()},plan,Date.now(),summary()), /日费/)
+})
+
+test('只有库存错误可携带严格的未点击回执，不能由其他故障或残缺标记解除提交保护', () => {
+  const drop = { ok: false, kind: '库存', message: '已掉卡', notClicked: ['task', 'doc'] }
+  assert.ok(reply(drop))
+  for (const kind of ['网络', '身份', '费用', '登录', '加载', '网页']) assert.ok(!reply({ ...drop, kind }))
+  for (const notClicked of [true, [], ['task'], ['task', ''], ['', 'doc'], ['task', 'doc', 'extra']])
+    assert.ok(!reply({ ...drop, notClicked }))
 })

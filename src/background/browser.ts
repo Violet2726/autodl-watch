@@ -1,4 +1,4 @@
-import { check, Fault, ReaderDisconnected, SITE, CLONE, LIST, type Command, type Page } from '../domain'
+import { check, Fault, ReaderDisconnected, StockLossBeforeClick, SITE, CLONE, LIST, type Command, type Page } from '../domain'
 import { reply } from '../protocol'
 import { FRESH } from '../filters'
 export async function limit<T>(work: Promise<T>, ms: number, error: string): Promise<T> {
@@ -131,7 +131,12 @@ export async function ask(
   }
   check(!replaced, (path === LIST ? '实例列表' : '选机页') + '发生切换或刷新，请等待读取新页面', '加载')
   check(reply(result), '网页回复格式异常，请刷新 AutoDL 页面')
-  if (!result.ok) throw new Fault(result.kind, result.message)
+  if (!result.ok) {
+    if (command.op === 'confirmOnce' && result.notClicked?.[0] === command.taskId &&
+        result.notClicked[1] === command.documentKey && !cancelled?.())
+      throw new StockLossBeforeClick('库存', result.message)
+    throw new Fault(result.kind, result.message)
+  }
   return result.page
 }
 export async function waitTab(tab: number, kind: 'list' | 'clone', cancelled?: () => boolean, timeout = 15000) {

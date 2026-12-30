@@ -10,7 +10,7 @@ const alerts = process.argv[3] === '--alerts'
 const delayed = process.argv[3] === '--source'
 assert.ok(alerts || delayed || !process.argv[3])
 const card = paidCard()
-const plan = { ...card.plan, interval: 0.1 }
+const plan = { ...card.plan, interval: 1 }
 const auth = scope(createHash('sha256').update('fixture').digest('hex'), source.id, plan, true)
 const shell = '<!doctype html><meta charset="utf-8"><style>td,body{white-space:pre-line}label,span{display:inline-block}</style><body>'
 
@@ -114,7 +114,11 @@ function clonePage(prompt, stage) {
       row.cells[3].textContent = '2 / 4'
       mask.remove()
       mark('available')
-      // 全程不给单价。只看库存的任务必须在这一轮提醒，绝不能点选。
+      // 官网可能自行预选。即使有已选行，也不该由提醒任务点选或核价。
+      if (stage === 'clone') {
+        radio.checked = true
+        label.setAttribute('aria-checked','true')
+      }
     }, 100)
     setTimeout(() => {
       refresh.setAttribute('aria-busy','false')
@@ -131,6 +135,17 @@ function clonePage(prompt, stage) {
     document.body.insertAdjacentHTML('beforeend',
       '<div role="alert" class="el-message el-message--error">当前主机空闲 GPU 不足，请重新选择主机。</div>')
   }
+  // 仅回环页面。让库存恰好在后台已回读锁、内容脚本尚未进行最终检查时消失。
+  if (stage === 'before') document.addEventListener('lose-stock', () => {
+    mark('lost')
+    row.cells[3].textContent = '0 / 4'
+    radio.checked = false
+    label.setAttribute('aria-checked','false')
+    setTimeout(() => {
+      row.cells[3].textContent = '2 / 4'
+      mark('returned')
+    }, 180)
+  }, {once:true})
   const create = document.querySelector('.operation button')
   create.onclick = () => {
     mark('create')
@@ -164,7 +179,7 @@ async function panel(site, id, plan, scope, entry, mode) {
     const tab = entry === 'list' ? list : await chrome.tabs.create({
       url: site + '/cloneInstance?id=' + id + '&copy_data_disk=1&expand_size=0&ft_sparse=', active: true
     })
-    const s = await wait((s) => s?.bind?.tab === tab.id && (s.bind.page.hosts ?? s.bind.page.sources)?.length)
+    const s = await wait((s) => s?.bind?.tab === tab.id && (s.bind.page.scanned ?? (s.bind.page.hosts ?? s.bind.page.sources)?.length))
     if (mode) {
       // 走面板控件和实际通知 API。测试页、权限确认及音频文档只存在于临时 Edge。
       const field = (name) => document.getElementById(name)
@@ -210,8 +225,8 @@ async function panel(site, id, plan, scope, entry, mode) {
           !field('stop').hidden || last.logs.some((l) => /提醒失败|未能送达|通知超时/.test(l.message)))
         throw Error('命中后未停止、派发异常或发生付费尝试')
       if (mode==='watch' && (job.source || job.listTab!==-1 || job.picked || job.hosts.length!==1 ||
-          job.hosts[0].selected || job.hosts[0].cents!==null || !field('tracking').hidden ||
-          !field('brief').textContent.includes('未选机'))) throw Error('库存提醒不得选机、核价或建立订单记录')
+          job.hosts[0].selected !== (entry === 'clone') || job.hosts[0].cents!==null || !field('tracking').hidden ||
+          !field('brief').textContent.includes('扩展未点选'))) throw Error('库存提醒不得选机、核价或建立订单记录')
       out({mode:job.mode, checks:job.checks, phase:job.phase, disk:job.source?.diskGB, cents:job.picked?.cents,
         selected:!!job.picked?.selected, notices:await notifications(), audio:await chrome.offscreen.hasDocument()})
       return
@@ -236,7 +251,7 @@ async function panel(site, id, plan, scope, entry, mode) {
 
 const cases = delayed ? [['source', 'simulate']] : alerts
   ? [['list','simulate'],['clone','simulate'],['list','watch'],['clone','watch']]
-  : [['create'],['continue']]
+  : [['before'],['create'],['continue']]
 for (const [stage, mode] of cases) {
   const trace = {}
   let lists = 0
@@ -246,6 +261,8 @@ for (const [stage, mode] of cases) {
       for (const name of ['content.js','worker.js']) {
         let code = read(name).replaceAll('https://www.autodl.com', site)
           .replaceAll('www.autodl.com','本地站点')
+        if (stage === 'before' && name === 'content.js')
+          code = 'chrome.runtime.onMessage.addListener(m=>{if(m.op==="confirmOnce")document.dispatchEvent(new Event("lose-stock"))});\n' + code
         if (!mode) code = code.replace(/async function notify\([^)]*\)\s*\{/, '$& return [];')
         if (delayed && name === 'content.js') {
           // 只将首份合成清单的导航时间提前，避免每个样本为过期空等 25 秒。
@@ -284,10 +301,8 @@ for (const [stage, mode] of cases) {
     assert.deepEqual(data, {mode, checks:hit ? 2 : 1, phase:'READY', ...(hit ? {} : {disk:20,cents:320}),
       selected:!hit, notices:Number(hit), audio:hit})
     if (delayed) {
-      const original = result.version === '1.8.0' || result.version === '1.8.3'
-      assert.equal(lists, original ? 2 : 1)
-      assert.deepEqual(Object.keys(trace).sort(), original
-        ? ['disk','hover','reload','render','result','selected'] : ['result','selected'])
+      assert.equal(lists, 1)
+      assert.deepEqual(Object.keys(trace).sort(), ['result','selected'])
       assert.ok(trace.result[0] >= trace.selected[0])
     } else assert.deepEqual(Object.keys(trace).sort(), hit ? ['available','refresh','result'] : ['selected'])
     if (hit) assert.ok(trace.result[0] >= trace.available[0])
@@ -295,9 +310,15 @@ for (const [stage, mode] of cases) {
     console.log(JSON.stringify({version:result.version, entry:stage, ...data, trace}))
     continue
   }
-  assert.deepEqual(data, {phase:'VERIFYING',locked:true,stock:true,clicksProtected:true,checks:2})
+  const before = stage === 'before'
+  assert.deepEqual(data, {phase:'VERIFYING',locked:true,stock:true,clicksProtected:true,checks:before ? 3 : 2})
+  if (before) {
+    assert.equal(trace.lost.length, 1)
+    assert.equal(trace.returned.length, 1)
+    assert.ok(trace.selected[0] <= trace.lost[0] && trace.returned[0] <= trace.selected[1] && trace.selected[1] <= trace.create[0])
+  }
   for (const key of ['refresh','available','selected','create','shortage'])
-    assert.equal(trace[key]?.length, 1, key)
-  assert.equal(trace.continue?.length ?? 0, stage === 'continue' ? 1 : 0)
+    assert.equal(trace[key]?.length, before && key === 'selected' ? 2 : 1, key)
+  assert.equal(trace.continue?.length ?? 0, stage === 'create' ? 0 : 1)
   console.log(JSON.stringify({ version:result.version, stage, ...data, trace }))
 }

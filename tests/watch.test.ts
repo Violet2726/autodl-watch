@@ -281,3 +281,38 @@ test('划线价不遮住有效库存，官网补价不会重复唤醒', async (t
   assert.equal(wakes, 1)
   stop()
 })
+
+test('只改变可选控件或祖先的属性也能唤醒，初次挂载隐藏的单选框不算库存', async (t) => {
+  for (const type of ['style', 'disabled', 'aria-disabled', 'class', 'parent']) {
+    const w = install()
+    t.after(() => w.close())
+    const row = document.querySelector('tbody tr')!
+    const el = type === 'parent' ? row : type === 'disabled' ? row.querySelector('input')! : row.querySelector('label')!
+    const [key, value] = type === 'style' ? ['style', 'display:none'] :
+      type === 'parent' || type === 'class' ? ['class', 'is-disabled'] : [type, 'true']
+    el.setAttribute(key, value)
+    let wakes = 0
+    const stop = observeInventory(guard(), () => wakes++)
+    await flush()
+    assert.equal(wakes, 0, type)
+    el.removeAttribute(key)
+    await flush()
+    assert.equal(wakes, 1, type)
+    stop()
+  }
+})
+
+test('官网缺货提示还未退场时不会立即反复唤醒，退场后仍可命中', async () => {
+  const w = install()
+  try {
+    document.body.insertAdjacentHTML('beforeend', '<div class="el-message">库存不足</div>')
+    let wakes = 0
+    const stop = observeInventory(guard(), () => wakes++)
+    await flush()
+    assert.equal(wakes, 0)
+    document.querySelector('.el-message')!.remove()
+    await flush()
+    assert.equal(wakes, 1)
+    stop()
+  } finally { w.close() }
+})

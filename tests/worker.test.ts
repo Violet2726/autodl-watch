@@ -29,6 +29,8 @@ type Msg = {
   input?: unknown
   item?: unknown
   diskFor?: string
+  taskId?: string
+  documentKey?: string
   due?: number
   key?: string
   turn?: number
@@ -151,6 +153,7 @@ function worker(initial = code) {
     switchDuringStart: false,
     waitForScan: false,
     failSelection: false,
+    lockedLoss: "",
     hovers: 0,
     draft: undefined as unknown,
     draftWrites: 0,
@@ -158,6 +161,7 @@ function worker(initial = code) {
     notices: [] as string[],
     offline: false,
     hold: false,
+    holdCheckpoint: false,
     holdLock: false,
     holdWindow: false,
     holdSubmit: false,
@@ -334,6 +338,10 @@ function worker(initial = code) {
             env.failFinalOnce = false
             throw Error('storage full')
           }
+          if (env.holdCheckpoint && o.state.job?.phase === 'VALIDATING') {
+            reached()
+            await block
+          }
           if (env.failWrite && o.state.job?.phase === 'CONFIRMING') throw new Error('storage full')
           if (env.failVerify && o.state.job?.phase === 'VERIFYING') throw new Error('storage full')
           env.writes++
@@ -480,6 +488,13 @@ function worker(initial = code) {
           env.lockEvents.push('command')
           assert.equal(state.job?.phase, 'CONFIRMING')
           assert.ok(state.job?.attempted)
+          if (env.lockedLoss) return {
+            ok: false, kind:'库存', message:'已掉卡',
+            notClicked: env.lockedLoss === 'none' ? undefined : [
+              env.lockedLoss === 'task' ? 'other' : m.taskId,
+              env.lockedLoss === 'doc' ? 'other' : m.documentKey
+            ]
+          }
           if (env.holdSubmit) {
             reached()
             await block
@@ -1712,7 +1727,7 @@ test('等卡期间原清单被关闭、卸载、替换、跳转、改动，模�
       assert.ok(w.targets.slice(pos).every(([op,id])=>id===2 && op!=='scan'))
       assert.ok(!w.actions.some(op=>op==='reloadList'||op==='openList'))
       assert.equal(w.env.hovers,1)
-      assert.deepEqual(w.state.job!.baseline,[source.id])
+      assert.deepEqual(w.state.job!.baseline, mode === 'once' ? [source.id] : [])
     }
   }
 })
@@ -2101,16 +2116,21 @@ test('已消费页面信号不再发送多余的取消监听，手动暂停仍�
   assert.equal(other.actions.filter((x) => x === 'unlisten').length, 1)
 })
 
-test('模拟和抢卡都必须有完整来源清单，提醒只需要选机页', async () => {
+test('仅付费要求完整清单，模拟核实唯一可见来源，提醒只需要选机页', async () => {
   for (const mode of ['once','simulate','watch']) {
     const w = worker()
     w.env.list.complete = false
     w.env.listAge = 30000
     w.env.free = 2
     const res = await w.send('start',mode==='once'?w.request():w.nonPaid(mode))
-    assert.equal(res.ok,mode==='watch')
-    assert.equal(w.state.job?.phase,mode==='watch'?'READY':undefined)
-    assert.ok(!w.actions.includes('openList') && !w.actions.includes('select'))
+    assert.equal(res.ok, mode !== 'once')
+    assert.equal(w.state.job?.phase, mode === 'once' ? undefined : 'READY')
+    assert.ok(!w.actions.includes('openList'))
+    assert.equal(w.actions.includes('select'), mode === 'simulate')
+    if (w.state.job) {
+      assert.deepEqual(w.state.job.baseline, [])
+      assert.equal(w.state.job.baselineComplete, false)
+    }
     assert.equal(w.paid(),0)
   }
 })
@@ -2251,7 +2271,7 @@ test('点击后在后台排队时切到另一张可用网页，拒绝改刷新�
   assert.equal(w.state.bind, undefined)
 })
 
-test('连续试选中途掉卡，按原退避次数暂停，不能写锁或提示成功',async(t)=>{
+test('连续试选掉卡超过故障上限，仍按原间隔等卡，下一次成功后只提交一次',async(t)=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:100000})
   for(const mode of ['simulate','once']){
     const w=worker()
@@ -2262,16 +2282,63 @@ test('连续试选中途掉卡，按原退避次数暂停，不能写锁或提�
     w.env.failSelection=true
     w.env.free=2
     await w.send('start', mode==='once'?request:{...w.nonPaid(mode),plan:p,permission:true})
-    assert.equal(w.state.job!.phase,'BACKOFF')
-    t.mock.timers.tick(w.state.job!.next-Date.now())
-    w.fireAlarm('watch-next')
-    await flush()
-    assert.equal(w.state.job!.phase,'PAUSED')
-    assert.equal(w.state.job!.errors,2)
-    assert.equal(w.state.job!.picked,undefined)
-    assert.equal(w.paid(),0)
+    for (let i = 0; i < 6; i++) {
+      assert.equal(w.state.job!.phase, 'MONITORING')
+      assert.equal(w.state.job!.errors, 0)
+      assert.equal(w.state.job!.next, Date.now() + 1000)
+      assert.ok(!w.state.job!.picked && !w.state.job!.attempted && !w.state.job!.hosts.length)
+      assert.equal(w.paid(), 0)
+      assert.deepEqual(w.env.notices, [])
+      t.mock.timers.tick(1000)
+      if (i === 5) w.env.failSelection = false
+      await w.send('due', w.env.armed, 2)
+    }
+    assert.equal(w.paid(), Number(mode === 'once'))
+    assert.equal(w.state.job!.phase, mode === 'once' ? 'VERIFYING' : 'READY')
     assert.equal(w.env.hovers,1)
   }
+})
+
+test('锁后只有本次任务和文档的明确未点击回执才能恢复等卡，缺失和错配都保持锁定', async () => {
+  for (const proof of ['none', 'doc', 'task', 'exact']) {
+    const w = worker()
+    w.env.lockedLoss = proof
+    w.env.free = 2
+    await w.start()
+    const retry = proof === 'exact'
+    assert.equal(w.state.job!.phase, retry ? 'MONITORING' : 'VERIFYING')
+    assert.equal(w.state.job!.attempted === undefined, retry)
+    assert.equal(w.state.job!.picked === undefined, retry)
+    assert.equal(w.state.job!.errors, 0)
+    assert.equal(w.paid(), 1)
+    w.env.lockedLoss = ''
+    await w.send('changed', null, 2)
+    assert.equal(w.paid(), retry ? 2 : 1)
+    assert.equal(w.state.job!.phase, 'VERIFYING')
+  }
+})
+
+test('已收到未点击证明但状态写回失败，重启按盘上的提交锁核对，不会接续创建', async () => {
+  const w = worker()
+  const req = w.request()
+  req.permission = false
+  req.authorization.scope = scope(list.account, source.id, plan, false)
+  w.env.free = 2
+  w.env.lockedLoss = 'exact'
+  w.env.failFinalOnce = true
+  await w.send('start', req)
+  assert.equal(w.env.failFinalOnce, false)
+  assert.equal(w.state.job!.phase, 'VERIFYING')
+  const lockedAt = w.state.job!.attempted
+  assert.ok(lockedAt && w.state.job!.picked)
+  assert.equal(w.paid(), 1)
+  w.restart()
+  w.env.lockedLoss = ''
+  await w.send('autoScan')
+  await w.send('changed', null, 2)
+  assert.equal((await w.start()).ok, false)
+  assert.equal(w.state.job!.attempted, lockedAt)
+  assert.equal(w.paid(), 1)
 })
 
 test('提交锁回读为另一份合法记录时保留盘上清单，不能用本轮内存覆盖', async () => {
@@ -2382,17 +2449,9 @@ if (priorDist)
   test('升级存档保留订单证据、设置与预设，更新时不继续提交', async () => {
     const prior = readFileSync(join(priorDist, 'worker.js'), 'utf8')
     const version = JSON.parse(readFileSync(join(priorDist, 'manifest.json'), 'utf8')).version as string
-    const known: Record<string, string> = {
-      '1.5.1': '3ef53ea568984c33ea181f07a0246d03e8498e9f46c2d346ce2aee1e38a20959',
-      '1.6.1': '2a1ec7d62251fe9aa15f7edb33eeae145ac8aafa789f3d126f86c832fb229b8a',
-      '1.6.2': 'e52888aea4dd0f578df0dd9f972940bb29f41bc54b28427bd33d042e2339d446',
-      '1.7.0': '1fa0be3531ad6d0686b75cabd594614f7d93c936b16be7383ac30eb0a95763ee',
-      '1.8.0': '9b07ccd78a41056fc70f0a2b406e14f4ab415eb8ce64b572e4bc7b75fc64a7b6',
-      '1.8.1': 'f5224b08781aff06e086c637a9d34eb712fd08eb9a0848fe6b89c63e12ab116e',
-      '1.8.2': 'a67a17ccb7357b1a951fa6242ea1f7c9871bca0ca2b933e9642305f556085e67',
-      '1.8.3': '92654d593d9970a110c933bf1a707008b28450663de94e54dfb4ce10a3d03fe7'
-    }
-    assert.equal(createHash('sha256').update(prior).digest('hex'), known[version])
+    assert.equal(version, '1.8.4')
+    assert.equal(createHash('sha256').update(prior).digest('hex'),
+      '50093ef8f758083e19d9b1830bc835aa8af41178412c945ae6cbdaa8da45abe6')
     const results = []
     const expected = {
       waiting: 'PAUSED',
@@ -2500,14 +2559,35 @@ test('核实窗口必须持有选机标签，锁回读前后换窗都不发创�
   }
 })
 
-test('付费验证先确保恢复闹钟可用，落锁后立即回读，徽标不阻塞创建', async () => {
+test('写入恢复记录仍在等待时已派发点选，迟到的停止命令仍能阻止落锁', async () => {
+  for (const stop of [true, false]) {
+    const w = worker()
+    await w.start()
+    w.env.holdCheckpoint = true
+    w.env.free = 2
+    const hit = w.send('changed', null, 2)
+    await w.selecting
+    await flush()
+    assert.equal(w.actions.filter(op => op === 'select').length, 1)
+    assert.equal(w.state.job!.phase, 'MONITORING')
+    assert.deepEqual(w.env.lockEvents, [])
+    const stopped = stop && w.send('stop')
+    w.unblock()
+    await hit
+    if (stopped) await stopped
+    assert.equal(w.state.job!.phase, stop ? 'STOPPED' : 'VERIFYING')
+    assert.equal(w.paid(), Number(!stop))
+  }
+})
+
+test('点选不等恢复闹钟，闹钟失败禁止付费，落锁后立即回读，徽标不阻塞创建', async () => {
   const w = worker()
   await w.start()
   w.env.failWake = true
   w.env.free = 2
   await w.send('changed', undefined, 2)
   assert.equal(w.state.job!.phase, 'PAUSED')
-  assert.ok(!w.actions.includes('select'))
+  assert.ok(w.actions.includes('select'))
   assert.deepEqual(w.env.lockEvents, [])
   assert.equal(w.paid(), 0)
   const ok = worker()
@@ -2767,7 +2847,7 @@ test('邮箱只在保存命中后发送，拒绝猜测、渲染重放和已记�
     assert.equal(r.job, w.state.job.id)
     const { title, message: content } = JSON.parse(String(r.options.body)).template_params
     assert.match(title, /匹配库存/)
-    assert.match(content, /未选机或创建/)
+    assert.match(content, /扩展未点选或创建/)
     assert.doesNotMatch(content, /已复核|无额外日费/)
     assert.equal(w.state.job.picked, undefined)
     assert.equal(w.state.job.source, undefined)
@@ -3970,4 +4050,40 @@ test('模拟与抢卡共用试选。相同输入下到提交准备为止的指�
     }
     assert.deepEqual(traces[0],traces[1])
   }
+})
+
+test('提前到货后掉卡沿用既定刷新时间，真实错误才退避', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  const w = worker()
+  await w.start()
+  const due = w.env.armed
+  t.mock.timers.tick(650)
+  w.env.free = 2
+  w.env.failSelection = true
+  await w.send('changed', null, 2)
+  assert.equal(w.state.job!.next, due)
+  assert.equal(w.state.job!.errors, 0)
+  assert.equal(w.paid(), 0)
+  w.env.failSelection = false
+  w.mail.login = true
+  await w.send('changed', null, 2)
+  assert.equal(w.state.job!.phase, 'LOGIN_REQUIRED')
+  assert.equal(w.paid(), 0)
+})
+
+test('手动暂停超过 25 秒再继续，官网刷新按钮可用时只更新库存，不重载整页', async (t) => {
+  t.mock.timers.enable({apis: ['Date','setTimeout'], now: 100000})
+  const w = worker()
+  w.env.nativeRefresh = true
+  await w.send('start', {...w.nonPaid('simulate'), permission:true})
+  await w.send('pause')
+  t.mock.timers.tick(30000)
+  w.env.cloneAge = 30000
+  const start = w.actions.length
+  await w.send('resume')
+  assert.equal(w.state.job?.phase, 'MONITORING')
+  assert.equal(w.state.job?.checks, 2)
+  assert.equal(w.env.inventoryAt, Date.now())
+  assert.deepEqual(w.actions.slice(start), ['reloadCheck', 'listen'])
+  assert.equal(w.env.hovers, 1)
 })

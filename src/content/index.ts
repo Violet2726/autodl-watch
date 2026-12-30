@@ -1,4 +1,4 @@
-import { CLONE, Fault, type Command, type Reply, type MiniView } from '../domain'
+import { CLONE, Fault, StockLossBeforeClick, type Command, type Reply, type MiniView } from '../domain'
 import { FRESH, sameOffer } from '../filters'
 import { scope } from '../authorization'
 import { batch, command, object } from '../protocol'
@@ -152,7 +152,10 @@ chrome.runtime.onMessage.addListener(
         send({ ok: true, page: page.kind === 'clone' ? batch(page) : page })
       } catch (error) {
         const e = error instanceof Fault ? error : new Fault('网页', '网页结构异常，请检查后重试')
-        send({ ok: false, kind: e.kind, message: e.message })
+        if (e instanceof StockLossBeforeClick && !controller.signal.aborted &&
+            msg.op === 'confirmOnce' && typeof msg.taskId === 'string')
+          send({ ok: false, kind: e.kind, message: e.message, notClicked: [msg.taskId, documentKey] })
+        else send({ ok: false, kind: e.kind, message: e.message })
       } finally {
         release?.()
         running = undefined

@@ -52,10 +52,19 @@ function website(round, last, prompt, rowCount, stall, tail, race, replay, nativ
   row.querySelector('input').onchange = () => {
     row.querySelector('label').setAttribute('aria-checked', 'true')
     mark('selected')
-    if (race) setTimeout(() => {
-      row.cells[3].textContent = '0 / 4'
-      mark('lost')
-    }, 35)
+    if (race) {
+      race = false
+      setTimeout(() => {
+        row.cells[3].textContent = '0 / 4'
+        row.querySelector('input').checked = false
+        row.querySelector('label').setAttribute('aria-checked', 'false')
+        mark('lost')
+        setTimeout(() => {
+          row.cells[3].textContent = '2 / 4'
+          mark('returned')
+        }, 380)
+      }, 35)
+    }
     // 先变单卡价，整机费用稍后更新，核价期间不得点击创建。
     if (prompt) {
       row.querySelector('.price span').textContent = '￥3.10'
@@ -358,7 +367,7 @@ async function panel(
       field.value = value
       for (const type of ['input', 'change']) field.dispatchEvent(new Event(type, { bubbles: true }))
     }
-    await until((s) => s?.bind?.tab === tab.id && s.bind.page.hosts?.length, '自动绑定异常')
+    await until((s) => s?.bind?.tab === tab.id && (s.bind.page.scanned ?? s.bind.page.hosts?.length), '自动绑定异常')
     if (refresh) {
       const button = document.getElementById('scan')
       let waitMs = 0,
@@ -508,7 +517,7 @@ async function panel(
       await chrome.tabs.reload(tab.id)
       const stale = (
         await until(
-          (s) => s.bind?.tab === tab.id && s.bind.page.documentKey !== oldKey && s.bind.page.hosts?.length,
+          (s) => s.bind?.tab === tab.id && s.bind.page.documentKey !== oldKey && (s.bind.page.scanned ?? s.bind.page.hosts?.length),
           '未进入延迟加载页面'
         )
       ).bind.page
@@ -525,7 +534,10 @@ async function panel(
       if (interrupted.checks || interrupted.attempted || !interrupted.reason.includes('超时'))
         throw Error(interrupted.reason)
       await pause(Math.max(0, stale.documentAt + 26000 - Date.now()))
+      await until((s) => !start.disabled && s?.job?.id === interrupted.id && start.textContent === '继续任务',
+        '过期单轮未显示可用的继续操作')
       start.click()
+      if (!start.disabled) throw Error('单轮继续未收到按钮事件')
       const single = await until(
         (s) => s.job?.id === interrupted.id && s.job.phase === 'READY' && s.bind?.tab === tab.id,
         '单轮未能更换过期文档'
@@ -643,10 +655,16 @@ async function panel(
         } while (
           bound.bind?.tab !== tab.id ||
           bound.bind.at < j.last ||
-          !bound.bind.page.hosts.some((h) => h.selected && h.id === j.picked.id)
+          !(bound.bind.page.scanned || bound.bind.page.hosts.some((h) => h.selected && h.id === j.picked.id))
         )
         if (!document.getElementById('stop').hidden || document.getElementById('settings').hidden)
           throw Error('模拟命中后应允许直接配置下一轮')
+        // 任务页只需要行数。展开主机后才应读取包含选中行的明细。
+        if (document.getElementById('permission').checked) throw Error('模拟结束后意外保留持续授权')
+        document.querySelector('[data-view=hosts]').click()
+        bound = await until((s) => s?.bind?.tab === tab.id &&
+          s.bind.page.hosts?.some((h) => h.selected && h.id === j.picked.id) && !document.getElementById('scan').disabled, '主机详情未按需加载')
+        document.querySelector('[data-view=task]').click()
         const request = {
           revision: bound.revision,
           input: {
@@ -958,7 +976,7 @@ const { output: raw, version } = await runEdgeTrial(dist, {
           dormant,
           discardFrozen ? rounds : discardNow ? -1 : 0,
           native,
-          (order || race || native || timeline || stale || tail) && manifest.version !== '1.8.0'
+          !!(order || race || native || timeline || stale || tail)
         ]
           .map((v) => JSON.stringify(v))
           .join(',') +
@@ -1021,7 +1039,7 @@ if (replay) {
     assert.ok(selectMs >= 0 && selectMs < 600, '选机不可等待按钮恢复')
     console.log(JSON.stringify({version, interval: native, rowCount, round, checks:r.checks, requests, painted,
       enabled:times('enabled'), selectMs, gaps: requests.slice(1).map((v,i) => v-requests[i]),
-      matched:r.match, writes:r.writes, errors:r.errors, attempted:r.attempted}))
+      matched:r.match, writes:r.writes, bytes:r.bytes, times:r.times, counts:r.counts, mode:r.mode, errors:r.errors, attempted:r.attempted}))
   } else if (recovery) {
     assert.equal(events.filter((e) => e.key === 'stalled').length, 1)
     assert.deepEqual(r.single, ['PAUSED', 'READY', 1])
@@ -1068,6 +1086,8 @@ if (replay) {
         listLoads,
         intervals,
         selectMs: r.stockOnly ? null : delta('available', 'selected'),
+        ...(race && {competition:events.filter(e => ['available','lost','returned','selected'].includes(e.key))
+          .map(e => [e.key, Number(e.time)]).sort((a,b) => a[1]-b[1])}),
         resultMs: r.observedAt - Number(events.find((e) => e.key === 'available')?.time),
         filterMs: events
           .filter((e) => e.key === 'remove')
@@ -1113,11 +1133,21 @@ if (replay) {
       process.exitCode = 2
     } else if (race) {
       assert.equal(events.filter((e) => e.key === 'lost').length, 1)
-      assert.equal(events.filter((e) => e.key === 'selected').length, 1)
-      assert.ok(!events.some((e) => e.key === 'unexpected'))
-      assert.ok(!r.match && !r.attempted)
-      assert.equal(r.phase, 'BACKOFF')
-      assert.equal(r.errors, 1)
+      assert.ok(!events.some((e) => ['unexpected','create','continue'].includes(e.key)))
+      assert.equal(r.attempted, false)
+      assert.equal(round, rounds)
+      const attempts = events.filter((e) => e.key === 'selected')
+      if (version === '1.8.4') {
+        assert.equal(attempts.length, 1)
+        assert.ok(!r.match && r.phase === 'BACKOFF' && r.errors === 1)
+      } else {
+        assert.equal(attempts.length, 2)
+        assert.equal(r.phase, 'READY')
+        assert.equal(r.errors, 0)
+        assert.equal(r.match, 'Z2机')
+        assert.equal(r.checks, rounds + 2)
+        assert.ok(Number(attempts[1].time) >= Number(events.find((e) => e.key === 'returned').time))
+      }
     } else {
       assert.equal(r.phase, 'READY')
       assert.equal(r.errors, 0)

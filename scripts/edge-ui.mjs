@@ -102,9 +102,9 @@ function setup({ source, plan, host, list, scope, cards }) {
     last: now - 1000,
     next: now + 1200,
     baselineComplete: true,
-    reason: '当前没有可选主机，继续等待',
+    reason: '已读 10 台，暂无足够的空闲卡。继续等卡',
     waitForStock: false,
-    hosts: [{ ...host, free: 0, selected: false, enabled: false }]
+    hosts: []
   }
   const state = () => ({
     revision: ++revision,
@@ -131,7 +131,7 @@ function setup({ source, plan, host, list, scope, cards }) {
         updates: {
           auto: false,
           at: Date.now(),
-          version: '1.9.0',
+          version: '1.10.0',
           notes: '调整选择型号时的提示。\n改善窄侧栏中的文字排版。'
         }
       })
@@ -159,7 +159,7 @@ function setup({ source, plan, host, list, scope, cards }) {
         j.reason =
           name === 'login'
             ? '登录已失效，请在官网重新登录后核对来源'
-            : '源盘容量发生变化，请核对已关机的来源和目标主机免费容量后重新开始。'
+            : '选机页已被浏览器替换，请激活并等待加载后再继续。'
         j.next = 0
       }
       if (name === 'result' || name === 'order') {

@@ -248,6 +248,16 @@ test('打包网页脚本要求同一文档内完成本次付费选机，取消�
     assert.equal(await send('confirmOnce', 'task'), false)
     assert.deepEqual(clicks, [])
     assert.equal(await send('select', 'task'), true)
+    const stock = document.querySelector('tbody tr')!.children[3]
+    stock.textContent = '0 / 4'
+    const lost = await new Promise<Reply | boolean>((ok) =>
+      receive({ ...common, op: 'confirmOnce', taskId: 'task', prompt: CREATE_PROMPT }, { id: 'test' }, ok))
+    assert.ok(typeof lost !== 'boolean' && !lost.ok && lost.kind === '库存')
+    assert.deepEqual([...lost.notClicked!], ['task', documentKey])
+    assert.deepEqual(clicks, [])
+    stock.textContent = '2 / 4'
+    assert.equal(await send('confirmOnce', 'task'), false)
+    assert.equal(await send('select', 'task'), true)
     const results = await Promise.all([send('confirmOnce', 'task'), send('confirmOnce', 'task')])
     assert.deepEqual(results, [true, false])
     assert.equal(await send('confirmOnce', 'task'), false)

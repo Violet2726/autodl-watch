@@ -163,7 +163,7 @@
               <label>最长时长（分钟）<input id="minutes" type="number" required min="1" max="10080" inputmode="numeric" /></label>
             </div>
             <label>连续异常几次后暂停<input id="failures" type="number" required min="1" max="100" inputmode="numeric" aria-describedby="failureHelp" /></label>
-            <p id="failureHelp">缺货不计异常。断网、加载超时或复核时掉卡会退避。登录失效、限流等情况直接暂停。</p>
+            <p id="failureHelp">缺货或创建前掉卡不计异常。断网、加载超时会退避。登录失效或限流会暂停。</p>
             <p>读表后开始计时。优先用官网「刷新库存」，监控匹配即提醒，抢卡匹配后选机。请确认平台允许该频率。到时停止等卡，不会自动关机。</p>
             <div id="savedRun" role="status"></div>
             <div class="row"><button id="resetRun" class="link">恢复默认</button><button id="saveRun">保存为默认</button><button class="primary done">完成</button></div>

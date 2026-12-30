@@ -48,6 +48,8 @@ function mock() {
         if (env.fault === 'unselected') p.hosts[0].selected = false
         if (env.fault === 'expiredTarget') env.now += 25000
         if (env.fault === 'updated') p.hosts[0].cents = 411
+        if (env.fault === 'slowFinal') env.now += 359
+        if (env.fault === 'lostFinal') p.hosts[0].free = 0
       }
       if ((c.op === 'select' || c.op === 'recheck') && env.fault === 'afterPick') p.hosts[0].cents = 320
       if (c.op === 'select' && env.fault === 'count') p.count++
@@ -219,7 +221,7 @@ test('长时间等待、换批和命中只使用选机页，启动清单不再�
     await resume('change')
     assert.ok(!env.calls.slice(before).includes('scan'))
     assert.equal(env.job!.phase, mode==='simulate'?'READY':'VERIFYING')
-    assert.deepEqual(env.job!.baseline,[source.id])
+    assert.deepEqual(env.job!.baseline, mode === 'once' ? [source.id] : [])
   }
 })
 test('长时间挂起后的候选必须刷新，不能拿旧表直接备单', async () => {
@@ -636,4 +638,20 @@ test('创建指令后出现明确缺货也只允许核对，不恢复监测或�
   await resume('resume')
   assert.equal(env.calls.filter(c => c === 'confirmOnce').length, 1)
   assert.equal(env.notes.length, 1)
+})
+
+test('模拟耗时包括最后一次只读检查，检查期间真实掉卡即恢复等卡或结束单轮', async () => {
+  const timing = mock()
+  timing.env.fault = 'slowFinal'
+  await timing.start('simulate', false, true)
+  assert.match(timing.env.job!.reason, /359 毫秒/)
+  for (const wait of [true, false]) {
+    const { env, start } = mock()
+    env.fault = 'lostFinal'
+    await start('simulate', wait, true)
+    assert.equal(env.job!.phase, wait ? 'MONITORING' : 'READY')
+    assert.equal(env.job!.errors, 0)
+    assert.ok(!env.job!.picked && !env.job!.attempted && !env.job!.hosts.length)
+    assert.ok(!env.notes.length && !env.calls.includes('confirmOnce'))
+  }
 })

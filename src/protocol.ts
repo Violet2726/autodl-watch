@@ -160,6 +160,7 @@ export function page(v: unknown): v is Page {
     v.kind === 'clone' &&
     catalog(v) &&
     (v.loading === undefined || (v.loading === true && Array.isArray(v.hosts) && !v.hosts.length)) &&
+    (v.preparedAt === undefined || int(v.preparedAt, 1)) &&
     (v.inventoryAt === undefined || (int(v.inventoryAt, 1) && int(v.at, v.inventoryAt))) &&
     (v.refreshed === undefined || (v.refreshed === true && !v.loading && v.inventoryAt !== undefined)) &&
     id(v.sourceId) &&
@@ -174,6 +175,7 @@ export function page(v: unknown): v is Page {
     names(v.models) &&
     v.models.every((x) => v.choices.includes(x)) &&
     hostList(v.hosts) &&
+    (v.scanned === undefined || int(v.scanned, v.hosts.length, 2000)) &&
     v.hosts.every((h) => h.billing === v.billing && h.region === v.region && h.at <= v.at) &&
     v.hosts.filter((h) => h.selected).length <= 1
   )
@@ -216,7 +218,7 @@ function jobFields(v: unknown): v is Job {
     waitForStock: typeof v.waitForStock === 'boolean',
     baseline:
       v.baseline.length <= 2000 &&
-      (v.source === undefined ? !v.baseline.length : v.baseline.includes(v.sourceId)) &&
+      (v.baseline.length ? !!v.source && v.baseline.includes(v.sourceId) : !v.baselineComplete && v.mode !== 'once') &&
       v.baseline.every(id) &&
       new Set(v.baseline).size === v.baseline.length,
     baselineComplete: typeof v.baselineComplete === 'boolean',
@@ -354,7 +356,9 @@ export function reply(v: unknown): v is Reply {
     object(v) &&
     (v.ok === true
       ? page(v.page) && nonempty(v.page.documentKey, 64) && int(v.page.documentAt, 1)
-      : v.ok === false && issues.some((x) => x === v.kind) && nonempty(v.message, 256))
+      : v.ok === false && issues.some((x) => x === v.kind) && nonempty(v.message, 256) &&
+        (v.notClicked === undefined || (v.kind === '库存' && Array.isArray(v.notClicked) &&
+          v.notClicked.length === 2 && nonempty(v.notClicked[0]) && nonempty(v.notClicked[1], 64))))
   )
 }
 export function command(v: unknown): asserts v is Command {
@@ -368,7 +372,10 @@ export function command(v: unknown): asserts v is Command {
     )
     return
   }
-  if (v.op === 'scanReady') return
+  if (v.op === 'scanReady') {
+    check(v.summary === undefined || v.summary === true, error)
+    return
+  }
   check(account(v.account) && id(v.sourceId) && int(v.until, 1) && v.plan, error)
   validate(v.plan)
   if (v.op === 'configure' || v.op === 'inspect' || v.op === 'reloadCheck') {

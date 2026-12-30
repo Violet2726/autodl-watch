@@ -27,6 +27,8 @@ export class Fault extends Error {
 }
 // 仅由后台消息投递失败产生，网页返回的业务错误不能伪造这一类型。
 export class ReaderDisconnected extends Fault {}
+// 仅用于本次确认指令执行到点击之前就发现缺货。普通库存报错不能解除提交保护。
+export class StockLossBeforeClick extends Fault {}
 export function check(ok: unknown, message: string, kind: Issue = '网页'): asserts ok {
   if (!ok) throw new Fault(kind, message)
 }
@@ -129,6 +131,8 @@ export type ClonePage = {
   counts?: number[]
   hosts: Host[]
   loading?: true
+  scanned?: number
+  preparedAt?: number
   inventoryAt?: number
   refreshed?: true
   at: number
@@ -146,7 +150,7 @@ export interface Probe extends Guard {
 }
 export type Command =
   | { op: 'scan'; diskFor?: string; contextOnly?: true }
-  | { op: 'scanReady' }
+  | { op: 'scanReady'; summary?: true }
   | ({ op: 'enter' } & Guard)
   | ({ op: 'configure' } & Probe)
   | ({ op: 'inspect' } & Probe)
@@ -160,7 +164,9 @@ export type Command =
       documentKey: string
       prompt: typeof CREATE_PROMPT
     } & Guard)
-export type Reply = { ok: true; page: Page } | { ok: false; kind: Issue; message: string }
+export type Reply =
+  | { ok: true; page: Page }
+  | { ok: false; kind: Issue; message: string; notClicked?: [string, string] }
 export const phases = {
   PRECHECK: '检查源实例',
   NAVIGATING: '进入克隆页',

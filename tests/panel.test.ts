@@ -719,7 +719,7 @@ test('模拟和提醒结果折叠展示，下一次配置可直接编辑，切�
   assert.ok(node('stop').hidden && !node('settings').hidden && !node('start').disabled)
   assert.ok(!node('report').hasAttribute('open'))
   assert.match(node('phase').textContent!, /发现匹配库存/)
-  assert.match(node('brief').textContent!, /T1机.*未选机/)
+  assert.match(node('brief').textContent!, /T1机.*扩展未点选/)
   assert.ok(node('chosen').hidden && node('tracking').hidden)
   assert.doesNotMatch(node('brief').textContent!, /¥|费用|整机/)
   assert.ok(node('copySwitch').hidden && !node('diskHint').hidden)
@@ -759,8 +759,8 @@ test('模拟和提醒结果折叠展示，下一次配置可直接编辑，切�
   state.bind = undefined
   state.job = { ...job, mode: 'simulate', source, baseline:[source.id], listTab:1, baselineComplete:true, hosts: [], picked: undefined }
   emit()
-  assert.match(node('phase').textContent!, /未读到主机行/)
-  assert.match(node('rows').textContent!, /本轮未读到主机行/)
+  assert.match(node('phase').textContent!, /本轮未匹配/)
+  assert.match(node('rows').textContent!, /没有足量候选/)
 })
 
 test('短暂的空表会补读，页面切换使旧回执失效，退出侧栏清理计时与监听', async (t) => {

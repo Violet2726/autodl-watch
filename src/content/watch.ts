@@ -1,4 +1,4 @@
-import { CLONE, sameList, type Probe } from '../domain'
+import { CLONE, Fault, sameList, type Probe } from '../domain'
 import { account, context, inventoryAt, hostRows, inspectSafety } from './dom'
 import { FRESH } from '../filters'
 
@@ -40,7 +40,7 @@ export function observeInventory(
         change.type === 'attributes' &&
         (change.attributeName === 'class' || change.attributeName === 'style') &&
         !el?.matches(warnings + ',label[role=radio],input[type=radio],.is-disabled') &&
-        !el?.closest('.machine-table label[role=radio],.machine-table .price-slot') &&
+        !el?.closest('.machine-table tbody,.filter-item') &&
         !change.oldValue?.includes('is-disabled')
       )
         continue
@@ -99,9 +99,11 @@ export function observeInventory(
           if (key !== guard.account) signal()
         }, signal)
         // 监听只在无匹配候选时启用。接管窗口和整表替换只查是否变得可选，无需回传整表基线。
-        if (Date.now() >= expires || !hostRows(c, { probe: guard }).length) return
+        if (Date.now() >= expires || !hostRows(c, { probe: guard }).rows.length) return
       }
-    } catch {
+    } catch (error) {
+      // 缺货提示尚未消失时只等变更或原定截止时间，避免每次重新布防都立即唤醒。
+      if (error instanceof Fault && error.kind === '库存') return
       // 空表、弹窗及异步切页交给正常读表链路检查，不把异常当成有库存。
     }
     signal()
