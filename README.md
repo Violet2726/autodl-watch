@@ -4,9 +4,9 @@
 
 **[下载 main 分支扩展](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-edge.zip)**　[下载 main 分支源码](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-source.zip)　[使用指南](docs/user-guide.md)　[测试报告](docs/test-report.md)
 
-v1.6.1 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
+v1.6.2 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 
-点击「读取当前页」，扩展会刷新当前实例列表或克隆选机页，等加载完成后自动读取。打开侧栏和切换标签时只同步已显示的数据。
+**打开侧栏就会自动读取。** 需要更新官网数据时，点一次「读取当前页」。若网页正在加载，扩展会等待新页面并接着读取，无需重复刷新。安装或更新前已经打开的旧网页可能需要点一次该按钮。
 
 **模拟和提醒会在来源核实后再确认目标仍可选。** 期间掉卡、已经改选或出现额外费用时不会报告命中。订单结果不明时，只能核对，禁止自动重提。
 
@@ -51,9 +51,13 @@ v1.6.1 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 
 点击侧栏顶部的**信封**。此设置默认关闭，对本机当前扩展安装的所有任务生效，桌面通知和声音仍可独立使用。
 
-1. 在 [EmailJS](https://dashboard.emailjs.com/admin) 连接你自己的发件邮箱，创建一个[专用模板](https://dashboard.emailjs.com/admin/templates)。收件人固定填本人地址，主题用 `AutoDL Watch · {{title}}`，正文用 `{{message}}`。
-2. 在弹窗填写 **Service ID、Template ID 和 [Public Key](https://dashboard.emailjs.com/admin/account)**。扩展不需要邮箱地址、密码、SMTP 授权码或私钥。
-3. 点击「保存并启用」，按需允许访问 EmailJS。配置保存在浏览器本机，重启无需重填。点「测试邮件」会使用本人的发信额度，请核对收件箱。
+首次打开时，按卡片上的三个步骤配置。已有服务和模板可直接复制对应编号。
+
+1. **发件服务**。在 [EmailJS](https://dashboard.emailjs.com/admin) 连接自己的邮箱，复制 Service ID。
+2. **邮件模板**。在[模板页](https://dashboard.emailjs.com/admin/templates)固定收件人为本人，点侧栏的复制按钮填写主题 `AutoDL Watch · {{title}}` 和正文 `{{message}}`，保存后复制 Template ID。
+3. **账户公钥**。在 [Account → General](https://dashboard.emailjs.com/admin/account) 复制 Public Key。请勿填写私钥、邮箱密码或 SMTP 授权码。
+
+点「保存并启用」，按需允许访问 EmailJS。设置保存在浏览器本机。点「发送测试邮件」才会试发，显示「已受理」后请检查收件箱。[首次配置说明](docs/user-guide.md#首次设置)
 
 监控命中、订单待核对和持续任务异常暂停会尝试发信。订单提醒遇到本地短间隔会先等一次。服务限流、超时或断网时不重发。模拟、缺货、临时退避及手动暂停或停止不发信。无法用邮件判断实例是否可用或迁移是否完成。
 

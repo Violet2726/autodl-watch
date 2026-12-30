@@ -11,7 +11,7 @@ import { list, plan, source, host } from '../tests/fixture.ts'
 import { scope } from '../src/authorization.ts'
 
 const [before, after] = process.argv.slice(2)
-assert.ok(before && after, '依次传入 v1.5.1 和当前扩展目录')
+assert.ok(before && after, '依次传入 v1.5.1 或 v1.6.1 的基线目录和当前扩展目录')
 const edge = ['ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA']
   .map((k) => join(process.env[k] ?? '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'))
   .find(existsSync)
@@ -125,8 +125,9 @@ async function probe({ setup, list, plan, source, host, scope, site, key, versio
           template: 'template_mock',
           result: 'accepted',
           at: now,
-          next: now + 1100
+          ...(version === '1.5.1' ? { next: now + 1100 } : { stamp: 'saved-config' })
         },
+        ...(version === '1.6.1' ? { emailLimit: { until: now + 1100, delay: 1100 } } : {}),
         emailKey: key
       })
       await wait(() => $('phase').textContent.includes('核对'))
@@ -146,6 +147,8 @@ async function probe({ setup, list, plan, source, host, scope, site, key, versio
       check(state.job?.phase === 'VERIFYING' && state.job?.picked?.id === host.id)
       step = 'email'
       check(email?.enabled && emailKey === key)
+      if (email.stamp)
+        check(email.stamp === 'saved-config' && (await local.get('emailLimit')).emailLimit?.delay === 1100)
       step = 'draft'
       check(lastDraft?.plan.count === 4)
       step = 'defaults'
@@ -179,7 +182,13 @@ async function run(folder, setup) {
   const read = (n) => readFileSync(join(folder, n), 'utf8')
   const manifest = JSON.parse(read('manifest.json'))
   assert.equal(manifest.name, 'AutoDL Watch')
-  assert.equal(manifest.version, setup ? '1.5.1' : JSON.parse(readFileSync('manifest.json', 'utf8')).version)
+  if (setup) {
+    const sha = {
+      '1.5.1': '3ef53ea568984c33ea181f07a0246d03e8498e9f46c2d346ce2aee1e38a20959',
+      '1.6.1': '2a1ec7d62251fe9aa15f7edb33eeae145ac8aafa789f3d126f86c832fb229b8a'
+    }[manifest.version]
+    assert.equal(createHash('sha256').update(read('worker.js')).digest('hex'), sha)
+  } else assert.equal(manifest.version, JSON.parse(readFileSync('manifest.json', 'utf8')).version)
   const result = Promise.withResolvers()
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1')

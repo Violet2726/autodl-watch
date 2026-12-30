@@ -1397,3 +1397,86 @@ test('从文件存储返回有效列表时，自动消除旧读页提示，保�
   bind({ ...clone, documentKey: 'fresh' })
   assert.match(node('notice').textContent!, /仓库未打开/)
 })
+
+test('邮箱首次配置按步骤提供入口与可复制文本，折叠和字段纠错不申请权限', async (t) => {
+  const p = await localPanel({})
+  t.after(() => p.w.close())
+  const { node, w, settings, requests, enter } = p
+  const urls: string[] = []
+  const copied: string[] = []
+  Object.defineProperty(w.navigator, 'clipboard', {
+    value: {
+      writeText: async (text: string) => {
+        copied.push(text)
+      }
+    }
+  })
+  Object.assign((w as unknown as { chrome: typeof chrome }).chrome, {
+    tabs: {
+      query: async () => [{ id: 23, index: 3, windowId: 5 }],
+      create: async ({ url, openerTabId, index, windowId }: chrome.tabs.CreateProperties) => {
+        assert.deepEqual([openerTabId, index, windowId], [23, 4, 5])
+        urls.push(url!)
+      }
+    }
+  })
+  node('emailButton').click()
+  assert.equal(node('emailHelp').getAttribute('aria-expanded'), 'true')
+  assert.ok(node('emailTest').hidden && node('emailSave').disabled)
+  for (const id of ['emailServices', 'emailTemplates', 'emailAccount']) node(id).click()
+  await nextFrame()
+  assert.deepEqual(urls, [
+    'https://dashboard.emailjs.com/admin',
+    'https://dashboard.emailjs.com/admin/templates',
+    'https://dashboard.emailjs.com/admin/account'
+  ])
+  node('copySubject').click()
+  await nextFrame()
+  node('copyBody').click()
+  await nextFrame()
+  assert.deepEqual(copied, ['AutoDL Watch · {{title}}', '{{message}}'])
+  assert.equal(node('copyBody').textContent, '已复制')
+  enter('emailService', 'https://invalid.example')
+  assert.equal(node('emailService').getAttribute('aria-invalid'), 'true')
+  assert.match(node('emailFieldsHint').textContent!, /Service ID/)
+  assert.doesNotMatch(node('emailFieldsHint').textContent!, /invalid\.example/)
+  enter('emailService', 'service_mock')
+  assert.match(node('emailFieldsHint').textContent!, /Template ID/)
+  enter('emailTemplate', 'template_mock')
+  assert.match(node('emailFieldsHint').textContent!, /Public Key/)
+  node('emailHelp').click()
+  assert.equal(node('emailHelp').getAttribute('aria-expanded'), 'false')
+  assert.equal(node('emailService').value, 'service_mock')
+  assert.ok(node('emailSave').disabled)
+  enter('emailKey', crypto.randomUUID())
+  assert.equal(node('emailSave').disabled, false)
+  node('emailClose').click()
+  assert.equal(node('emailKey').value, '')
+  assert.equal(settings.prompts, 0)
+  assert.deepEqual(requests, [])
+})
+test('已启用邮箱默认显示测试操作，展开引导和复制失败不改已保存配置或回执', async (t) => {
+  const data = {
+    email: {
+      enabled: true,
+      service: 'service_mock',
+      template: 'template_mock',
+      stamp: 'mock',
+      result: 'accepted'
+    }
+  }
+  const p = await localPanel(data)
+  t.after(() => p.w.close())
+  const { node, requests } = p
+  node('emailButton').click()
+  assert.equal(node('emailHelp').getAttribute('aria-expanded'), 'false')
+  assert.ok(node('emailSave').hidden && !node('emailTest').hidden && !node('emailTest').disabled)
+  node('emailHelp').click()
+  node('copyBody').click()
+  await nextFrame()
+  assert.equal(node('copyBody').textContent, '按 Ctrl+C')
+  assert.equal(p.w.getSelection()?.toString(), '{{message}}')
+  assert.match(node('emailResult').textContent!, /已受理/)
+  assert.equal(node('emailKey').value, '')
+  assert.equal(requests.length, 0)
+})

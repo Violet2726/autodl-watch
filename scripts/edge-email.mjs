@@ -91,6 +91,30 @@ async function page(site, relay, keys, lifecycle) {
     await wait(() => $('version').textContent, 'panel')
     $('emailButton').click()
     check($('emailDialog').open, 'dialog')
+    phase = 'initial guide'
+    check($('emailHelp').getAttribute('aria-expanded') === 'true' && $('emailTest').hidden, 'initial steps')
+    const copies = []
+    // 测试只核对扩展准备复制的两段固定文案，不改写本机剪贴板。
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (s) => copies.push(s) } })
+    $('copySubject').click()
+    await Promise.resolve()
+    $('copyBody').click()
+    await Promise.resolve()
+    check(
+      copies.length === 2 && copies[0] === 'AutoDL Watch · {{title}}' && copies[1] === '{{message}}',
+      'template copy'
+    )
+    $('emailService').value = 'not an id'
+    $('emailService').dispatchEvent(new Event('input', { bubbles: true }))
+    check(
+      $('emailSave').disabled && $('emailService').getAttribute('aria-invalid') === 'true',
+      'invalid service'
+    )
+    $('emailHelp').click()
+    check(
+      $('emailHelp').getAttribute('aria-expanded') === 'false' && $('emailService').value === 'not an id',
+      'toggle'
+    )
     $('emailService').value = 'service_mock'
     $('emailTemplate').value = 'template_mock'
     check(!(await get()) && $('emailKey').type === 'password' && $('emailTest').disabled, 'default')
@@ -113,6 +137,12 @@ async function page(site, relay, keys, lifecycle) {
     await invoke('emailSave')
     await wait(async () => (await get())?.enabled && !$('emailTest').disabled, 'saved')
     check(!$('emailKey').value, 'masked')
+    check(
+      $('emailSave').hidden &&
+        !$('emailTest').hidden &&
+        $('emailHelp').getAttribute('aria-expanded') === 'false',
+      'saved view'
+    )
     phase = 'content'
     const tab = await chrome.tabs.create({ url: site + '/isolated', active: false })
     await wait(async () => (await chrome.tabs.get(tab.id)).status === 'complete', 'content')

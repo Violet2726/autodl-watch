@@ -43,6 +43,7 @@ import {
   emailStatus,
   readDraft,
   type LastDraft,
+  type PendingPage,
   publicKey,
   savedState,
   type EmailReply,
@@ -103,6 +104,7 @@ let modelEdits = false,
   lastAccount = '',
   lastSource = ''
 let pageNotice = false
+let waiting: PendingPage | undefined
 function notice(message = '', fromScan = false) {
   if (storageInvalid)
     message = '本地记录无法核实，已禁止启动。请保留扩展数据，核对官网订单，检查存储后重开侧栏。'
@@ -128,7 +130,7 @@ async function send(op: string, data?: unknown, job = s.job?.id) {
       revision: s.revision
     })
     if (!r?.ok) throw new Error(r?.message || '后台未响应')
-    return r as { retry?: boolean }
+    return r as { retry?: boolean; waiting?: PendingPage }
   } catch (e) {
     notice(
       e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
@@ -312,7 +314,7 @@ function updateSource(reset = false) {
           ? hasSources
             ? '请选择一台已关机的来源。'
             : ''
-          : '登录 AutoDL 后，打开容器实例列表或克隆选机页。侧栏会自动读取当前页面。'
+          : ''
   )
   visible('openList', !page && !reviewTarget(s))
   visible('targetCard', !!page && (hasSources || !!clone))
@@ -873,6 +875,45 @@ function picked(j?: Job) {
     if (event.isTrusted && target) void send('review', target.id, j.id)
   }
 }
+function drawConnection() {
+  const j = s.job,
+    editable = canEdit(j),
+    page = s.bind?.page
+  const tab = !editable && j ? j.tab : s.bind?.tab
+  const connected = editable ? !!page : j?.phase !== 'LOGIN_REQUIRED' && j!.tab >= 0 && j!.listTab >= 0
+  const label = editable
+    ? page?.kind === 'list'
+      ? '实例列表'
+      : '克隆选机'
+    : j?.checks
+      ? '受控选机页'
+      : '任务页'
+  write(
+    'connected',
+    waiting && editable
+      ? '等待网页加载…'
+      : connected
+        ? (editable ? '当前页 ' : '') + '#' + tab + ' · ' + label
+        : j?.phase === 'LOGIN_REQUIRED'
+          ? '需重新登录'
+          : editable
+            ? '等待连接 AutoDL'
+            : busy(j)
+              ? '准备连接选机页'
+              : '任务标签已关闭'
+  )
+  $('connection').classList.toggle('good', connected && !waiting)
+  if (!s.bind && editable) {
+    write('sourceState', waiting ? '加载中' : '未连接')
+    write('openList', waiting ? '在新标签页打开实例列表 ↗' : '打开实例列表 ↗')
+    write(
+      'identity',
+      waiting
+        ? '正在等待浏览器完成加载，之后会自动读取，无需重复刷新。'
+        : '登录 AutoDL 后，打开容器实例列表或克隆选机页。侧栏会自动读取当前页面。'
+    )
+  }
+}
 function render(state: State) {
   if (closed || storageInvalid || state.revision < s.revision) return
   const previous = s.job
@@ -977,28 +1018,8 @@ function render(state: State) {
       ? 'warning'
       : 'live'
   if ($('task').dataset.status !== status) $('task').dataset.status = status
-  const tab = !editable && j ? j.tab : s.bind?.tab
-  const connected = editable ? !!page : j?.phase !== 'LOGIN_REQUIRED' && j!.tab >= 0 && j!.listTab >= 0
-  const label = editable
-    ? page?.kind === 'list'
-      ? '实例列表'
-      : '克隆选机'
-    : j?.checks
-      ? '受控选机页'
-      : '任务页'
-  write(
-    'connected',
-    connected
-      ? (editable ? '当前页 ' : '') + '#' + tab + ' · ' + label
-      : j?.phase === 'LOGIN_REQUIRED'
-        ? '需重新登录'
-        : editable
-          ? '等待连接 AutoDL'
-          : busy(j)
-            ? '准备连接选机页'
-            : '任务标签已关闭'
-  )
-  $('connection').classList.toggle('good', connected)
+  if (page || !editable) waiting = undefined
+  drawConnection()
   visible('focus', !editable && !!j && j.tab >= 0)
   const refreshing =
     j && continuous(j) && j.checks && (j.phase === 'PRECHECK' || (j.phase === 'MONITORING' && !j.next))
@@ -1418,26 +1439,68 @@ const mailChanged = () =>
   val('emailService') !== (mail?.service ?? '') ||
   val('emailTemplate') !== (mail?.template ?? '')
 
+function emailGuide(show: boolean) {
+  $('mailSteps').classList.toggle('compact', !show)
+  $('emailHelp').setAttribute('aria-expanded', String(show))
+  write('emailHelp', show ? '收起步骤' : '查看步骤')
+}
+$('emailHelp').onclick = () => emailGuide($('mailSteps').classList.contains('compact'))
+for (const [button, id] of [
+  ['copySubject', 'mailSubject'],
+  ['copyBody', 'mailBody']
+]) {
+  $(button).onclick = async () => {
+    const field = $(id)
+    write('copySubject', '复制')
+    write('copyBody', '复制')
+    try {
+      await navigator.clipboard.writeText(field.textContent!)
+      write(button, '已复制')
+    } catch {
+      window.getSelection()?.selectAllChildren(field)
+      write(button, '按 Ctrl+C')
+    }
+  }
+}
 function emailButtons() {
   const service = val('emailService'),
-    template = val('emailTemplate')
+    template = val('emailTemplate'),
+    key = val('emailKey')
   const changed = mailChanged(),
     stale = formStamp !== mail?.stamp
   const enabled = mail?.enabled === true
-  for (const field of ['emailService', 'emailTemplate', 'emailKey']) disable(field, saving)
-  secret.placeholder = mail ? '已保存，留空沿用原公钥' : '仅填公钥，不填私钥或密码'
-  write('emailSave', !mail ? '保存并启用' : !enabled ? '重新启用' : changed ? '保存更改' : '已启用')
-  disable(
-    'emailSave',
-    saving ||
-      stale ||
-      malformed ||
-      (!changed && enabled) ||
-      !service ||
-      !template ||
-      (!mail && !val('emailKey'))
+  const missing = !service ? 'Service ID' : !template ? 'Template ID' : !key && !mail ? 'Public Key' : ''
+  let invalid = ''
+  for (const [id, value, name] of [
+    ['emailService', service, 'Service ID'],
+    ['emailTemplate', template, 'Template ID'],
+    ['emailKey', key, 'Public Key']
+  ]) {
+    disable(id, saving)
+    const bad = !!value && !(id === 'emailKey' ? publicKey(value) : emailId(value))
+    if (bad && !invalid) invalid = name
+    $(id).setAttribute('aria-invalid', String(bad))
+  }
+  secret.placeholder = mail ? '已保存，留空沿用原公钥' : '粘贴 Public Key'
+  write(
+    'emailFieldsHint',
+    stale || malformed || saving
+      ? ''
+      : invalid
+        ? invalid + ' 格式不正确。只粘贴该项的值，不要填写网址或密码。'
+        : missing && changed
+          ? '还需填写 ' + missing
+          : changed && mail
+            ? '请先保存更改，再测试。'
+            : ''
   )
-  write('emailTest', testing ? '请求中…' : '测试邮件')
+  $('emailFieldsHint').classList.toggle('bad', !!invalid)
+  write('emailSave', !mail ? '保存并启用' : !enabled ? '重新启用' : '保存更改')
+  visible('emailSave', !enabled || changed)
+  disable('emailSave', saving || stale || malformed || (!changed && enabled) || !!missing || !!invalid)
+  write('emailTest', testing ? '发送中…' : '发送测试邮件')
+  visible('emailTest', enabled && !changed)
+  $('emailTest').classList.toggle('primary', enabled && !changed)
   disable('emailTest', saving || stale || testing || changed || !enabled)
   visible('emailDisable', enabled)
   disable('emailDisable', saving || stale)
@@ -1449,6 +1512,9 @@ function emailNote(text: string, error = false) {
   $('emailResult').classList.toggle('bad', error)
 }
 function emailView() {
+  emailGuide(!mail)
+  write('copySubject', '复制')
+  write('copyBody', '复制')
   formStamp = mail?.stamp
   input('emailService').value = mail?.service ?? ''
   input('emailTemplate').value = mail?.template ?? ''
@@ -1507,8 +1573,21 @@ for (const [id, url] of [
   ['emailTemplates', 'https://dashboard.emailjs.com/admin/templates'],
   ['emailAccount', 'https://dashboard.emailjs.com/admin/account']
 ]) {
-  $(id).onclick = () =>
-    chrome.tabs.create({ url, active: true }).catch(() => emailNote('请在浏览器打开 EmailJS 控制台。', true))
+  $(id).onclick = async () => {
+    try {
+      // 在当前页旁边打开控制台，关闭后便于回到原来的任务。
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+      await chrome.tabs.create({
+        url,
+        active: true,
+        windowId: tab?.windowId,
+        openerTabId: tab?.id,
+        index: tab ? tab.index + 1 : undefined
+      })
+    } catch {
+      emailNote('请在浏览器打开 EmailJS 控制台。', true)
+    }
+  }
 }
 async function emailAction(op: 'enable' | 'disable' | 'clear' | 'test') {
   const test = op === 'test'
@@ -1572,14 +1651,18 @@ on('scan', async () => {
   scanning = true
   resetConsent()
   disable('scan', true)
-  write('scanLabel', '刷新中…')
+  write('scanLabel', waiting ? '读取中…' : '刷新中…')
+  if (!s.bind && !waiting) write('identity', '正在刷新网页，加载完成后会自动读取。')
   try {
-    const result = await send('scan')
+    const result = await send('scan', waiting)
     if (result) {
-      // 刷新本身会产生多次标签更新事件。已有完整结果时取消重复读表，空表只补读 DOM。
+      waiting = result.waiting
+      // 完成事件可能先于本次回信。交接时补看一次，之后只跟随标签，不再次刷新。
       pageSync?.cancel()
-      if (result.retry) pageSync?.schedule()
+      if (waiting || result.retry) pageSync?.schedule()
       notice()
+    } else {
+      waiting = undefined
     }
   } finally {
     scanning = false
@@ -1731,8 +1814,22 @@ void chrome.storage.local
           disable('scan', true)
           drawAuthorization()
           try {
-            const r = await chrome.runtime.sendMessage({ channel: 'watch-panel', op: 'autoScan' })
-            if (last && !r?.ok && !s.bind && canEdit(s.job)) {
+            const r = await chrome.runtime.sendMessage({
+              channel: 'watch-panel',
+              op: 'autoScan',
+              input: waiting
+            })
+            if (closed || !canEdit(s.job)) return true
+            if (r?.ok) {
+              if (waiting || r.waiting) {
+                waiting = r.waiting
+                drawConnection()
+              }
+              return !r.retry
+            }
+            if (!s.bind && (last || r?.message?.includes('读取当前页'))) {
+              if (last) waiting = undefined
+              drawConnection()
               write(
                 'identity',
                 r?.message?.includes('读取当前页')
@@ -1740,7 +1837,10 @@ void chrome.storage.local
                   : (r?.message || '自动读取未完成') + '。处理后点「读取当前页」。'
               )
             }
-            return !!r?.ok && !r.retry
+            return false
+          } catch {
+            if (last && !s.bind) write('identity', '后台暂未响应，请重新打开侧栏。')
+            return false
           } finally {
             scanning = false
             disable('scan', !canEdit(s.job) || pending)
@@ -1758,6 +1858,7 @@ function refreshVisible() {
   if (document.visibilityState === 'visible') {
     if (deferred) acceptState(deferred)
     else render(s)
+    if (!scanning) pageSync?.schedule()
   } else {
     rememberDraft()
     clearTimeout(clock)

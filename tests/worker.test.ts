@@ -30,7 +30,14 @@ type Sender = {
   documentId?: string
   documentLifecycle?: string
 }
-type Result = { ok?: boolean; message?: string; retry?: boolean; result?: string; dispatched?: boolean }
+type Result = {
+  waiting?: { tab: number; started?: number; previous?: string }
+  ok?: boolean
+  message?: string
+  retry?: boolean
+  result?: string
+  dispatched?: boolean
+}
 type Listener = (msg: Msg, sender: Sender, reply: (r: Result) => void) => boolean | undefined
 const target = { ...source, id: 'testtarget-87654321', machine: host.id, status: '运行中' }
 const code = readFileSync('dist/worker.js', 'utf8')
@@ -93,6 +100,8 @@ function worker(initial = code) {
     documentKey: 'page-one',
     listAge: 0,
     movingList: '',
+    delayReloadReply: false,
+    navigateOnRead: false,
     navigateOnSelect: false,
     cloneAge: 0,
     keepDocument: false,
@@ -347,6 +356,15 @@ function worker(initial = code) {
             : [
                 {
                   id: env.tab,
+                  status:
+                    env.tab === 2
+                      ? env.loading
+                        ? 'loading'
+                        : 'complete'
+                      : env.movingList === 'loading'
+                        ? 'loading'
+                        : 'complete',
+                  pendingUrl: env.tab === 1 && env.movingList === 'pending' ? SITE + LIST : undefined,
                   url: SITE + (env.tab === 2 ? CLONE : LIST)
                 }
               ]
@@ -407,6 +425,7 @@ function worker(initial = code) {
           update(id, { status: 'loading' })
           if (!env.loading) update(id, { status: 'complete' })
         }
+        if (env.delayReloadReply) await block
       },
       sendMessage: async (id: number, m: Msg, opts: { documentId?: string }) => {
         actions.push(m.op)
@@ -435,6 +454,7 @@ function worker(initial = code) {
           reached()
           await block
         }
+        if (m.op === 'scanReady' && env.navigateOnRead) env.movingList = 'pending'
         if (m.op === 'scan' && env.switchDuringStart) env.tab = 3
         if (m.op === 'confirmOnce') {
           env.lockEvents.push('command')
@@ -2172,7 +2192,10 @@ test('刷新失败、无新文档、加载期间切页都不绑定旧库存，�
     else w.env.deferLoad = true
     const pending = w.send('scan')
     await flush()
-    if (problem === 'timeout') t.mock.timers.tick(15000)
+    if (problem === 'timeout') {
+      w.env.loading = false
+      t.mock.timers.tick(15000)
+    }
     if (problem === 'switch') {
       w.env.tab = 1
       w.complete()
@@ -2360,10 +2383,12 @@ const priorDist = process.env.AUTODL_WATCH_PREVIOUS
 if (priorDist)
   test('升级存档保留订单证据、设置与预设，更新时不继续提交', async () => {
     const prior = readFileSync(join(priorDist, 'worker.js'), 'utf8')
-    assert.equal(
-      createHash('sha256').update(prior).digest('hex'),
-      '3ef53ea568984c33ea181f07a0246d03e8498e9f46c2d346ce2aee1e38a20959'
-    )
+    const version = JSON.parse(readFileSync(join(priorDist, 'manifest.json'), 'utf8')).version as string
+    const known: Record<string, string> = {
+      '1.5.1': '3ef53ea568984c33ea181f07a0246d03e8498e9f46c2d346ce2aee1e38a20959',
+      '1.6.1': '2a1ec7d62251fe9aa15f7edb33eeae145ac8aafa789f3d126f86c832fb229b8a'
+    }
+    assert.equal(createHash('sha256').update(prior).digest('hex'), known[version])
     const results = []
     const expected = {
       waiting: 'PAUSED',
@@ -3354,4 +3379,133 @@ test('损坏的邮箱冷却记录先退避，独立恢复而不误发或影响�
   t.mock.timers.tick(60000)
   assert.ok((await w.configure('test')).ok)
   assert.equal(w.mail.requests.length, 1)
+})
+
+test('打开侧栏或点击时已有待提交导航，既不读旧行也不重刷，完成后自动恢复', async () => {
+  for (const kind of ['pending', 'loading']) {
+    const w = worker()
+    w.env.tab = 1
+    await w.send('autoScan')
+    w.actions.length = 0
+    w.env.movingList = kind
+    const manual = await w.send('scan')
+    assert.equal(manual.ok, true, kind)
+    assert.equal(manual.waiting?.tab, 1)
+    assert.equal(w.state.bind, undefined)
+    const writes = w.env.writes
+    const auto = await w.send('autoScan', manual.waiting)
+    assert.equal(auto.waiting?.tab, 1)
+    assert.deepEqual(w.actions, [])
+    assert.equal(w.env.writes, writes)
+    assert.equal(w.state.logs.length, 0)
+    w.env.movingList = ''
+    w.env.listKey = 'reloaded'
+    w.env.list.sources[0].name = '新页面'
+    assert.ok((await w.send('autoScan', auto.waiting)).ok)
+    const result = w.state.bind as State['bind']
+    assert.ok(result?.page.kind === 'list' && result.page.sources[0].name === '新页面')
+    assert.deepEqual(w.actions, ['scanReady'])
+  }
+})
+test('读页回信前才出现待提交导航，同网址旧页面不能作为新结果', async () => {
+  const w = worker()
+  w.env.tab = 1
+  w.env.navigateOnRead = true
+  const result = await w.send('autoScan')
+  assert.equal(result.waiting?.tab, 1)
+  assert.equal(w.state.bind, undefined)
+  assert.equal(w.paid(), 0)
+})
+test('手动刷新导航等待 246 秒，提前释放队列，自动补读不再请求第二次刷新', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  for (const slowApi of [false, true]) {
+    const w = worker()
+    w.env.deferLoad = true
+    w.env.delayReloadReply = slowApi
+    const request = w.send('scan')
+    await flush()
+    t.mock.timers.tick(2200)
+    await flush()
+    const first = await Promise.race([request, Promise.resolve({} as Result)])
+    assert.equal(first.waiting?.tab, 2)
+    assert.equal(first.ok, true)
+    assert.equal(w.state.bind, undefined)
+    assert.equal(w.updates.size, 0)
+    assert.ok((await w.send('clear')).ok)
+    const second = await w.send('scan', first.waiting)
+    assert.equal(second.waiting?.started, first.waiting?.started)
+    assert.deepEqual(w.actions, ['reload'])
+    t.mock.timers.tick(244000)
+    w.unblock()
+    w.complete()
+    // 第二种情况在文档刚完成、自动跟随尚未回信时点了按钮。
+    const result = await w.send(slowApi ? 'scan' : 'autoScan', second.waiting)
+    assert.equal(result.ok, true)
+    assert.equal((w.state.bind as State['bind'])?.page.documentKey, w.env.documentKey)
+    assert.deepEqual(w.actions, ['reload', 'scanReady'])
+    assert.equal(w.paid(), 0)
+  }
+})
+test('慢刷新后来取消，旧文档或导航前的时间戳不能充当自动恢复结果', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 })
+  for (const mode of ['time', 'key']) {
+    const w = worker()
+    w.env.keepDocument = mode === 'key'
+    w.env.deferLoad = true
+    const request = w.send('scan')
+    await flush()
+    t.mock.timers.tick(2200)
+    await flush()
+    const waiting = (await Promise.race([request, Promise.resolve({} as Result)])).waiting
+    assert.ok(waiting)
+    w.complete()
+    if (mode === 'time') w.env.cloneAge = 10000
+    const result = await w.send('autoScan', waiting)
+    assert.equal(result.ok, false)
+    assert.equal(w.state.bind, undefined)
+    assert.equal(w.paid(), 0)
+  }
+})
+
+test('导航等候跨后台回收，账号不符不能让待核对订单失去保护', async () => {
+  const w = worker()
+  w.env.free = 2
+  await w.start()
+  const order = structuredClone(w.state.job)
+  assert.ok(order && order.phase === 'VERIFYING')
+  w.env.tab = 1
+  await w.send('autoScan')
+  w.env.movingList = 'pending'
+  const { waiting } = await w.send('scan')
+  assert.ok(waiting)
+  assert.equal(w.state.bind, undefined)
+  w.restart()
+  await flush()
+  w.env.listKey = 'other-document'
+  w.env.movingList = ''
+  w.env.list.account = 'c'.repeat(64)
+  assert.equal((await w.send('autoScan', waiting)).ok, false)
+  assert.deepEqual(w.state.job, order)
+  assert.equal(w.state.bind, undefined)
+  w.env.list.account = list.account
+  assert.ok((await w.send('autoScan', waiting)).ok)
+  assert.equal((w.state.bind as State['bind'])?.reviewFor, order.id)
+  assert.equal((await w.send('forget')).ok, false)
+  assert.equal((await w.start()).ok, false)
+  assert.equal(w.paid(), 1)
+})
+test('首次打开即遇慢列表，收到等待结果不写入业务状态，切页后只读当前文档', async () => {
+  const w = worker()
+  w.env.tab = 1
+  delete w.state.bind
+  w.env.movingList = 'loading'
+  const open = await w.send('autoScan')
+  assert.equal(open.waiting?.tab, 1)
+  assert.equal(w.env.writes, 0)
+  assert.deepEqual(w.actions, [])
+  w.env.tab = 2
+  assert.equal((await w.send('autoScan', open.waiting)).ok, true)
+  assert.equal((w.state.bind as State['bind'])?.tab, 2)
+  assert.deepEqual(w.actions, ['scanReady'])
+  assert.equal(w.paid(), 0)
 })

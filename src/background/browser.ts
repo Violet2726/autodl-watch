@@ -110,13 +110,19 @@ export async function ask(
       { ...command, channel: 'watch-page' },
       documentId ? { documentId } : { frameId: 0 }
     )
-    result = await limit(blocked ? Promise.race([blocked, response]) : response, 26000, '等待页面超时')
+    result = await limit(
+      blocked ? Promise.race([blocked, response]) : response,
+      command.op === 'scanReady' ? 2000 : 26000,
+      '等待页面超时'
+    )
   } catch (e) {
-    cancel(tab)
+    if (command.op !== 'scanReady' || e instanceof Fault) cancel(tab)
     if (e instanceof Fault) throw e
     throw new Fault(
       '加载',
-      scanning ? '网页脚本未连接，请点「读取当前页」刷新并重试' : '网页脚本未连接，请刷新 AutoDL 标签页后重试'
+      scanning
+        ? '此页还未连接扩展。点「读取当前页」刷新一次，之后打开侧栏会自动读取。'
+        : '网页脚本未连接，请刷新 AutoDL 标签页后重试'
     )
   } finally {
     if (bound) chrome.tabs.onUpdated.removeListener(changed)
@@ -194,7 +200,7 @@ export async function reload(
 ) {
   const { path, tab } = await tabInfo(id, expected === LIST && !activeUrl)
   check(path === expected, '待刷新标签已切换，请先核对网页')
-  check(!tab.pendingUrl, '受控页面正在跳转，请核对网页')
+  check(!tab.pendingUrl, '受控页面正在跳转，请核对网页', activeUrl ? '加载' : '网页')
   if (activeUrl) {
     check(
       tab.active && tab.url === activeUrl && tab.status === 'complete',
@@ -237,10 +243,15 @@ export async function reload(
   chrome.tabs.onUpdated.addListener(updated)
   interruptReload = () => finish()
   try {
-    await chrome.tabs.reload(id).catch(() => {
+    const requested = chrome.tabs.reload(id).catch(() => {
       throw new Fault('加载', '无法刷新网页，请检查当前标签页和网络后重试')
     })
-    const documentId = await limit(loaded, 15000, '等待网页刷新超时')
+    // 手动读页只短等。慢导航交给侧栏的完成事件继续，不让后台队列等待网络。
+    const documentId = await limit(
+      requested.then(() => loaded),
+      activeUrl ? 2000 : 15000,
+      '等待网页刷新超时'
+    )
     check(!cancelled?.(), '操作已取消', '任务')
     const current = await tabInfo(id)
     check(current.path === expected, '刷新后页面发生变化，请重新核对')

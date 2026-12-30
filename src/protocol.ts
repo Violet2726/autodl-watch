@@ -441,6 +441,13 @@ export function readDraft(value: unknown): LastDraft | undefined {
   }
 }
 
+// 未完成的读页只在侧栏存活期间跟随，不写入业务状态。
+export interface PendingPage {
+  tab: number
+  previous?: string
+  started?: number
+}
+
 // 独立于任务和方案。只有启用或替换时才需传入公钥，回执不携带服务端原文。
 export const EMAIL_ORIGIN = 'https://api.emailjs.com/*'
 export const emailId = (v: unknown): v is string => typeof v === 'string' && /^[a-z0-9_-]{1,80}$/i.test(v)

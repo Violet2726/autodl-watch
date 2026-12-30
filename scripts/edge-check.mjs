@@ -331,10 +331,33 @@ async function panel(
     await until((s) => s?.bind?.tab === tab.id && s.bind.page.hosts?.length, '自动绑定异常')
     if (refresh) {
       const button = document.getElementById('scan')
+      let waitMs = 0,
+        totalMs = 0
       const read = async (id, ready) => {
         const old = (await until((s) => s?.bind?.tab === id && !button.disabled, '未绑定待刷页面')).bind.page
+        const began = performance.now()
         button.click()
         button.click()
+        if (id === list.id) {
+          // 模拟服务器迟迟没有提交新文档。旧表仍在屏幕上，此时只能等待。
+          const waiting = await until((s) => {
+            if (s?.bind && s.bind.page.documentKey !== old.documentKey)
+              throw Error('未反馈慢导航就完成了绑定')
+            return (
+              !s?.bind &&
+              !button.disabled &&
+              document.getElementById('identity').textContent.includes('无需重复刷新')
+            )
+          }, '慢刷新后没有自动接续提示')
+          waitMs = Math.round(performance.now() - began)
+          if (!start.disabled || waiting.job || document.getElementById('source').value)
+            throw Error('加载中仍能使用旧来源')
+          button.click()
+          await until((s) => !s?.bind && !button.disabled, '重复点击未复用当前导航')
+          // 确认队列已释放后再交付新文档，避免依赖测试机定时器精度。
+          const deliver = new Image()
+          deliver.src = site + '/resume-list'
+        }
         const result = await until(
           (s) =>
             s?.bind?.tab === id &&
@@ -345,12 +368,33 @@ async function panel(
         )
         if (result.job || document.getElementById('scanLabel').textContent !== '读取当前页')
           throw Error('意外启动或按钮未恢复')
+        if (id === list.id) {
+          totalMs = Math.round(performance.now() - began)
+          if (result.logs.filter((l) => l.message === '已读取 1 个实例').length !== 1)
+            throw Error('刷新结果日志缺失或重复')
+        }
         return result.bind.page
       }
       const clone = await read(tab.id, (p) => p.hosts?.[0]?.id === 'R2机')
       await chrome.tabs.update(list.id, { active: true })
       const instance = await read(list.id, (p) => p.sources?.[0]?.name === '刷新后')
-      out.textContent = JSON.stringify({ clone: clone.hosts[0].id, list: instance.sources[0].name })
+      const other = await chrome.tabs.create({ url: site + '/console/file-store', active: true })
+      const notice = document.getElementById('notice')
+      await until((s) => !s?.bind && !button.disabled, '切到文件存储仍有绑定')
+      button.click()
+      await until(
+        () => !button.disabled && !notice.hidden && notice.textContent.includes('请切换'),
+        '未提示页面类型'
+      )
+      await chrome.tabs.update(list.id, { active: true })
+      await until((s) => s?.bind?.tab === list.id && !button.disabled && notice.hidden, '切回列表未自动恢复')
+      await chrome.tabs.remove(other.id)
+      out.textContent = JSON.stringify({
+        clone: clone.hosts[0].id,
+        list: instance.sources[0].name,
+        waitMs,
+        totalMs
+      })
       return
     }
     document.querySelector('[data-mode=watch]').click()
@@ -695,7 +739,12 @@ function verifyClicks(arrivals, expectedRound) {
   if (expectedRound) assert.ok(clicks.every((x) => Number.isFinite(x.at)) && clicks[0].at <= clicks[1].at)
 }
 const events = []
+let resumeList
 function serve(u, res, req) {
+  if (refresh && u.pathname === '/resume-list') {
+    resumeList?.()
+    return res.end()
+  }
   if (recovery && u.pathname.startsWith('/network/')) {
     disconnected = u.pathname === '/network/down'
     stall = u.pathname === '/network/stall'
@@ -711,7 +760,11 @@ function serve(u, res, req) {
   if (u.pathname === '/console/instance/list') {
     totalListLoads++
     if (!events.some((e) => e.key === 'selected')) listLoads++
-    let rows = refresh && listLoads === 2 ? listMarkup.replace('测试来源', '刷新后') : listMarkup
+    if (refresh && listLoads === 2) {
+      resumeList = () => res.end(shell + listMarkup.replace('测试来源', '刷新后'))
+      return
+    }
+    let rows = listMarkup
     if (order && events.some((e) => e.key === 'continue')) {
       const row = listMarkup.match(/<tbody>([\s\S]+)<\/tbody>/)[1]
       // 列表中的新实例不能复用来源行的详情与菜单标识。
@@ -921,7 +974,9 @@ if (replay) {
   if (refresh) {
     assert.equal(round, 2)
     assert.equal(listLoads, 2)
-    assert.deepEqual(r, { clone: 'R2机', list: '刷新后' })
+    assert.equal(r.clone, 'R2机')
+    assert.equal(r.list, '刷新后')
+    assert.ok(r.waitMs >= 1900 && r.waitMs < r.totalMs)
     assert.equal(events.length, 0)
     console.log(JSON.stringify({ version, round, listLoads, ...r }))
   } else if (recovery) {

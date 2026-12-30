@@ -1,4 +1,4 @@
-# AutoDL Watch 1.6.1 网页适配
+# AutoDL Watch 1.6.2 网页适配
 
 扩展仅操作 `https://www.autodl.com` 上的可见网页。定位依据是页面路径、控件关系、列名、选中状态和可见文本。表头、身份或费用无法唯一核实时，停止相关操作。
 
@@ -81,6 +81,14 @@
 | [链式计时器节流](https://developer.chrome.com/blog/timer-throttling-in-chrome-88)会影响隐藏页。[冻结](https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab)会暂停可冻结任务，[卸载](https://developer.chrome.com/docs/web-platform/page-lifecycle-api)会回收页面。[Edge 休眠策略](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-browser-policies/sleepingtabsenabled)还受内存压力影响 | 不承诺后台准点到达。完整后台列表缺货时允许休眠，命中时唤醒并复核。受控选机标签被替换则暂停。没有常驻音频保活、后台轮询接口或反节流设置 |
 | [Playwright 的可操作性检查](https://playwright.dev/docs/actionability)以目标状态决定等待结束。[React 的稳定列表键](https://react.dev/learn/rendering-lists#keeping-list-items-in-order-with-key)区分项目身份。[Chrome 的渲染建议](https://developer.chrome.com/docs/modern-web-guidance/guides/performance/defer-rendering-heavy-content)讨论了跳过屏幕外内容的布局 | 借用判断方法，不引入框架。新报价到达时立即核实，未证明报价更新时保留稳定期。主机编号对应卡片，内容未变时保留节点，屏幕外卡片由浏览器自行选择何时布局 |
 
+### 活动标签与导航
+
+[Chromium 标签 API](https://developer.chrome.com/docs/extensions/reference/api/tabs)中的 `url` 表示最后提交的顶层地址。导航尚未提交时，在拥有相应站点权限的范围内可以同时得到 `pendingUrl`。两者可能相同。不能用地址相同或旧表仍可见来证明刷新已经完成。通过 [onUpdated](https://developer.chrome.com/docs/extensions/reference/api/tabs#event-onUpdated) 接续，并在读页前后核实实际状态。[PerformanceNavigationTiming](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceNavigationTiming) 可区分响应结束、旧文档卸载、文档可交互和加载结束。
+
+本机在一个附有浏览器调试连接的标签上观察到两次长导航。主文档响应均在 100 毫秒内结束，旧文档卸载分别约在 246 秒和 88 秒后才开始。另一次普通刷新在约 1.5 秒内完成。没有证据把长等待全部归于网络、站点或某个扩展。新开的普通标签能自动读取，单次刷新后也可正常使用。原标签恢复与重新连接调试工具的时间接近，这是一条待核实的线索。详见[读页验收](test-report.md#真实页面与操作)。
+
+内容脚本在 [document_end](https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts#run_time) 注入。安装更新不会补发已经完成的加载事件。更新前打开且没有新内容脚本的页面需要刷新一次。使用现有站点权限和侧栏按钮完成，不向任意页面动态注入脚本。
+
 ### 冻结与卸载
 
 [Microsoft 的性能说明](https://support.microsoft.com/en-us/edge/learn-about-performance-features-in-microsoft-edge?form=MO12J9)指出，内存压力会促使 Edge 让后台页休眠，重新选择该标签可恢复。[标签 API](https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab)将仍在内存但无法执行任务的冻结页，与已卸载内容的标签区分开。标签号替换、文档加载完成和脚本可以运行也要分别判断。参照 Chromium 主干的[标签状态导出](https://github.com/chromium/chromium/blob/main/chrome/browser/extensions/extension_tab_util.cc)和[重载时的状态重算](https://github.com/chromium/chromium/blob/main/chrome/browser/resource_coordinator/tab_lifecycle_unit.cc)，开始后台重载可以清除卸载标记，冻结另行判断。上游代码可解释这些状态的区别，无法证明某版 Edge 的实际调度过程。
@@ -119,7 +127,7 @@
 
 ## EmailJS 依据与边界
 
-2026 年 12 月 30 日核对官方说明。真实账号的模板、额度和发件权限由本人管理。验证只使用本机回环服务。
+2026 年 12 月 30 日核对官方说明。实际浏览器检查了三个控制台入口、服务与模板卡片字段及 Account → General 的 Public Key 标签。未修改账号。发送和回执验证只使用本机回环服务。
 
 - [免费计划](https://www.emailjs.com/pricing/)当前包含每月 200 次请求和 2 个模板，注册无需信用卡，用完不自动收取超额费用。用户使用自己的账号和额度。发件邮箱有独立限制，选用收费服务时需自行核对成本。没有承诺第三方的价格永不改变。
 - [发件服务](https://www.emailjs.com/docs/user-guide/connecting-email-services/)由用户自行连接，低频个人提醒可以使用已有邮箱。扩展不部署后端、SMTP 或中转。官方控制台可以设置通用 SMTP，也可以选择支持的个人邮箱服务。
@@ -133,6 +141,10 @@
 [单调时间](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now)用于当前进程的派发间隔。用 [timeOrigin](https://developer.mozilla.org/en-US/docs/Web/API/Performance/timeOrigin) 加上相对时间可以跨工作进程表达截止时间。不同系统睡眠计时和进程更换可能产生偏差。占位记录只说明发起过尝试，不证明请求离开浏览器。HTTP [Retry-After](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Retry-After) 可用相对秒或 HTTP 日期。日期解析用本机挂钟换算一次，再按单调时间等待。服务接收时刻仍可能因网络传输不同而变化。
 
 官方示例仅说明部分结果。错误信息是本地归类。400、404、422 提示核查配置或收件设置，401、403、412 检查权限及发件服务，402 核查套餐，429 按限流处理。均不推断某一项凭据一定出错。第三方错误正文不写入日志或 UI。
+
+### 首次设置
+
+[添加发件服务](https://www.emailjs.com/docs/tutorial/adding-email-service/)、[设置模板](https://www.emailjs.com/docs/tutorial/creating-email-template/)与[账户公钥](https://www.emailjs.com/docs/sdk/options/)分别对应卡片里的三步。每个入口使用固定地址。配置卡片不读取控制台内容。「复制」按钮只调用 [writeText](https://developer.mozilla.org/en-US/docs/Web/API/Clipboard/writeText) 写入可见的模板示例。权限受限时选中文案，便于手动复制。
 
 ### 侧栏交互
 

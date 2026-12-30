@@ -17,9 +17,9 @@ const scenarios = ['off', 'ok', 'timeout', 'error']
 const names = ['关闭', '正常受理', '超时', 'HTTP 503']
 const sides = ['before', 'after']
 const baseline = {
-  version: '1.5.1',
-  commit: '4a880c23f12fd49b5045bc820c800d2559f0068e',
-  edge: '8de8d8456b61a533262d8b274b3dc871496fecdc18097980edd6771a20974148'
+  version: '1.6.1',
+  commit: '457468521665105808772d326d2606fbb44e8a22',
+  edge: 'a6be3e1a95f5743e853ad4a6d6fa3af995e0bf052423bf9e423a2490f4612d84'
 }
 const definitions = {
   paid: ['measure', '250', 5, 'normal'],
@@ -94,16 +94,7 @@ function collect(directory) {
     builds = {}
   const read = (name) => readFileSync(join(directory, name), 'utf8').trim()
   // 只采集有版本、参数和完成码的独立会话，原始文件不含网络正文。
-  // 各种命令共用采样器，分别启动独立的网页、交易或面板驱动。
-  const tools = {}
-  const drivers = new Set(Object.values(definitions).map(([script]) => 'scripts/' + script + '.mjs'))
-  function checkTools(info) {
-    for (const input of timingFiles) {
-      if (drivers.has(input) && input !== 'scripts/' + info.script + '.mjs') continue
-      tools[input] ??= info.tools[input]
-      assert.equal(tools[input], info.tools[input], info.name + ' ' + input)
-    }
-  }
+  const tools = hashes(timingFiles)
   for (const file of readdirSync(directory).filter((x) => x.endsWith('.info'))) {
     const info = JSON.parse(read(file))
     const [task, index, side, mail = null] = info.name.split('-')
@@ -113,7 +104,7 @@ function collect(directory) {
     assert.ok(sides.includes(side))
     assert.equal(info.code, 0, file)
     assert.deepEqual([info.script, ...info.args], definitions[task])
-    checkTools(info)
+    assert.deepEqual(info.tools, tools, info.name + ' 测量脚本不一致')
     builds[side] ??= sorted(info.dist)
     assert.deepEqual(builds[side], info.dist)
     const lines = (suffix) =>
@@ -158,12 +149,20 @@ function collect(directory) {
       const info = JSON.parse(read('interrupted/' + name))
       const prefix = 'interrupted/' + info.name
       assert.equal(name, info.name + '.info')
-      assert.match(info.name, /^(open|panel|hidden|cards)-[1-4]-(before|after)$/)
+      assert.ok(
+        runs.some(
+          (r) =>
+            [r.task, r.index, r.side, r.mail].filter(Boolean).join('-') === info.name &&
+            r.start >= info.finish
+        ),
+        '清理失败会话没有同条件完整重测'
+      )
+      assert.equal(info.side, info.name.split('-')[2])
       assert.equal(info.code, 1)
       assert.deepEqual(info.dist, builds[info.side])
       assert.deepEqual([info.script, ...info.args], definitions[info.name.split('-')[0]])
-      checkTools(info)
-      assert.match(read(prefix + '.log'), /EPERM[\s\S]*watch-trial-/)
+      assert.deepEqual(info.tools, tools, info.name + ' 测量脚本不一致')
+      assert.match(read(prefix + '.log'), /EPERM[\s\S]*watch-trial-[\s\S]+rmSync[\s\S]+edge-lab\.mjs/)
       const load = (suffix) =>
         read(prefix + suffix)
           .split(/\r?\n/)
@@ -212,10 +211,7 @@ function collect(directory) {
       })
     }
   const ui = JSON.parse(read('ui.json'))
-  // 校验时保留修订夹具前的独立对照，绝不混入当前分布。
-  const priorWatch = existsSync(join(directory, 'prior-watch.json'))
-    ? JSON.parse(read('prior-watch.json'))
-    : []
+  const navigation = JSON.parse(read('refresh.json'))
   const images = hashes([
     'docs/preview.png',
     'docs/preview-dark.png',
@@ -243,7 +239,7 @@ function collect(directory) {
     builds,
     runs: runs.sort((a, b) => a.start - b.start),
     steady,
-    priorWatch,
+    navigation,
     ui,
     images,
     interrupted,
@@ -284,6 +280,29 @@ function validate(data) {
     assert.equal(r.code, 1)
     assert.equal(r.error, 'EPERM')
     assert.ok(r.finish > r.start && r.raw.length && r.memory.length)
+    const repeated = runs.find((q) => [q.task, q.index, q.side, q.mail].filter(Boolean).join('-') === r.name)
+    assert.ok(repeated && r.finish <= repeated.start)
+    if (repeated.task === 'paid') {
+      assert.equal(r.raw[0].version, repeated.version)
+      assert.equal(r.raw.length, 8)
+      assert.ok(
+        r.raw
+          .slice(2, -1)
+          .every(
+            (c) =>
+              Number.isFinite(c.create) &&
+              c.n === 250 &&
+              c.messages > 0 &&
+              c.storage.filter((e) => e[0] === 'CONFIRMING').length === 1
+          )
+      )
+      const probe = r.raw.at(-1)
+      assert.ok(
+        probe.stats?.settled &&
+          probe.mode === repeated.mail &&
+          probe.receipts.length === repeated.receipts.length
+      )
+    }
   }
   assert.equal(data.version, version)
   assert.deepEqual(data.baseline, baseline)
@@ -292,29 +311,22 @@ function validate(data) {
   assert.deepEqual(builds.after, dist(), '受测扩展与发行目录不一致')
   assert.equal(
     sha(JSON.stringify(sorted(builds.before))),
-    '54903805716cb12f6e03be26b64567f097a6e190c4dbe2a645c684075079b319'
+    '72b0d3ddda380ba4e3ef62adef074ad2aa7ff4506d6d92f5c0ba8a5006e5a9ef'
   )
-  const expected = expectedOrder()
-  const order = (items) => items.map((r) => [r.task, r.index, r.side, r.mail])
-  const sameGroup = (g, t) => (g === 'ui' ? !['watch', 'paid'].includes(t) : g === t)
-  for (const group of ['watch', 'paid', 'ui']) {
-    assert.deepEqual(
-      order(runs.filter((r) => sameGroup(group, r.task))),
-      expected.filter(([t]) => sameGroup(group, t))
-    )
-  }
+  assert.deepEqual(
+    runs.map((r) => [r.task, r.index, r.side, r.mail]),
+    expectedOrder()
+  )
   assert.ok(runs.every((r, i) => !i || r.start >= runs[i - 1].finish))
-  if (data.priorWatch.length) {
-    assert.deepEqual(
-      order(data.priorWatch),
-      expected.filter(([t]) => t === 'watch')
-    )
-    for (const r of data.priorWatch) {
-      assert.deepEqual(r.dist, builds[r.side])
-      // v1.5.1 标签中 scripts/edge-check.mjs 的 SHA-256。
-      assert.equal(r.driver, '469d23f1312fd3f336c1d176f7be22dde74aac8c98ce22f84649e15daa1fbf8f')
-    }
-  }
+  const nav = data.navigation
+  assert.equal(nav.version, version)
+  assert.ok(nav.round === 2 && nav.listLoads === 2 && nav.clone === 'R2机' && nav.list === '刷新后')
+  assert.ok(
+    Number.isInteger(nav.waitMs) &&
+      Number.isInteger(nav.totalMs) &&
+      nav.waitMs >= 1900 &&
+      nav.totalMs > nav.waitMs
+  )
   function memory(r) {
     assert.ok(
       r.memory.length > 1 &&
@@ -348,7 +360,7 @@ function validate(data) {
     data.repeat.map((r) => [r.index, r.side, r.mail]),
     [1, 2, 3, 4].flatMap((i) => (i % 2 ? sides.toReversed() : sides).map((side) => [i, side, 'timeout']))
   )
-  const all = [...runs, ...data.repeat, ...data.priorWatch].sort((a, b) => a.start - b.start)
+  const all = [...runs, ...data.repeat].sort((a, b) => a.start - b.start)
   for (const [i, r] of all.entries()) {
     assert.ok(r.finish > r.start && (!i || r.start >= all[i - 1].finish), '会话重叠或计时异常')
     memory(r)
@@ -357,11 +369,8 @@ function validate(data) {
     if (r.task === 'cards') {
       assert.equal(r.draft.values.length, 20)
       assert.equal(r.draft.changes.length, 20)
-      assert.equal(r.draft.messages, r.side === 'after' ? 20 : 0)
-      assert.deepEqual(
-        Object.keys(r.dialogs).sort(),
-        r.side === 'after' ? ['email', 'filters', 'help', 'plans', 'run'] : ['email', 'plans']
-      )
+      assert.equal(r.draft.messages, 20)
+      assert.deepEqual(Object.keys(r.dialogs).sort(), ['email', 'filters', 'help', 'plans', 'run'])
       for (const xs of Object.values(r.dialogs)) assert.equal(xs.length, 30)
       continue
     }
@@ -439,7 +448,13 @@ function summary(data) {
   const out = [
     '# AutoDL Watch ' + version + ' 性能分布',
     '',
-    '基线为 [v1.5.1 发行包](https://github.com/Violet2726/autodl-watch/releases/tag/v1.5.1)。每行比较同一条件下的两个版本，均由[脱敏原始记录](samples.json.gz)复算。详细口径见[测试报告](test-report.md)。',
+    '基线为 v1.6.1 本机安装包（提交 `4574685`）。每行比较同一条件下的两个版本，均由[脱敏原始记录](samples.json.gz)复算。详细口径见[测试报告](test-report.md)。',
+    '',
+    '隔离 Edge 主动延迟了实例列表。侧栏在测试端观测到的 ' +
+      data.navigation.waitMs +
+      ' 毫秒内进入等待，重复点击仍只请求一次刷新。测试端随后放行网页，在 ' +
+      data.navigation.totalMs +
+      ' 毫秒时观察到新文档结果。计时含测试端和隐藏页调度，仅作一次流程核实，不能据此估计官网加载速度。',
     '',
     '每格为 **P50 / P95 / P99 / 最小值–最大值**，时间为毫秒，其余单位见行名。差值为新版中位数减去基线中位数。P50 取中位数，P95、P99 取向上取整的经验秩。n 为每个版本的观测数，同一配置内的重复读数相关。n 小于 100 时 P99 等于最大值。',
     ''
@@ -448,7 +463,7 @@ function summary(data) {
     out.push(
       '## ' + title,
       '',
-      '| 指标 | 条件 | n | v1.5.1 | v' + version + ' | P50 差 |',
+      '| 指标 | 条件 | n | v' + baseline.version + ' | v' + version + ' | P50 差 |',
       '|---|---|---:|---:|---:|---:|'
     )
   }
@@ -486,15 +501,20 @@ function summary(data) {
     'paid',
     '250 行同价，库存出现至模拟订单',
     [
+      ['已加载页面发起自动读取至后台回信', 'bind'],
       ['首次读表', 'firstRead'],
+      ['到货至观察器响应', (c) => c.content.mutation],
+      ['页面准备通知至后台记录', (c) => c.wake - c.content.posted],
       ['到货至后台信号', 'wake'],
       ['至候选', 'candidate'],
       ['至选中', 'select'],
       ['至核价回信', 'quote'],
       ['选中至核价回信', (c) => c.quote - c.select],
+      ['页面发出报价至后台收到', (c) => c.quote - c.content.sentQuote],
       ['核价回信至提交锁回读', (c) => c.lock - c.quote],
       ['至锁回读', 'lock'],
       ['至指令派发', 'send'],
+      ['指令派发至模拟创建', (c) => c.create - c.send],
       ['至模拟创建', 'create'],
       ['至模拟继续', 'confirm'],
       ['至待核对事件', 'verify'],
@@ -667,6 +687,33 @@ function summary(data) {
         ' |'
     )
   }
+  out.push(
+    '',
+    '### 连续监控 CPU 分项',
+    '',
+    '分段列出起始轮次至截止轮次之间的 CPU 增量，不包含截止轮次。区间之间有采样空隙，不能直接相加。系统 CPU 包含所有应用。全场取本次独立 Edge 进程组的最后一份累计值，含启动和收尾。',
+    '',
+    '| 版本 | 轮次 | 时长（秒） | 总 CPU 秒 | 浏览器 | 渲染器 | GPU | 其他 | 系统 CPU 中位数 % |',
+    '|---|---|---:|---:|---:|---:|---:|---:|---:|'
+  )
+  for (const { watch: w, memory } of data.steady) {
+    for (const first of [0, 40, 80, 120, null]) {
+      const last = first === null ? 0 : Math.min(159, first + 40)
+      const samples =
+        first === null ? memory : memory.filter((p) => p[10] >= w.times[first] && p[10] < w.times[last])
+      const a = first === null ? null : samples[0]
+      const b = samples.at(-1)
+      const cells = [
+        w.version,
+        first === null ? '全场' : first + 1 + ' 至 ' + (last + 1),
+        round(b[0] - (a?.[0] ?? 0)),
+        round(b[1] - (a?.[1] ?? 0)),
+        ...[3, 4, 5, 6].map((i) => round(b[i][0] - (a?.[i][0] ?? 0))),
+        distribution(samples.map((p) => p[7]))[0]
+      ]
+      out.push('| ' + cells.join(' | ') + ' |')
+    }
+  }
   out.push('')
   heading('超时复核，独立反向顺序追加')
   for (const cohort of [data.runs.filter((r) => r.task === 'paid' && r.mail === 'timeout'), data.repeat]) {
@@ -726,36 +773,11 @@ function summary(data) {
         ' |'
     )
   }
-  if (data.priorWatch.length) {
-    out.push(
-      '',
-      '## 夹具复核前的独立记录',
-      '',
-      '原监控记录单独保留，不参与上表汇总。改动仅涉及隔离订单流程中新实例行的控件标识。两个构建均使用最终驱动重测监控，参见[测试报告](test-report.md)。',
-      '',
-      '| 版本 | 条件 | 批次 | 选中毫秒 | 检查 / 写入 | 邮件 POST | 累计 CPU 秒 | 峰值私有 MiB |',
-      '|---|---|---:|---:|---:|---:|---:|---:|'
-    )
-    for (const r of data.priorWatch)
-      out.push(
-        '| ' +
-          [
-            r.version,
-            names[scenarios.indexOf(r.mail)],
-            r.index,
-            r.watch.selectMs,
-            r.watch.checks + ' / ' + r.watch.writes,
-            r.receipts.length,
-            r.memory.at(-1)[1],
-            Math.max(...r.memory.map((p) => p[2]))
-          ].join(' | ') +
-          ' |'
-      )
-  }
   if (data.interrupted.length) {
     out.push('', '## 未计入配对的异常退出', '')
     for (const r of data.interrupted) {
       const rows = r.raw.filter((x) => Number.isFinite(x.reopen)).map((x) => x.reopen)
+      const extra = r.raw.filter((x) => Number.isFinite(x.create)).map((x) => x.create)
       out.push(
         '- ' +
           r.name +
@@ -766,6 +788,20 @@ function summary(data) {
           '。原始数据单独保留。' +
           (rows.length ? '重开 ' + rows.length + ' 次，分布为 ' + format(rows) + ' 毫秒。' : '')
       )
+      if (extra.length) {
+        const [, index, side, mail] = r.name.split('-')
+        const matched = data.runs.filter((q) => q.task === 'paid' && q.side === side && q.mail === mail)
+        const values = (rs) => rs.flatMap((q) => q.cases.map((c) => c.create))
+        out.push(
+          '  - 本批模拟创建原始耗时为 ' + extra.join('、') + ' 毫秒。',
+          '  - 如果用原批替换补测，分布为 ' +
+            format([...values(matched.filter((q) => q.index !== +index)), ...extra]) +
+            ' 毫秒。',
+          '  - 如果同时计入原批与补测，分布为 ' +
+            format([...values(matched), ...extra]) +
+            ' 毫秒。样本数量不同，仅用于核实异常退出对结果的影响。'
+        )
+      }
     }
   }
   return out.join('\n') + '\n'

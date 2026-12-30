@@ -107,6 +107,8 @@ for (const name of ['panel.html', 'audio.html']) {
         'emailDialog'
       )
       assert.equal(window.document.querySelector('#emailDialog #emailKey')?.getAttribute('type'), 'password')
+      assert.equal(window.document.getElementById('mailSubject')?.textContent, 'AutoDL Watch · {{title}}')
+      assert.equal(window.document.getElementById('mailBody')?.textContent, '{{message}}')
       for (const id of ['emailService', 'emailTemplate', 'emailKey'])
         assert.equal(window.document.getElementById(id)?.getAttribute('value'), null)
     }
@@ -153,6 +155,26 @@ for (const name of names.filter((n) => n.endsWith('.js'))) {
     checked = code.replace(allowed, '')
     assert.ok(!checked.includes(endpoint))
   }
+  if (name === 'panel.js') {
+    const links = code.match(/https?:\/\/[^"' )]+/g) || []
+    assert.deepEqual(
+      links.sort(),
+      [
+        'https://www.autodl.com',
+        'https://api.emailjs.com/*',
+        'https://github.com/Violet2726/autodl-watch',
+        'https://dashboard.emailjs.com/admin',
+        'https://dashboard.emailjs.com/admin/templates',
+        'https://dashboard.emailjs.com/admin/account'
+      ].sort(),
+      '侧栏外部链接已改变，需检查域名及传递内容'
+    )
+  }
+  assert.doesNotMatch(
+    code,
+    /\bclipboard\s*(?:\.|\?\.)\s*read(?:Text)?\b|\bexecCommand\s*\(/,
+    '禁止读取剪贴板或执行旧版剪贴板命令'
+  )
   if (name === 'content.js' || name === 'audio.js')
     assert.doesNotMatch(code, /emailjs|emailKey|watch-email|chrome\.storage/i)
   assert.doesNotMatch(

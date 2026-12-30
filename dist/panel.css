@@ -460,7 +460,6 @@ dialog {
 }
 .gpuFields,
 .cols,
-.emailFields,
 .emailActions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -923,17 +922,86 @@ dialog h3 + p {
 #emailBadge {
   margin-left: 0;
 }
+.mailIntro,
+#mailExample > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mailIntro .link,
+#mailExample button {
+  flex: none;
+  margin-left: auto;
+}
+#emailDialog .link {
+  font-size: 13px;
+  min-height: 28px;
+  padding: 2px 3px;
+}
+#mailSteps {
+  display: grid;
+  gap: 14px;
+}
 .emailField {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
+  gap: 3px;
 }
-.emailField .link {
+#emailDialog .emailField label {
+  color: var(--ink);
+  font-weight: 600;
+  font-size: 14px;
+}
+.emailField label b {
+  display: inline-grid;
+  place-items: center;
+  background: var(--tint);
+  color: var(--accent);
+  width: 21px;
+  height: 21px;
   font-size: 13px;
-  min-height: 24px;
-  padding: 1px 2px;
+  margin-right: 2px;
+  border-radius: 50%;
 }
-.emailField input {
+.emailField label span {
+  color: var(--muted);
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 400;
+}
+.emailField :is(p, input),
+#mailExample {
+  grid-column: 1/-1;
+}
+#mailSteps.compact :is(p, b, #mailExample) {
+  display: none;
+}
+#emailDialog .emailField input {
+  margin-top: 2px;
+}
+#mailExample {
+  padding: 3px 8px;
+  background: var(--soft);
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+#mailExample span {
+  flex: none;
+}
+#mailExample code {
+  user-select: all;
+  color: var(--ink);
+}
+#emailFieldsHint:empty {
+  display: none;
+}
+#emailDialog input[aria-invalid='true'] {
+  border-color: var(--red);
+}
+#emailSave:has(~ #emailDisable[hidden]),
+#emailClear {
   grid-column: 1/-1;
 }
 .emailActions {
@@ -947,16 +1015,13 @@ dialog h3 + p {
 }
 code {
   font:
-    12px Consolas,
+    13px Consolas,
     monospace;
   color: var(--accent);
 }
 @media (max-width: 355px) {
   :root {
     --gap: 8px;
-  }
-  .emailFields {
-    grid-template-columns: 1fr;
   }
   #runSettings .row .link {
     flex-basis: 100%;

@@ -34,7 +34,16 @@ import {
 import { notify } from './notify'
 import { alertByEmail, emailCommand, permissionRemoved } from './email'
 import { addCatalog, pagePath } from '../catalog'
-import { batch, catalog, jobSnapshot, object, readDraft, savedState, startRequest } from '../protocol'
+import {
+  batch,
+  catalog,
+  jobSnapshot,
+  object,
+  readDraft,
+  savedState,
+  startRequest,
+  type PendingPage
+} from '../protocol'
 
 const WAKE = 'watch-next',
   WATCHDOG = 'watch-guard'
@@ -350,7 +359,8 @@ async function tick(state?: State) {
   await new Workflow(ports(s, epoch)).cycle(j, 'alarm')
 }
 const activeTab = async () => (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]
-async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefined>) {
+const navigating = (tab: chrome.tabs.Tab) => tab.status === 'loading' || !!tab.pendingUrl
+async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefined>, pending?: unknown) {
   const automatic = !clicked
   if (!editable(s.job)) {
     if (automatic) return
@@ -358,57 +368,72 @@ async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefine
   }
   const order = reviewTarget(s)
   const tab = await activeTab()
-  const loading = automatic && tab?.status === 'loading'
-  const path = pagePath(tab?.url)
-  if (loading || tab?.id === undefined || !path || tab.frozen || tab.discarded) {
-    if (automatic) {
-      if (s.bind) {
-        delete s.bind
-        await store(s)
-      }
-      return loading
-    }
-    throw new Fault('网页', '请切换至已加载的实例列表或克隆选机页')
-  }
-
-  let page
-  try {
-    if (clicked) {
-      // 手动读取必须先换文档。扩展刚更新时，旧页可以没有可用的内容脚本。
-      const original = await clicked
-      check(
-        original?.id === tab.id && original.url === tab.url && tab.url,
-        '点击后标签页已切换，未刷新其他页面',
-        '网页'
-      )
-      const previous = s.bind?.tab === tab.id ? s.bind.page.documentKey : undefined
-      const started = Date.now()
-      await reload(tab.id, { expected: path, activeUrl: tab.url })
-      page = await ask(tab.id, { op: 'scan' })
-      check(
-        page.documentKey !== previous &&
-          page.documentAt &&
-          page.documentAt >= started - 1000 &&
-          page.documentAt <= Date.now() + 1000 &&
-          page.kind === (path === LIST ? 'list' : 'clone'),
-        '未读到刷新后的新文档，请重试',
-        '加载'
-      )
-    } else {
-      page = await ask(tab.id, { op: 'scanReady' })
-    }
-    const latest = await activeTab()
-    check(
-      tab.id === latest?.id && latest.url === tab.url && latest.status !== 'loading',
-      '页面发生切换或刷新，请等待读取新页面'
-    )
-    if (order?.phase === 'VERIFYING')
-      check(page.account === order.account, '请打开待核对订单所属账号的页面', '身份')
-  } catch (error) {
-    if (automatic && s.bind) {
+  const path = pagePath(tab?.url) ?? pagePath(tab?.pendingUrl)
+  async function unbind() {
+    if (s.bind) {
       delete s.bind
       await store(s)
     }
+  }
+  if (tab?.id === undefined || !path || tab.frozen || tab.discarded) {
+    if (!automatic) throw new Fault('网页', '请切换至实例列表或克隆选机页')
+    await unbind()
+    return !!tab && navigating(tab)
+  }
+  const id = tab.id
+  const original = clicked && (await clicked)
+  if (clicked)
+    check(
+      original?.id === id && original.url === tab.url && (tab.url || tab.pendingUrl),
+      '点击后标签页已切换，未刷新其他页面',
+      '网页'
+    )
+
+  // 只在打开的侧栏中传递等待条件。它只能拒绝旧文档，不能代替任何页面或订单证据。
+  const sameTab = object(pending) && pending.tab === id ? pending : undefined
+  const previous =
+    typeof sameTab?.previous === 'string'
+      ? sameTab.previous
+      : s.bind?.tab === id
+        ? s.bind.page.documentKey
+        : undefined
+  let started = typeof sameTab?.started === 'number' ? sameTab.started : undefined
+  async function waitForPage(): Promise<PendingPage> {
+    await unbind()
+    return { tab: id, previous, started }
+  }
+  if (navigating(tab)) return waitForPage()
+
+  let page
+  try {
+    // 现成导航已完成时直接读。只有空闲页面上的新点击才触发一次刷新。
+    const refresh = original && !sameTab && !navigating(original)
+    if (refresh) {
+      started = Date.now()
+      await reload(id, { expected: path, activeUrl: tab.url })
+    }
+    page = await ask(id, { op: refresh ? 'scan' : 'scanReady' })
+    const latest = await activeTab()
+    check(id === latest?.id && latest.url === tab.url, '页面发生切换，请等待读取新页面', '加载')
+    if (navigating(latest)) return waitForPage()
+    check(page.kind === (path === LIST ? 'list' : 'clone'), '页面类型已改变，请重新读取', '加载')
+    if (started !== undefined || sameTab?.previous || original)
+      check(
+        page.documentKey !== previous &&
+          page.documentAt &&
+          (started === undefined || page.documentAt >= started - 1000) &&
+          page.documentAt <= Date.now() + 1000,
+        '网页没有完成刷新，请点「读取当前页」重试',
+        '加载'
+      )
+    if (order?.phase === 'VERIFYING')
+      check(page.account === order.account, '请打开待核对订单所属账号的页面', '身份')
+  } catch (error) {
+    if (error instanceof Fault && error.kind === '加载') {
+      const current = await activeTab()
+      if (current?.id === id && current.url === tab.url && navigating(current)) return waitForPage()
+    }
+    if (automatic) await unbind()
     throw error
   }
   const reviewFor = page.kind === 'list' && page.account === order?.account ? order.id : undefined
@@ -466,7 +491,7 @@ async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefine
       return retry
   }
   s.bind = { tab: tab.id, page, at, reviewFor }
-  if (!automatic)
+  if (!automatic || started !== undefined)
     log(
       s,
       page.kind === 'list'
@@ -577,9 +602,9 @@ async function run(msg: Message, token: number, clicked?: Promise<chrome.tabs.Ta
   try {
     switch (msg.op) {
       case 'autoScan':
-        return readActive(s)
+        return readActive(s, undefined, input)
       case 'scan':
-        return await readActive(s, clicked)
+        return await readActive(s, clicked, input)
       case 'start': {
         startRequest(input)
         check(editable(j), '请先结束当前任务', '任务')
@@ -780,7 +805,8 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
       if (stop) stopping.delete(stop)
     })
     .then(
-      (retry) => reply({ ok: true, retry }),
+      (result) =>
+        reply(typeof result === 'object' ? { ok: true, waiting: result } : { ok: true, retry: result }),
       (err) => reply({ ok: false, message: err instanceof Fault ? err.message : '任务异常，请检查扩展存储' })
     )
   return true
