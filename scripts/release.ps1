@@ -54,8 +54,8 @@ $include = [ordered]@{
     'src\content' = 'actions.ts catalog.ts confirmation.ts dom.ts index.ts watch.ts'
     'src\panel' = 'index.ts panel.css panel.html sync.ts'
     'tests' = 'catalog.test.ts confirmation.test.ts fixture.ts navigation.test.ts panel.test.ts safety.test.ts watch.test.ts worker.test.ts workflow.test.ts'
-    'scripts' = 'build.mjs edge-check.mjs edge-email.mjs edge-lab.mjs edge-smoke.mjs measure.mjs release.ps1 report.mjs sample.py trace.py verify.mjs'
-    'docs' = 'architecture.md audit.md maintenance.md metrics.md preview.png research.md samples.json.gz test-report.md user-guide.md'
+    'scripts' = 'build.mjs edge-check.mjs edge-email.mjs edge-ui.mjs edge-upgrade.mjs edge-lab.mjs edge-smoke.mjs measure.mjs release.ps1 report.mjs sample.py trace.py verify.mjs'
+    'docs' = 'architecture.md audit.md maintenance.md metrics.md preview.png preview-dark.png preview-order.png preview-narrow.png research.md samples.json.gz test-report.md user-guide.md'
 }
 foreach ($dir in $include.Keys) {
     $expected = $include[$dir].Split(' ')
@@ -92,6 +92,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Edge replaced bill with delayed charge failed' }
     node.exe scripts/edge-email.mjs (Join-Path $stage 'edge')
     if ($LASTEXITCODE -ne 0) { throw 'Edge email validation failed' }
+    node.exe --import tsx scripts/edge-ui.mjs (Join-Path $stage 'edge')
+    if ($LASTEXITCODE -ne 0) { throw 'Edge panel layout and keyboard checks failed' }
     foreach ($file in Get-ChildItem -LiteralPath $stage -File -Filter '*.zip') {
         Copy-Item -LiteralPath $file.FullName -Destination $release.FullName -Force
         $dest = Join-Path $release.FullName $file.Name

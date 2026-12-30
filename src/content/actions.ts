@@ -349,7 +349,7 @@ async function configure(g: Extract<Command, { op: 'configure' }>, signal: Abort
       gpuOptions().filter((x) => x.input.value === name),
       'GPU 型号'
     )
-    check(!o.input.disabled, '该型号已禁用', '配置')
+    check(enabled(o.input), '该型号已禁用', '配置')
     // 只接受表内新编号或表内可见的加载开始及结束。勾选框本身不代表库存更新。
     const machineIds = () => all(document, '.machine-table tbody .machineId').map(txt)
     const previous = new Set(machineIds())

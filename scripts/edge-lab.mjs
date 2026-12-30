@@ -20,6 +20,7 @@ function monitorWorker() {
     set = local.set.bind(local)
   const events = {
     reads: 0,
+    draftWrites: 0,
     writes: 0,
     mailReads: [],
     mailWrites: [],
@@ -30,11 +31,13 @@ function monitorWorker() {
     tabMessages: 0
   }
   local.get = (key) => {
-    if (key === 'email' || key === 'emailKey') events.mailReads.push(performance.now())
+    if (key === 'email' || key === 'emailKey' || (Array.isArray(key) && key.includes('email')))
+      events.mailReads.push(performance.now())
     if (key === 'state') events.reads++
     return get(key)
   }
   local.set = async (record) => {
+    if (record.lastDraft) events.draftWrites++
     if (record.email) events.mailWrites.push(performance.now())
     if (record.state) events.writes++
     await set(record)
@@ -66,7 +69,7 @@ function monitorWorker() {
   })
 }
 function monitorPanel(site, mode, count) {
-  const enabled = mode === 'ok' || mode === 'timeout'
+  const enabled = mode !== 'off'
   let complete,
     started = 0
   const done = new Promise((resolve) => {
@@ -82,7 +85,8 @@ function monitorPanel(site, mode, count) {
       const result = changes.email?.newValue?.result
       if (area !== 'local') return
       if (result === 'unknown') started++
-      if (started === count && result === (mode === 'ok' ? 'accepted' : 'timeout')) complete()
+      const expected = mode === 'ok' ? 'accepted' : mode === 'error' ? 'server' : 'timeout'
+      if (started === count && result === expected) complete()
     })
   }
   globalThis.collectMail = async () => {
@@ -114,7 +118,7 @@ export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [] }
   const receipts = [],
     cancelled = []
   let stats
-  if (mode) assert.ok(['base', 'off', 'ok', 'timeout'].includes(mode))
+  if (mode) assert.ok(['off', 'ok', 'timeout', 'error'].includes(mode))
   const server = createServer({ maxHeaderSize: 128 * 1024 }, (req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1')
     res.setHeader('Cache-Control', 'no-store')
@@ -130,6 +134,10 @@ export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [] }
         return
       }
       res.setHeader('Content-Type', 'text/plain')
+      if (mode === 'error') {
+        res.statusCode = 503
+        return res.end('Unavailable')
+      }
       return res.end('OK')
     }
     if (u.pathname === '/done') {
@@ -168,7 +176,7 @@ export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [] }
     const header = prepare({ site, relay, read, write, manifest })
     if (mode) {
       // 授权流程另行验证。吞吐量测量只改变临时副本的本机授权与模拟服务行为。
-      if (mode === 'ok' || mode === 'timeout') {
+      if (mode !== 'off') {
         manifest.host_permissions = [...manifest.host_permissions, ...manifest.optional_host_permissions]
         delete manifest.optional_host_permissions
       }
@@ -232,11 +240,15 @@ export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [] }
         assert.ok(stats, output.slice(0, 100))
         console.log(JSON.stringify({ mode, stats, receipts, cancelled }))
         assert.ok(stats.settled, '未收到对应邮件状态')
-        const expected = mode === 'ok' || mode === 'timeout' ? (header ? Number(process.argv[4]) : 1) : 0
+        const expected = mode !== 'off' ? (header ? Number(process.argv[4]) : 1) : 0
         assert.equal(receipts.length, expected)
         assert.equal(cancelled.length, mode === 'timeout' ? expected : 0)
         assert.ok(!stats.mailReads.length || stats.mailReads[0] >= stats.results[0])
         assert.equal(stats.requests.length, expected)
+        assert.ok(
+          stats.requests.every(([, t], i) => i === 0 || t - stats.requests[i - 1][1] >= 1000),
+          '派发间隔小于 1 秒'
+        )
         assert.ok(stats.requests.every(([n, t], i) => n === i + 1 && t >= stats.results[i]))
       }
       return { output, version: manifest.version }

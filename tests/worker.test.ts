@@ -10,6 +10,7 @@ import { SITE, LIST, CLONE, CREATE_PROMPT, type State } from '../src/domain'
 import { clone, list, plan, source, host } from './fixture'
 
 type Msg = {
+  stamp?: string
   op: string
   channel: string
   job?: string
@@ -29,7 +30,7 @@ type Sender = {
   documentId?: string
   documentLifecycle?: string
 }
-type Result = { ok?: boolean; message?: string; retry?: boolean }
+type Result = { ok?: boolean; message?: string; retry?: boolean; result?: string; dispatched?: boolean }
 type Listener = (msg: Msg, sender: Sender, reply: (r: Result) => void) => boolean | undefined
 const target = { ...source, id: 'testtarget-87654321', machine: host.id, status: '运行中' }
 const code = readFileSync('dist/worker.js', 'utf8')
@@ -43,7 +44,7 @@ function worker(initial = code) {
   let removed!: (id: number) => void
   let replaceTab!: (added: number, removed: number) => void
   const actions: string[] = []
-  const mailbox: { email?: EmailStatus; emailKey?: string } = {}
+  const mailbox: { email?: EmailStatus; emailKey?: string; emailLimit?: unknown } = {}
   const mail = {
     grant: false,
     reads: 0,
@@ -51,6 +52,11 @@ function worker(initial = code) {
     fail: false,
     login: false,
     denied: false,
+    changedGrant: () => {},
+    beforePermission: async () => {},
+    beforeMailWrite: async () => {},
+    now: () => Date.now(),
+    times: [] as number[],
     requests: [] as { url: string; options: RequestInit; phase?: string; job?: string }[],
     respond: async (_request: RequestInit) => new Response('OK'),
     revoke: () => {}
@@ -110,6 +116,9 @@ function worker(initial = code) {
     oldDiskBroken: false,
     failFinalDisk: false,
     hovers: 0,
+    draft: undefined as unknown,
+    draftWrites: 0,
+    holdDraft: false,
     notices: [] as string[],
     offline: false,
     hold: false,
@@ -163,14 +172,17 @@ function worker(initial = code) {
   }
   const chrome = {
     permissions: {
-      contains: async (details: { origins: string[] }) =>
-        mail.grant && details.origins.join() === EMAIL_ORIGIN,
+      contains: async (details: { origins: string[] }) => {
+        await mail.beforePermission()
+        return mail.grant && details.origins.join() === EMAIL_ORIGIN
+      },
       remove: async () => {
         mail.revoke()
         return true
       },
       onRemoved: {
         addListener(fn: (permissions: { origins: string[] }) => void) {
+          mail.changedGrant = () => fn({ origins: [EMAIL_ORIGIN] })
           mail.revoke = () => {
             const had = mail.grant
             mail.grant = false
@@ -230,7 +242,12 @@ function worker(initial = code) {
           assert.equal(accessLevel, 'TRUSTED_CONTEXTS')
           if (mail.denied) throw Error('no storage access')
         },
-        get: async (key: string) => {
+        get: async (key: string | (keyof typeof mailbox)[]) => {
+          if (Array.isArray(key)) {
+            mail.reads++
+            if (mail.fail) throw Error('storage unavailable')
+            return structuredClone(Object.fromEntries(key.map((k) => [k, mailbox[k]])))
+          }
           if (key === 'email' || key === 'emailKey') {
             mail.reads++
             if (mail.fail) throw Error('mail storage unavailable')
@@ -248,8 +265,18 @@ function worker(initial = code) {
         remove: async (keys: ('email' | 'emailKey')[]) => {
           for (const key of keys) delete mailbox[key]
         },
-        set: async (o: { state: State }) => {
+        set: async (o: { state: State; lastDraft?: unknown }) => {
+          if ('lastDraft' in o && !o.state) {
+            if (env.holdDraft) {
+              reached()
+              await block
+            }
+            env.draftWrites++
+            env.draft = structuredClone(o.lastDraft)
+            return
+          }
           if ('email' in o) {
+            await mail.beforeMailWrite()
             if (mail.fail) throw Error('mail storage unavailable')
             assert.ok(!('state' in o))
             Object.assign(mailbox, structuredClone(o))
@@ -273,6 +300,7 @@ function worker(initial = code) {
           if (env.failWrite && o.state.job?.phase === 'CONFIRMING') throw new Error('storage full')
           if (env.failVerify && o.state.job?.phase === 'VERIFYING') throw new Error('storage full')
           env.writes++
+          if ('lastDraft' in o) env.draft = structuredClone(o.lastDraft)
           state = structuredClone(o.state)
           if (state.job?.phase === 'CONFIRMING') env.lockEvents.push('write')
           if (env.holdLock && o.state.job?.phase === 'CONFIRMING') {
@@ -469,8 +497,9 @@ function worker(initial = code) {
       }
     }
   }
-  const restart = (script = code) =>
-    runInNewContext(script, {
+  const restart = (script = code) => {
+    const timeOrigin = mail.now()
+    return runInNewContext(script, {
       chrome,
       structuredClone,
       crypto,
@@ -478,7 +507,9 @@ function worker(initial = code) {
       AbortController,
       TextDecoder,
       SyntaxError,
+      performance: { timeOrigin, now: () => mail.now() - timeOrigin },
       fetch: (url: string, options: RequestInit) => {
+        mail.times.push(mail.now())
         mail.requests.push({ url, options, phase: state.job?.phase, job: state.job?.id })
         return mail.respond(options)
       },
@@ -487,6 +518,7 @@ function worker(initial = code) {
       console,
       setTimeout: (fn: () => void, delay: number) => setTimeout(fn, delay).unref()
     })
+  }
   restart(initial)
   function send(
     op: string,
@@ -557,7 +589,7 @@ function worker(initial = code) {
       return new Promise<Result>((resolve) => {
         if (
           !receive(
-            { channel: 'watch-email', op, ...fields },
+            { channel: 'watch-email', op, stamp: mailbox.email?.stamp, ...fields },
             { frameId: 0, id: 'test', url: testURL, ...sender },
             resolve
           )
@@ -2330,7 +2362,7 @@ if (priorDist)
     const prior = readFileSync(join(priorDist, 'worker.js'), 'utf8')
     assert.equal(
       createHash('sha256').update(prior).digest('hex'),
-      '66f1456078b70d3d22ec57a7c7b9c11425d415b2b955dae9bc0f59666c56e453'
+      '3ef53ea568984c33ea181f07a0246d03e8498e9f46c2d346ce2aee1e38a20959'
     )
     const results = []
     const expected = {
@@ -2760,7 +2792,7 @@ test('邮箱配置只接受顶层侧栏，禁用时无请求、无业务写入�
   w.mail.grant = true
   assert.ok(!(await w.configure('test')).ok)
   assert.ok((await w.configure('clear')).ok)
-  assert.deepEqual(w.mailbox, {})
+  assert.deepEqual(Object.keys(w.mailbox), ['emailLimit'])
   assert.deepEqual(w.state, initial)
 })
 test('邮箱按 HTTP 与 OK 正文共同确认，对授权或配置错误停发，错误正文及原始异常永不回显', async () => {
@@ -2789,6 +2821,8 @@ test('邮箱按 HTTP 与 OK 正文共同确认，对授权或配置错误停发�
       return new Response(http === 200 ? text : key, { status: http })
     }
     const answer = await w.configure('test')
+    assert.equal(answer.ok, expected === 'accepted')
+    assert.equal(answer.result, expected)
     assert.equal(w.mailbox.email!.result, expected)
     assert.ok(!JSON.stringify([answer, w.state, w.mailbox.email]).includes(key))
     assert.equal(w.mailbox.email!.enabled, !stop)
@@ -3013,4 +3047,311 @@ test('邮箱异常不影响订单锁、任务结果或本地提醒', async () =>
     await w.configure('clear')
     assert.equal(w.paid(), 1)
   }
+})
+
+test('派发时刻限频，权限或落盘慢 1200 毫秒也不能连续发出两封', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000000 })
+  for (const hook of ['beforePermission', 'beforeMailWrite'] as const) {
+    const w = await withMail()
+    w.mail[hook] = async () => {
+      w.mail[hook] = async () => {}
+      t.mock.timers.tick(1200)
+    }
+    const first = w.configure('test')
+    const second = w.configure('test')
+    const results = await Promise.all([first, second])
+    assert.ok(results[0].ok)
+    assert.deepEqual(w.mail.times, [w.mail.times[0]], hook + ' 真实派发 ' + JSON.stringify(w.mail.times))
+    assert.equal(results[1].ok, false)
+    t.mock.timers.tick(1100)
+    assert.ok((await w.configure('test')).ok)
+    assert.ok(w.mail.times[1] - w.mail.times[0] >= 1000)
+  }
+})
+
+test('测试邮件服务拒绝时直接回信失败，不能依赖存储事件', async () => {
+  const w = await withMail()
+  w.mail.respond = async () => new Response('unexpected', { status: 503 })
+  const reply = await w.configure('test')
+  assert.equal(reply.ok, false, '503 回信 ' + JSON.stringify(reply))
+  assert.equal(reply.result, 'server')
+  assert.equal(reply.dispatched, true)
+})
+
+test('未通过校验的替换不能取消有效的在途邮件', async () => {
+  const w = await withMail()
+  let finish!: (r: Response) => void
+  w.mail.respond = () =>
+    new Promise<Response>((resolve) => {
+      finish = resolve
+    })
+  const first = w.configure('test')
+  await flush()
+  assert.equal(
+    (await w.configure('enable', { ...route, service: 'invalid@', key: crypto.randomUUID() })).ok,
+    false
+  )
+  const aborted = w.mail.requests[0].options.signal!.aborted
+  finish(new Response('OK'))
+  await first
+  assert.equal(aborted, false)
+  assert.equal(w.mailbox.email!.result, 'accepted')
+})
+
+test('订单提醒仅等待余下的本地间隔，回执不阻塞审核，清除或改配置放弃未派发请求', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000000 })
+  for (const op of ['keep', 'disable', 'replace', 'clear']) {
+    const w = await withMail()
+    assert.ok((await w.configure('test')).ok)
+    t.mock.timers.tick(300)
+    w.env.free = 2
+    await w.start()
+    await flush()
+    assert.equal(w.state.job?.phase, 'VERIFYING')
+    assert.equal(w.paid(), 1)
+    if (op !== 'keep')
+      await w.configure(
+        op === 'replace' ? 'enable' : op,
+        op === 'replace' ? { ...route, template: 'other' } : {}
+      )
+    t.mock.timers.tick(799)
+    await flush()
+    assert.equal(w.mail.requests.length, 1)
+    t.mock.timers.tick(1)
+    await flush()
+    assert.equal(w.mail.requests.length, op === 'keep' ? 2 : 1, op)
+    if (op === 'keep') {
+      assert.equal(w.mail.times[1] - w.mail.times[0], 1100)
+      assert.match(String(w.mail.requests[1].options.body), /请核对新实例/)
+    }
+    assert.equal((await w.start()).ok, false)
+    assert.equal(w.paid(), 1)
+  }
+})
+
+test('邮箱限频使用实际单调时间，系统时钟前跳或倒退不提前派发，重启和清除后仍冷却', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000000 })
+  const w = await withMail()
+  let mono = 1000
+  w.mail.now = () => mono
+  w.restart()
+  await flush()
+  await w.configure('test')
+  t.mock.timers.setTime(30000000)
+  assert.equal((await w.configure('test')).result, 'limited')
+  mono += 1099
+  t.mock.timers.setTime(222222)
+  assert.equal((await w.configure('test')).dispatched, false)
+  mono++
+  assert.ok((await w.configure('test')).ok)
+  w.restart()
+  await flush()
+  assert.equal((await w.configure('test')).result, 'limited')
+  await w.configure('clear')
+  w.restart()
+  await flush()
+  w.mail.grant = true
+  assert.ok((await w.configure('enable', { ...route, key: crypto.randomUUID() })).ok)
+  assert.equal((await w.configure('test')).result, 'limited')
+  mono += 1100
+  assert.equal((await w.configure('test')).result, 'accepted')
+  assert.deepEqual(w.mail.times, [1000, 2100, 3200])
+})
+
+test('429 支持 HTTP 日期，换钥、清除和后台重启不绕开服务限流', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000000 })
+  for (const [value, ms] of [
+    [new Date(10093000).toUTCString(), 93000],
+    ['invalid', 60000],
+    ['0', 60000],
+    ['121', 121000]
+  ] as const) {
+    t.mock.timers.setTime(10000000)
+    const w = await withMail()
+    w.mail.respond = async () => new Response(null, { status: 429, headers: { 'retry-after': value } })
+    const reply = await w.configure('test')
+    assert.ok(!reply.ok && reply.dispatched && reply.result === 'rate')
+    await w.configure('enable', { ...route, key: crypto.randomUUID() })
+    assert.equal((await w.configure('test')).result, 'rate')
+    await w.configure('clear')
+    w.restart()
+    await flush()
+    w.mail.grant = true
+    await w.configure('enable', { ...route, key: crypto.randomUUID() })
+    w.mail.respond = async () => new Response('OK')
+    t.mock.timers.tick(ms - 1)
+    assert.equal((await w.configure('test')).result, 'rate')
+    t.mock.timers.tick(1)
+    assert.ok((await w.configure('test')).ok)
+    assert.equal(w.mail.requests.length, 2)
+  }
+})
+
+test('邮箱并发编辑拒绝旧面板覆盖，失效撤权信号不取消新请求，取消后不误报成功', async () => {
+  const w = await withMail()
+  const old = w.mailbox.email!.stamp
+  const [left, right] = await Promise.all([
+    w.configure('enable', { ...route, service: 'left' }),
+    w.configure('enable', { ...route, service: 'right' })
+  ])
+  assert.ok(left.ok && !right.ok)
+  assert.equal(w.mailbox.email?.service, 'left')
+  assert.equal((await w.configure('clear', { stamp: old })).ok, false)
+  let end!: (r: Response) => void
+  w.mail.respond = () =>
+    new Promise<Response>((resolve) => {
+      end = resolve
+    })
+  const r = w.configure('test')
+  await flush()
+  w.mail.changedGrant()
+  await flush()
+  assert.equal(w.mail.requests[0].options.signal!.aborted, false)
+  w.mail.fail = true
+  assert.equal((await w.configure('enable', { ...route, key: crypto.randomUUID() })).ok, false)
+  w.mail.fail = false
+  assert.equal(w.mail.requests[0].options.signal!.aborted, false)
+  await w.configure('enable', { ...route, template: 'new' })
+  assert.ok(w.mail.requests[0].options.signal!.aborted)
+  end(new Response('OK'))
+  const answer = await r
+  assert.equal(answer.ok, false)
+  assert.equal(answer.result, 'cancelled')
+  assert.equal(answer.dispatched, true)
+  assert.equal(w.mailbox.email!.result, 'ready')
+})
+
+test('工作进程在派发后无回执时退出，重启不重放并保留首个间隔', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000000 })
+  const w = await withMail()
+  w.mail.respond = () => new Promise<Response>(() => {})
+  void w.configure('test')
+  await flush()
+  w.restart()
+  w.mail.respond = async () => new Response('OK')
+  await flush()
+  assert.equal(w.mail.requests.length, 1)
+  t.mock.timers.tick(1099)
+  assert.equal((await w.configure('test')).result, 'limited')
+  t.mock.timers.tick(1)
+  assert.equal((await w.configure('test')).result, 'accepted')
+  assert.equal(w.mail.requests.length, 2)
+})
+
+test('邮箱写尝试失败不派发，服务受理后写回执失败也不重复发信', async () => {
+  const w = await withMail()
+  let fail = 1
+  w.mail.beforeMailWrite = async () => {
+    if (--fail === 0) throw Error('bad storage')
+  }
+  const first = await w.configure('test')
+  assert.equal(first.ok, false)
+  assert.equal(first.dispatched, false)
+  assert.equal(w.mail.requests.length, 0)
+  fail = 2
+  const second = await w.configure('test')
+  assert.equal(second.result, 'accepted')
+  assert.match(second.message!, /未能保存/)
+  assert.equal(w.mailbox.email!.result, 'unknown')
+  w.restart()
+  await flush()
+  assert.equal((await w.configure('test')).result, 'limited')
+  assert.equal(w.mail.requests.length, 1)
+})
+
+test('草稿命令按接收顺序落盘，不读写整表；清除与业务状态同批保存，旧面板不得回写', async () => {
+  const w = worker()
+  await flush()
+  const snapshot = structuredClone(w.state),
+    before = w.env.reads
+  const input = { account: list.account, sourceId: source.id, plan }
+  w.env.holdDraft = true
+  const left = w.send('draft', input)
+  await w.selecting
+  const right = w.send('draft', { ...input, plan: { ...plan, count: 8 } })
+  await flush()
+  assert.equal(w.env.draftWrites, 0)
+  w.unblock()
+  assert.ok((await left).ok && (await right).ok)
+  assert.deepEqual(w.env.draft, { ...input, plan: { ...plan, count: 8 } })
+  assert.equal(w.env.reads, before)
+  assert.deepEqual(w.state, snapshot)
+  assert.equal(w.env.writes, 0)
+  const clearing = w.send('forget')
+  const stale = w.send('draft', input)
+  assert.ok((await clearing).ok)
+  assert.equal((await stale).ok, false)
+  assert.equal(w.env.draft, null)
+  assert.equal(w.env.draftWrites, 2)
+  assert.equal(w.env.writes, 1)
+  w.restart()
+  await flush()
+  assert.equal((await w.send('draft', input, undefined, undefined, undefined, snapshot.revision)).ok, false)
+  assert.equal(w.env.draft, null)
+})
+
+test('非法草稿和额外授权字段不能进入本机草稿或写入任务', async () => {
+  const w = worker()
+  const data = { account: list.account, sourceId: source.id, plan }
+  for (const patch of [
+    { account: 'x' },
+    { sourceId: '1' },
+    { spec: 22 },
+    { plan: { ...plan, count: 0 } },
+    { plan: { ...plan, permission: true } },
+    { authorization: { scope: 'any' } }
+  ]) {
+    assert.equal((await w.send('draft', { ...data, ...patch })).ok, false)
+  }
+  assert.equal(w.env.draftWrites, 0)
+  assert.equal(w.paid(), 0)
+  assert.equal(w.env.writes, 0)
+})
+
+test('订单保护期间旧编辑、清除和其他草稿消息都不能修改提交证据', async () => {
+  const w = worker()
+  const revision = w.state.revision
+  w.env.free = 2
+  await w.start()
+  const saved = structuredClone(w.state)
+  assert.equal(saved.job?.phase, 'VERIFYING')
+  const data = { account: list.account, sourceId: source.id, plan }
+  assert.equal((await w.send('draft', data, undefined, undefined, undefined, revision)).ok, false)
+  assert.equal((await w.send('forget')).ok, false)
+  assert.ok((await w.send('draft', data)).ok)
+  assert.deepEqual(w.state.job, saved.job)
+  assert.equal(w.paid(), 1)
+  assert.equal((await w.start()).ok, false)
+})
+
+test('浏览器重启不恢复旧页面绑定，待核对订单继续拦截重新提交', async () => {
+  const w = worker()
+  w.env.free = 2
+  await w.start()
+  await w.send('autoScan')
+  const order = structuredClone(w.state.job)
+  assert.ok(w.state.bind)
+  w.env.session = false
+  w.restart()
+  await flush()
+  assert.equal(w.state.bind, undefined)
+  assert.deepEqual(w.state.job, order)
+  assert.equal((await w.send('forget')).ok, false)
+  assert.equal((await w.start()).ok, false)
+  assert.equal(w.paid(), 1)
+})
+
+test('损坏的邮箱冷却记录先退避，独立恢复而不误发或影响任务', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 500000 })
+  const w = await withMail()
+  w.mailbox.emailLimit = { until: 'wrong', delay: 2 }
+  w.restart()
+  await flush()
+  assert.equal((await w.configure('test')).result, 'rate')
+  assert.equal(w.mail.requests.length, 0)
+  await w.send('start', w.nonPaid('simulate'))
+  assert.equal(w.state.job?.phase, 'READY')
+  t.mock.timers.tick(60000)
+  assert.ok((await w.configure('test')).ok)
+  assert.equal(w.mail.requests.length, 1)
 })

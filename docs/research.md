@@ -1,20 +1,24 @@
-# AutoDL Watch 1.5.1 网页适配
+# AutoDL Watch 1.6.1 网页适配
 
 扩展仅操作 `https://www.autodl.com` 上的可见网页。定位依据是页面路径、控件关系、列名、选中状态和可见文本。表头、身份或费用无法唯一核实时，停止相关操作。
 
 ## 适用范围
 
-- **同地区克隆**。根据[同地区迁移说明](https://www.autodl.com/docs/migrate_instance_2/)，来源须先关机。系统盘作为新实例模板。若勾选数据盘，平台在系统盘克隆完成后开始复制数据盘。
-- **普通容器，按量计费**。扩展不转换计费方式、不转移包时订单、不扩容。实例运行费和付费磁盘的计费规则见[平台计费说明](https://www.autodl.com/docs/price/)。
+- **同地区克隆**。根据[同地区迁移说明](https://autodl.com/docs/migrate_instance_2/)，来源须先关机。系统盘作为新实例模板。若勾选数据盘，平台在系统盘克隆完成后开始复制数据盘。
+- **普通容器，按量计费**。扩展不转换计费方式、不转移包时订单、不扩容。实例运行费和付费磁盘的计费规则见[平台计费说明](https://autodl.com/docs/price/)。
 - **监测许可**。[服务协议第 4.3.3、4.3.5 条](https://www.autodl.com/docs/agreements/)涉及未授权监测、干扰正常运行及相关工具的制发。使用持续监控或自动下单前，请向平台确认操作权限及频率。扩展可设置的间隔不代表平台许可。
 
 ## 证据来源与限制
 
-2026 年 12 月 29 日，查阅了 AutoDL 的[同地区迁移](https://www.autodl.com/docs/migrate_instance_2/)和[充值与计费](https://www.autodl.com/docs/price/)说明，另查阅了[常见问题](https://www.autodl.com/docs/qa/)及[服务协议](https://www.autodl.com/docs/agreements/)。公开说明确认先关闭源实例、用系统盘作为模板、可选复制数据盘，数据盘复制在系统盘克隆后开始。按量实例按开机时的价格计费，直到关机。关机后不预留 GPU。没有找到统一适用的自动监测频率或扩展自动下单许可。
+2026 年 12 月 30 日查阅了平台的[同地区迁移说明](https://autodl.com/docs/migrate_instance_2/)、[充值与计费说明](https://autodl.com/docs/price/)与[服务协议](https://www.autodl.com/docs/agreements/)。公开说明支持先关闭来源、以系统盘为模板、可选复制数据盘的流程。未找到统一适用于所有用户的自动刷新频率或自动下单许可。
 
-此前在已登录的 Edge 实例列表只读抽查了两台已关机来源的「查看详情」。同一位置可见 `免费:50GB SSD  付费:0GB` 和 `免费:50GB   付费:0GB`。首次悬停还观察到 `免费:0GB  付费:0GB` 随后才更新。按唯一关联浮层的两项整数 GB 求和，允许 SSD 标记。双零仅作为加载占位，超过等待上限仍拒绝复制。其他选择器与交易流程依据脱敏样本和适配记录在本机重放。它们是网页适配的前提，不能当作官网对 DOM、接口、刷新频率或兼容弹窗的承诺。扩展没有读取私有接口、拦截流量或读取登录凭据。没有向真实订单流程发送创建、确认或源实例修改操作。
+在已登录的 Edge 中只读复核了实例列表和临时克隆表单。只操作表单选项，没有提交订单、修改源实例或使用真实邮件凭据。本次观察限于页面可见状态。
 
-本轮可用的真实控制台停留在登录页。没有读取凭据、登录账号、向真实页面注入计时脚本或操作实例。公开文档中未找到主机与报价的版本绑定、完成事件或服务端一致性时限。选中操作、金额变化与费用核对由下述可见证据共同约束。
+- 四个「查看详情」按钮均有独立的 `ariadescribedby` 属性，悬停已关机实例后可见免费、付费容量以及 SSD 标记。若多个按钮共用同一标识无法归属，停止读取。双零仅视为可能的加载占位。
+- 表单初次显示时系统盘选中且不可取消，数据盘未勾选，稀疏优化关闭。扩展默认双盘是产品选择，进入已有克隆页时以官网选项为准。
+- 实测计费方式有原生单选框，选中状态与标签 ARIA 一致。地区和卡数同样提供状态，型号通过复选框显示。按量报价仍以开机时为准。
+- 主机表先出现表头并异步加载。在独立标签页增加一种型号再切为单型号后，型号汇总提示有卡，当前加载的 10 行均不可选，创建按钮禁用。这只能说明型号汇总不能当作具体主机证据。没有在真实页面制造库存、测试扣费或触发确认。
+- 本次没有观察真实可用主机的动态核价过程。延迟日费、价格切换、服务回执、确认和订单结果均通过隔离样本验证。页面样本不代表平台对结构或时延的承诺。
 
 ## 实例列表
 
@@ -115,7 +119,7 @@
 
 ## EmailJS 依据与边界
 
-2026 年 12 月 30 日核对官方说明、已登录的服务和模板页面，并在本人授权范围内向固定的本人邮箱试发一封。下列信息不包含个人配置。
+2026 年 12 月 30 日核对官方说明。真实账号的模板、额度和发件权限由本人管理。验证只使用本机回环服务。
 
 - [免费计划](https://www.emailjs.com/pricing/)当前包含每月 200 次请求和 2 个模板，注册无需信用卡，用完不自动收取超额费用。用户使用自己的账号和额度。发件邮箱有独立限制，选用收费服务时需自行核对成本。没有承诺第三方的价格永不改变。
 - [发件服务](https://www.emailjs.com/docs/user-guide/connecting-email-services/)由用户自行连接，低频个人提醒可以使用已有邮箱。扩展不部署后端、SMTP 或中转。官方控制台可以设置通用 SMTP，也可以选择支持的个人邮箱服务。
@@ -123,3 +127,23 @@
 - [发送接口](https://www.emailjs.com/docs/rest-api/send/)使用 HTTPS POST 和 JSON，文档标示每秒 1 次请求，成功示例为 200 和 OK。显式指定服务和模板可以避免用户切换默认发件服务后影响本配置。扩展不使用私钥，不查询云端历史。收到其他结果时采取保守处理，不能从单个 HTTP 码准确判断每一种账号问题。
 - [公开标识的用途](https://www.emailjs.com/docs/faq/is-it-okay-to-expose-my-public-key/)是触发预定义模板。知道调用参数的人可能借用该模板，应固定收件人、避免开放动态抄送与自动回复。按[隐私说明](https://www.emailjs.com/legal/privacy-policy/)可能保存请求及元数据，免费计划价格表列出的邮件历史为 7 天。可在模板设置中检查历史记录策略。
 - [可选权限](https://developer.chrome.com/docs/extensions/reference/api/permissions)在用户手势中申请，支持撤销事件。[本地存储](https://developer.chrome.com/docs/extensions/reference/api/storage)限制为受信任环境。[扩展网络请求](https://developer.chrome.com/docs/extensions/develop/concepts/network-requests)由后台发出，[内容安全策略](https://developer.chrome.com/docs/extensions/reference/manifest/content-security-policy)进一步限制[匹配路径](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy)。依据[后台生命周期](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle)，不能依赖内存常驻，也不对送达作保证。
+
+### 计时与回执
+
+[单调时间](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now)用于当前进程的派发间隔。用 [timeOrigin](https://developer.mozilla.org/en-US/docs/Web/API/Performance/timeOrigin) 加上相对时间可以跨工作进程表达截止时间。不同系统睡眠计时和进程更换可能产生偏差。占位记录只说明发起过尝试，不证明请求离开浏览器。HTTP [Retry-After](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Retry-After) 可用相对秒或 HTTP 日期。日期解析用本机挂钟换算一次，再按单调时间等待。服务接收时刻仍可能因网络传输不同而变化。
+
+官方示例仅说明部分结果。错误信息是本地归类。400、404、422 提示核查配置或收件设置，401、403、412 检查权限及发件服务，402 核查套餐，429 按限流处理。均不推断某一项凭据一定出错。第三方错误正文不写入日志或 UI。
+
+### 侧栏交互
+
+参考 [WAI-ARIA 模态对话框模式](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/) 和 [原生 dialog](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/dialog)。设置卡片使用同一个顶层原生模态机制。打开时焦点进入弹窗，Tab 留在弹窗内，Esc 关闭。设置入口按钮和标题提供可访问名称。付费授权在任务视图显式勾选，关闭配置卡片、点击遮罩或界面切换均不会代替授权。
+
+### 字体与页面缩放
+
+在本机的隔离 Edge 中，用 [DevTools 字体与样式信息](https://chromedevtools.github.io/devtools-protocol/tot/CSS/) 检查真实扩展页面。收到字体不清晰的反馈后，在相同浏览器、同一合成清单、372 × 765 视口和 1.25 设备比例下对比了字体设置。匹配规则显示浏览器向 body 注入 `font-size:75%` 及独立字体栈。单独调整根字号并不能消除额外的 0.75 倍缩小。
+
+正文显式继承后，导航和开关按 14 CSS 像素绘制，英文与中文分别使用本地字体。字体系列和[字重匹配](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/font-weight)取决于系统可用字体。[微软雅黑系列](https://learn.microsoft.com/en-us/typography/font-list/microsoft-yahei)可用于没有 Noto Sans SC 的 Windows 设备。没有联网字体请求，也无需用户调整系统字体渲染。缩放、屏幕像素密度和截图二次缩放仍会影响观感。
+
+### 更新解压版
+
+依据 [Chrome 扩展重载说明](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#reload)，更改后台和清单后应重新加载扩展，更改内容脚本后还需重新加载网页。独立 Edge 验收在同一路径写入新文件并重启时，遇到过新清单配旧后台的情况。更新应显式重载。程序不会为了切换版本自动重启正在运行的任务。

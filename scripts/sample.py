@@ -62,8 +62,8 @@ def sample(root, stop, output):
 
 
 def main(args):
-    if len(args) < 3 or args[1] not in ("measure", "edge-check"):
-        raise SystemExit("python scripts/sample.py OUTPUT_PREFIX measure|edge-check dist [args...]")
+    if len(args) < 3 or args[1] not in ("measure", "edge-check", "edge-ui"):
+        raise SystemExit("python scripts/sample.py OUTPUT_PREFIX measure|edge-check|edge-ui dist [args...]")
     prefix, script, *params = args
     command = ["node", "--import", "tsx", "scripts/" + script + ".mjs", *params]
     with open(prefix + ".jsonl", "w", encoding="utf-8") as out, open(prefix + ".memory", "w") as mem:
@@ -91,7 +91,7 @@ def suite(folder, before, after, group):
                for side, d in sides.items()}
     tools = {name: digest(Path(name)) for name in (
         "scripts/sample.py", "scripts/trace.py", "scripts/measure.mjs",
-        "scripts/edge-check.mjs", "scripts/edge-lab.mjs", "tests/fixture.ts", "src/authorization.ts")}
+        "scripts/edge-check.mjs", "scripts/edge-lab.mjs", "scripts/edge-ui.mjs", "tests/fixture.ts", "src/authorization.ts")}
     env = {k: v for k, v in os.environ.items() if not k.startswith("WATCH_")}
 
     def run(name, side, script, *args, trace=False, mail=None):
@@ -143,14 +143,22 @@ def suite(folder, before, after, group):
             run(f"{label}-{index}-{side}", side, script, *args, trace=trace)
 
     if group == "mail":
-        # Balanced order across 4 independent profiles per condition. No browser overlap.
-        for task, script, args in [("paid", "measure", ("250", 5, "normal")),
-                                   ("watch", "edge-check", (4, "--watch", 250))]:
-            for i, order in enumerate(("0132", "1203", "2310", "3021"), 1):
+        # Same conditions on both versions, rotation within blocks and balanced AB/BA pairs.
+        for task, script, args, blocks in [
+            ("paid", "measure", ("250", 5, "normal"), 4),
+            ("watch", "edge-check", (4, "--watch", 250), 2)
+        ]:
+            for i, order in enumerate(("0132", "1203", "2310", "3021")[:blocks], 1):
                 for index in order:
-                    mode = ("base", "off", "ok", "timeout")[int(index)]
-                    side = "before" if mode == "base" else "after"
-                    run(f"{task}-{i}-{mode}", side, script, *args, mail=mode)
+                    mode = ("off", "ok", "timeout", "error")[int(index)]
+                    for side in (sides if (i + int(index)) % 2 else reversed(sides)):
+                        run(f"{task}-{i}-{side}-{mode}", side, script, *args, mail=mode)
+    elif group == "ui":
+        for i in (1, 2, 3, 4):
+            pair("cards", i, "edge-ui", "--timing")
+            pair("panel", i, "measure", "250,1000", 12, "panel")
+            pair("hidden", i, "measure", "250,1000", 30, "hidden")
+            pair("open", i, "measure", "1", 15, "reopen")
     elif group == "release":
         # A short paired run of the exact release. No sleeping the PC or altering browser throttling.
         for i in (1, 2):
@@ -206,7 +214,7 @@ def suite(folder, before, after, group):
             run(case, "after", "edge-check", 14 if case == "stale" else 3,
                 "--order" if case == "tail" else "--watch", 250, "--" + case)
     else:
-        raise SystemExit("compare OUTPUT_DIR BEFORE_DIST AFTER_DIST mail|release|latency|soak|idle|trace|recovery")
+        raise SystemExit("compare OUTPUT_DIR BEFORE_DIST AFTER_DIST mail|ui|release|latency|soak|idle|trace|recovery")
 
 
 if __name__ == "__main__":

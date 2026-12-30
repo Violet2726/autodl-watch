@@ -226,6 +226,11 @@ export function sourceDisk(button: HTMLElement) {
   check(matches.length <= 1, '源实例详情标识重复，请重新读取', '身份')
   const popover = matches[0]
   if (!popover?.matches('.el-popover[role=tooltip]') || !visible(popover)) return
+  check(
+    document.querySelectorAll('button[ariadescribedby="' + id + '"]').length === 1,
+    '源盘详情浮层被多个按钮共用，请重新读取',
+    '身份'
+  )
   const label = exact(popover, '.config .harDisk > div > span.label', '数据盘:')
   const value = one(label.parentElement!, ':scope > span:not(.label)', '源数据盘容量')
   const text = txt(value)
@@ -247,6 +252,8 @@ export function options(name: string, allowMissing = false, filters = filterGrou
   const group = unique(groups, name)
   return all(group, 'label').map((label) => {
     const input = unique([...label.querySelectorAll<HTMLInputElement>('input')], name + '输入框')
+    const checked = label.getAttribute('aria-checked')
+    check(checked === null || checked === String(input.checked), name + '选中状态尚未同步', '加载')
     return { label, input }
   })
 }
@@ -315,7 +322,15 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
     '当前克隆页含扩容或参数不明，请从实例列表按零扩容重新进入',
     '费用'
   )
-  const billing = txt(one(labeledCard('计费方式:'), 'label[role=radio][aria-checked=true]', '计费方式'))
+  const billingCard = labeledCard('计费方式:')
+  const billingOption = one(billingCard, 'label[role=radio][aria-checked=true]', '计费方式')
+  const billingInputs = billingCard.querySelectorAll('input[type=radio]:checked')
+  check(
+    billingInputs.length === 1 && billingOption.contains(billingInputs[0]),
+    '计费方式与网页选中状态不符',
+    '费用'
+  )
+  const billing = txt(billingOption)
   const filters = filterGroups()
   const region = selected('选择地区', options('选择地区:', false, filters))
   const amounts = options('GPU数量:', false, filters)
@@ -326,7 +341,7 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
   })
   check(new Set(quantities).size === amounts.length, 'GPU 卡数重复，请核对官网')
   const count = Number(selected('GPU 数量', amounts))
-  const counts = quantities.filter((_, i) => !amounts[i].input.disabled && enabled(amounts[i].label))
+  const counts = quantities.filter((_, i) => enabled(amounts[i].input) && enabled(amounts[i].label))
   const opts = gpuOptions(filters),
     models = opts.filter((x) => x.input.checked).map((x) => x.input.value)
   if (g) {
@@ -455,7 +470,7 @@ export function hostRows(
       gpu: model,
       vram: vram ? Number(vram[1]) : null,
       ...quantity,
-      enabled: enabled(label) && !radio.disabled,
+      enabled: enabled(label) && !radio.matches(':disabled,[aria-disabled=true]'),
       selected: radio.checked,
       region: c.region,
       billing: c.billing,

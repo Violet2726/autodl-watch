@@ -9,6 +9,7 @@ const lifecycle = process.argv.includes('--lifecycle')
 const keys = [crypto.randomUUID(), crypto.randomUUID()]
 const second = Promise.withResolvers()
 let upgrade
+const dispatchTimes = []
 let received = 0,
   blocked = 0,
   cancelled = 0,
@@ -37,6 +38,20 @@ async function click(profile, x, y) {
     }
   } finally {
     socket.close()
+  }
+}
+// 仅在扩展临时副本中，把第一次派发前的权限检查推迟到限频窗口之外。
+function injectDelay() {
+  void chrome.storage.session.set({ mailBoot: crypto.randomUUID() })
+  const contains = chrome.permissions.contains.bind(chrome.permissions)
+  let delayed = false
+  chrome.permissions.contains = async (permissions) => {
+    if (!delayed && (await chrome.storage.local.get('email')).email?.result === 'unknown') {
+      delayed = true
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+      await chrome.storage.session.set({ delayed: true })
+    }
+    return contains(permissions)
   }
 }
 async function page(site, relay, keys, lifecycle) {
@@ -107,8 +122,26 @@ async function page(site, relay, keys, lifecycle) {
     await invoke('emailTest')
     await wait(() => $('emailResult').textContent.includes('已受理') && !$('emailTest').disabled, 'receipt')
     check(!$('emailResult').textContent.includes('已送达'), 'no delivery claim')
+    if (lifecycle) {
+      phase = 'delayed permission'
+      check((await chrome.storage.session.get('delayed')).delayed, 'missing delay')
+      const duplicate = await chrome.runtime.sendMessage({
+        channel: 'watch-email',
+        op: 'test',
+        stamp: (await get()).stamp
+      })
+      check(
+        duplicate.ok === false && duplicate.dispatched === false && duplicate.result === 'limited',
+        'early dispatch'
+      )
+    }
     phase = 'replace'
-    await wait(async () => Date.now() >= (await get()).next, 'local rate')
+    await wait(
+      async () =>
+        performance.timeOrigin + performance.now() >=
+        (await chrome.storage.local.get('emailLimit')).emailLimit.until,
+      'local rate'
+    )
     await invoke('emailTest')
     await new Promise((resolve) => {
       const image = new Image()
@@ -122,7 +155,12 @@ async function page(site, relay, keys, lifecycle) {
         (await chrome.storage.local.get('emailKey')).emailKey === keys[1] && !$('emailTest').disabled,
       'replace'
     )
-    await wait(async () => Date.now() >= (await get()).next, 'after replace')
+    await wait(
+      async () =>
+        performance.timeOrigin + performance.now() >=
+        (await chrome.storage.local.get('emailLimit')).emailLimit.until,
+      'after replace'
+    )
     await invoke('emailTest')
     await wait(
       () => $('emailResult').textContent.includes('已受理') && !$('emailTest').disabled,
@@ -144,7 +182,11 @@ async function page(site, relay, keys, lifecycle) {
       phase = 'lifecycle'
       const first = (await chrome.storage.session.get('mailBoot')).mailBoot
       await delay(38000)
-      const result = await chrome.runtime.sendMessage({ channel: 'watch-email', op: 'test' })
+      const result = await chrome.runtime.sendMessage({
+        channel: 'watch-email',
+        op: 'test',
+        stamp: (await get()).stamp
+      })
       check(result.ok && (await get()).result === 'accepted', 'worker notification after restart')
       await wait(
         async () => (await chrome.storage.session.get('mailBoot')).mailBoot !== first,
@@ -159,7 +201,11 @@ async function page(site, relay, keys, lifecycle) {
     )
     check(!(await chrome.permissions.contains(opts)), 'permission removed')
     check((await chrome.storage.local.get('emailKey')).emailKey === keys[1], 'retained')
-    const clear = await chrome.runtime.sendMessage({ channel: 'watch-email', op: 'clear' })
+    const clear = await chrome.runtime.sendMessage({
+      channel: 'watch-email',
+      op: 'clear',
+      stamp: (await get()).stamp
+    })
     check(clear?.ok && !(await get()) && !(await chrome.storage.local.get('emailKey')).emailKey, 'clear')
     check(before === JSON.stringify((await chrome.storage.local.get('state')).state), 'job state')
     phase = 'ok'
@@ -207,8 +253,7 @@ const { output } = await runEdgeTrial(process.argv[2] || 'dist', {
       'const img=new Image();img.onerror=()=>chrome.runtime.reload();img.src=' +
         JSON.stringify(site + '/upgrade')
     )
-    if (lifecycle)
-      write('worker.js', 'chrome.storage.session.set({mailBoot:crypto.randomUUID()});' + read('worker.js'))
+    if (lifecycle) write('worker.js', '(' + injectDelay + ')();' + read('worker.js'))
     write('content.js', '(' + isolation + ')()')
     upgrade = () => {
       manifest.host_permissions = hosts
@@ -233,6 +278,7 @@ const { output } = await runEdgeTrial(process.argv[2] || 'dist', {
       return res.end('<!doctype html><title>Local test</title>')
     }
     if (u.pathname !== '/send') return res.end()
+    dispatchTimes.push(performance.now())
     const n = ++received
     let body = ''
     req.on('data', (chunk) => {
@@ -270,8 +316,21 @@ const { output } = await runEdgeTrial(process.argv[2] || 'dist', {
   }
 })
 assert.equal(output, 'ok')
+for (let i = 1; i < dispatchTimes.length; i++)
+  assert.ok(dispatchTimes[i] - dispatchTimes[i - 1] >= 1000, '回环收到的邮件间隔过短')
 assert.deepEqual(
   { received, blocked, cancelled, invalid },
   { received: lifecycle ? 4 : 3, blocked: 0, cancelled: 1, invalid: false }
 )
-console.log(JSON.stringify({ permission: true, csp: true, isolated: true, received, cancelled, lifecycle }))
+console.log(
+  JSON.stringify({
+    permission: true,
+    csp: true,
+    isolated: true,
+    received,
+    cancelled,
+    lifecycle,
+    delayMs: lifecycle ? 1200 : 0,
+    minIntervalMs: Math.min(...dispatchTimes.slice(1).map((t, i) => t - dispatchTimes[i]))
+  })
+)

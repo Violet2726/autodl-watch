@@ -34,7 +34,7 @@ import {
 import { notify } from './notify'
 import { alertByEmail, emailCommand, permissionRemoved } from './email'
 import { addCatalog, pagePath } from '../catalog'
-import { batch, catalog, jobSnapshot, object, savedState, startRequest } from '../protocol'
+import { batch, catalog, jobSnapshot, object, readDraft, savedState, startRequest } from '../protocol'
 
 const WAKE = 'watch-next',
   WATCHDOG = 'watch-guard'
@@ -157,7 +157,7 @@ async function schedule(j?: Job) {
   if (!alarms.some((a) => a.name === WATCHDOG)) await chrome.alarms.create(WATCHDOG, { periodInMinutes: 2 })
 }
 
-async function store(s: State, change?: 'job' | 'settings') {
+async function store(s: State, change?: 'job' | 'settings' | 'forget') {
   const j = s.job
   if (j && !locked(j)) j.ended ??= Date.now()
   // 任务与设置的写入需要互斥。页面身份另外验证，日志和型号缓存不撤销操作。
@@ -170,7 +170,8 @@ async function store(s: State, change?: 'job' | 'settings') {
       ...(j && { job: jobSnapshot(j) }),
       ...(s.bind?.page.kind === 'clone' && { bind: { ...s.bind, page: batch(s.bind.page) } })
     }
-    await chrome.storage.local.set({ state })
+    if (change === 'forget') await chrome.storage.local.set({ state, lastDraft: null })
+    else await chrome.storage.local.set({ state })
     lastRevision = s.revision
   } catch {
     // 暂停或停止落盘失败后，不允许下一次唤醒按旧时间表继续。
@@ -178,7 +179,7 @@ async function store(s: State, change?: 'job' | 'settings') {
     throw new Fault('任务', '本地状态未保存，请检查扩展存储并核对官网订单')
   }
   // 锁的状态已由存储事件通知面板。交易仍在执行，直到回执或核对时再更新徽标。
-  if (change !== 'job' || j?.phase === 'CONFIRMING') return
+  if (!change || change === 'settings' || j?.phase === 'CONFIRMING') return
   const text = busy(j)
     ? 'ON'
     : locked(j) || s.pendingOrder
@@ -557,6 +558,13 @@ async function review(s: State, j: Job, outcome: unknown) {
 
 type Message = Record<string, unknown>
 async function run(msg: Message, token: number, clicked?: Promise<chrome.tabs.Tab | undefined>) {
+  // 与清除命令按接收顺序执行。旧面板即使迟到，也不能把清除前的草稿写回。
+  if (msg.op === 'draft') {
+    const next = readDraft(msg.input)
+    check(next && msg.revision === lastRevision, '草稿未保存，请核对当前来源后重新编辑', '配置')
+    await chrome.storage.local.set({ lastDraft: next })
+    return
+  }
   const s = await load(),
     j = s.job,
     io = ports(s, token)
@@ -655,7 +663,7 @@ async function run(msg: Message, token: number, clicked?: Promise<chrome.tabs.Ta
         delete s.job
         delete s.catalogs
         s.logs = []
-        return await store(s, 'job')
+        return await store(s, 'forget')
       default:
         throw new Fault('任务', '不支持的操作')
     }
@@ -742,14 +750,16 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
     )
     return true
   }
-  if (sender.url !== chrome.runtime.getURL('panel.html')) return
+  if (
+    sender.url !== chrome.runtime.getURL('panel.html') ||
+    (sender.frameId ?? 0) !== 0 ||
+    (sender.documentLifecycle && sender.documentLifecycle !== 'active')
+  )
+    return
   if (m.channel === 'watch-email') {
-    if ((sender.frameId ?? 0) !== 0 || (sender.documentLifecycle && sender.documentLifecycle !== 'active'))
-      return
     // 邮件设置与回执独立处理。网络等待及服务端错误都不能进入业务队列。
-    void emailCommand(m).then(
-      (message) => reply({ ok: !message, message }),
-      () => reply({ ok: false, message: '邮箱操作未确认，请检查权限和本机存储' })
+    void emailCommand(m).then(reply, () =>
+      reply({ ok: false, dispatched: false, message: '邮箱操作未确认，请检查权限和本机存储' })
     )
     return true
   }
@@ -831,6 +841,11 @@ async function initialize() {
   const s = await load(),
     j = s.job
   const { active } = await chrome.storage.session.get('active')
+  // 浏览器重启和扩展更新后，旧标签与当前页不再等价。订单证据始终由 job 自身保留。
+  if (active !== true && s.bind) {
+    delete s.bind
+    if (!busy(j) && j?.phase !== 'CONFIRMING') await store(s)
+  }
   if (!(await recoverOrder(s)) && j && busy(j)) {
     if (active !== true || pauseOnRecovery) {
       j.phase = 'PAUSED'

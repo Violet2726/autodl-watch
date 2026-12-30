@@ -52,7 +52,11 @@ for (const size of [16, 32, 48, 128]) {
   assert.equal(data.readUInt32BE(20), size)
 }
 const readme = await readFile('README.md', 'utf8')
-assert.ok(readme.includes('src/icon.svg') && readme.includes('docs/preview.png'))
+assert.ok(
+  readme.includes('src/icon.svg') &&
+    readme.includes('docs/preview.png') &&
+    readme.includes('docs/preview-dark.png')
+)
 assert.ok(readme.includes('[MIT](LICENSE)'))
 assert.deepEqual(await readFile('dist/github.svg'), await readFile('src/github.svg'))
 const downloads = 'https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release'
@@ -113,9 +117,18 @@ for (const name of ['panel.html', 'audio.html']) {
       const asset = el.getAttribute('src') ?? el.getAttribute('href')
       assert.ok(required.includes(asset), name + ' 引用了包外或缺失资源 ' + asset)
     }
-    for (const el of nodes('[aria-describedby]')) {
-      for (const id of el.getAttribute('aria-describedby').split(/\s+/))
-        assert.ok(ids.includes(id), '缺少提示 ' + id)
+    for (const attr of ['aria-describedby', 'aria-controls', 'aria-labelledby'])
+      for (const el of nodes('[' + attr + ']')) {
+        for (const id of el.getAttribute(attr).split(/\s+/))
+          assert.ok(ids.includes(id), '无效的可访问性引用 ' + id)
+      }
+    if (name === 'panel.html') {
+      assert.equal(nodes('dialog').length, 5)
+      for (const card of nodes('dialog')) {
+        assert.ok(card.hasAttribute('aria-labelledby') && card.querySelector('button.close[aria-label]'))
+        assert.ok(!card.querySelector('dialog'))
+      }
+      assert.equal(nodes('script:not([src]),form,a[href],iframe,object,embed').length, 0)
     }
   } finally {
     window.close()
@@ -126,7 +139,7 @@ for (const name of names.filter((n) => n.endsWith('.js'))) {
   new Script(code)
   assert.doesNotMatch(
     code,
-    /127\.0\.0\.1|localhost|testtarget-|pricesRead|bench-armed|measure-armed|candidateTime|traceSend|showState|measureRows|lockTime|markContent|executeProbe|observeProbe|readBench|storageSpans|measureStorage|measureApi|comparePeer|collectMailStats|prepareMail|service_mock|template_mock/,
+    /127\.0\.0\.1|localhost|testtarget-|pricesRead|bench-armed|measure-armed|candidateTime|traceSend|showState|measureRows|lockTime|markContent|executeProbe|observeProbe|readBench|storageSpans|measureStorage|measureApi|comparePeer|collectMailStats|prepareMail|uiSnapshot|draftTimes|uiTimes|service_mock|template_mock/,
     '发行版不得含本地测试代码'
   )
   // 只扣除工作进程中经过核对的这一处完整调用。第二次 fetch、改址、改参数均失败。

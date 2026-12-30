@@ -1075,3 +1075,44 @@ test('整份账单同步替换后仍保留完整报价稳定期、规格及收�
     t.mock.timers.reset()
   }
 })
+
+test('按量计费的显示与原生选项冲突时不能核价，即使金额和库存仍匹配', (t) => {
+  for (const edit of ['unchecked', 'two', 'aria'] as const) {
+    const w = install()
+    t.after(() => w.close())
+    const label = document.querySelector<HTMLElement>('.create-wrap .card label[role=radio]')!
+    if (edit === 'unchecked') label.querySelector('input')!.checked = false
+    if (edit === 'two')
+      label.insertAdjacentHTML(
+        'afterend',
+        '<label role="radio" aria-checked="false"><input type="radio" checked>包月</label>'
+      )
+    if (edit === 'aria') document.querySelector('.filter-item label')!.setAttribute('aria-checked', 'false')
+    assert.throws(() => readClone('fixture'), /计费|选中|选项|状态/)
+  }
+})
+
+test('原生禁用分组中的主机控件不能参与自动选机', (t) => {
+  const w = install()
+  t.after(() => w.close())
+  const root = document.querySelector('.machine-table')!
+  const block = document.createElement('fieldset')
+  block.disabled = true
+  root.replaceWith(block)
+  block.append(root)
+  assert.equal(readClone('fixture').hosts[0].enabled, false)
+})
+
+test('数据盘详情浮层由多个按钮共用时不采信其容量', async (t) => {
+  const w = install(listMarkup, '/console/instance/list')
+  t.after(() => w.close())
+  const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
+  const other = button.cloneNode(true)
+  document.body.append(other)
+  const pop = document.querySelector<HTMLElement>('#el-popper-17')!
+  pop.hidden = false
+  await assert.rejects(
+    execute({ op: 'scan', diskFor: source.id }, new AbortController().signal),
+    /引用|归属|标识|唯一|共用/
+  )
+})

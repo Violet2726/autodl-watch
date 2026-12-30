@@ -8,33 +8,31 @@
   </head>
   <body>
     <header>
-      <img alt="" src="icon128.png" width="30" height="30" />
+      <img alt="" src="icon128.png" width="27" height="27" />
       <strong>AutoDL Watch</strong>
       <small id="version"></small>
-      <button id="emailButton" class="link" aria-label="邮箱提醒" title="邮箱提醒" aria-haspopup="dialog" aria-controls="emailDialog">
+      <button id="emailButton" class="icon" aria-label="邮箱提醒" title="邮箱提醒" aria-haspopup="dialog" aria-controls="emailDialog">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="m4 6 8 6 8-6"/></svg>
       </button>
-      <button id="repo" class="link" title="在后台新标签页打开 GitHub 仓库" aria-label="打开 GitHub 项目仓库">
-        <img src="github.svg" width="20" height="20" alt="" />
-      </button>
-      <button class="light" id="scan" title="刷新当前 AutoDL 网页，加载完成后自动读取" aria-labelledby="scanLabel">
-        <svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6" /></svg>
-        <span id="scanLabel">读取当前页</span>
+      <button id="help" class="icon" aria-label="使用与隐私" title="使用与隐私" aria-haspopup="dialog" aria-controls="about">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.2 9a2.85 2.85 0 0 1 5.6.75c0 2.1-2.8 2.15-2.8 4.25M12 17h.01"/></svg>
       </button>
     </header>
     <div id="connection">
       <i></i>
-      <span id="connected">等待连接</span>
-      <button id="focus" class="link" hidden>定位标签页 ↗</button>
-    </div>
-    <nav>
-      <button data-view="task" class="active">任务</button>
-      <button data-view="hosts">
-        主机
-        <small id="total">0</small>
+      <span id="connected">等待读取 AutoDL</span>
+      <button class="link" id="focus" hidden>定位标签页 ↗</button>
+      <button class="link" id="scan" title="刷新当前 AutoDL 网页，加载完成后自动读取" aria-labelledby="scanLabel">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6" /></svg>
+        <span id="scanLabel">读取当前页</span>
       </button>
+    </div>
+    <nav aria-label="查看内容">
+      <button data-view="task" class="active" aria-current="page">任务</button>
+      <button data-view="hosts">主机 <small id="total">0</small></button>
       <button data-view="logs">日志</button>
     </nav>
+    <button id="jumpTask" hidden></button>
     <aside id="notice" role="alert" hidden></aside>
     <main>
       <section id="task">
@@ -73,11 +71,11 @@
           <div class="desc" id="outcome" hidden></div>
           <p>按开机时平台价计费至关机。网页报价不锁价。</p>
           <div id="tracking" hidden>
-            <button class="link" id="listFocus">打开实例列表 ↗</button>
+            <button class="primary" id="listFocus">打开实例列表 ↗</button>
             <p id="reviewHint"></p>
             <button id="record" hidden>确认记录新 ID</button>
             <button id="confirmedFailure" hidden>官网已明确拒绝</button>
-            <button id="acknowledge" class="primary" hidden>我已确认抢到，结束任务</button>
+            <button id="acknowledge" hidden>已核实成功，仅记录结论</button>
           </div>
         </div>
         <div class="card" id="diagnosis" hidden>
@@ -86,7 +84,7 @@
         </div>
         <fieldset id="settings">
           <h2 id="draft" hidden>下次任务配置</h2>
-          <div class="card">
+          <div class="card source">
             <h2>
               源实例
               <output id="region"></output>
@@ -98,19 +96,20 @@
               </select>
             </label>
             <div id="identity"></div>
+            <button id="openList" class="link" hidden>打开实例列表 ↗</button>
             <label class="switch" id="copySwitch">
               同时复制数据盘
-              <input type="checkbox" id="copy" autocomplete="off" />
+              <input type="checkbox" id="copy" role="switch" autocomplete="off" />
             </label>
             <p id="diskHint" hidden></p>
           </div>
-          <div class="card">
+          <div class="card target" id="targetCard">
             <div class="row">
               <h2>目标主机</h2>
               <select id="presets" aria-label="切换方案">
                 <option value="">自定义方案</option>
               </select>
-              <button id="manage">保存与管理</button>
+              <button id="manage" aria-label="保存与管理方案" aria-haspopup="dialog" aria-controls="plans">管理</button>
             </div>
             <div class="gpuFields">
               <label>
@@ -125,68 +124,46 @@
               </label>
               <label>
                 卡数
-                <input aria-label="GPU 数量" id="count" type="number" min="1" max="64" inputmode="numeric" />
+                <input aria-label="GPU 数量" id="count" type="number" required min="1" max="64" inputmode="numeric" />
               </label>
             </div>
-            <p id="modelOrigin" hidden></p>
+            <div class="modelNote"><p id="modelOrigin" hidden></p><span id="draftNote" role="status"></span></div>
             <div id="available" aria-label="网页识别的 GPU 型号"></div>
-            <details id="filters">
-              <summary>
-                更多筛选
-                <span id="filterSummary"></span>
-              </summary>
-              <div class="cols">
-                <label>
-                  最低 CUDA 版本
-                  <input id="cuda" placeholder="不限" title="仅在镜像有要求时填写，包含所填版本" />
-                </label>
-                <label>
-                  最低驱动版本
-                  <input id="driver" placeholder="不限" />
-                </label>
-              </div>
-              <label>
-                可扩容至少 GB
-                <input id="minExpand" type="number" min="0" />
-              </label>
-              <label class="switch">
-                额外滚动加载一批主机
-                <input id="extraPage" type="checkbox" />
-              </label>
-              <p>只查已加载行，不自动扩容。网页 CUDA 表示驱动支持的版本，镜像兼容性需自行确认。</p>
-            </details>
           </div>
-          <details class="card" id="runSettings">
-            <summary>
-              运行设置
-              <span id="runSummary"></span>
-            </summary>
+          <div class="card shortcuts">
+            <button id="filterEntry" aria-controls="filters" aria-haspopup="dialog">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="18" r="2"/></svg>
+              高级筛选<span id="filterSummary">不限</span>
+            </button>
+            <button id="runEntry" aria-controls="runSettings" aria-haspopup="dialog">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8.5"/><path d="M12 8v5l3 1.5M10 2h4M18.5 6 20 4.5"/></svg>
+              运行设置<span id="runSummary"></span>
+            </button>
+          </div>
+          <dialog id="filters" aria-labelledby="filterHeading">
+            <h2 id="filterHeading">高级筛选<button class="close" aria-label="关闭筛选">×</button></h2>
             <div class="cols">
-              <label>
-                兜底刷新 · 秒
-                <input id="interval" type="number" min="0.1" step="0.1" max="86400" inputmode="decimal" />
-              </label>
-              <label>
-                最长时长 · 分钟
-                <input id="minutes" type="number" min="1" max="10080" />
-              </label>
+              <label>最低 CUDA<input id="cuda" pattern="[0-9]{1,4}(\.[0-9]{1,4}){0,3}" placeholder="不限" inputmode="text" /></label>
+              <label>最低驱动版本<input id="driver" pattern="[0-9]{1,4}(\.[0-9]{1,4}){0,3}" placeholder="不限" /></label>
             </div>
-            <label>
-              连续异常几次后暂停
-              <input id="failures" type="number" min="1" max="100" aria-describedby="failureHelp" />
-            </label>
-            <p id="failureHelp">
-              断网、加载超时、复核时掉卡或变价才计次。正常读到无卡会清零。登录失效、限流、验证码等立即暂停。
-            </p>
-            <div class="row">
-              <button id="saveRun">保存为默认设置</button>
-              <span id="savedRun" role="status"></span>
-              <button class="link" id="resetRun">恢复默认</button>
+            <label>至少可扩容（GB）<input id="minExpand" type="number" required min="0" max="1000000" inputmode="numeric" /></label>
+            <label class="switch">额外加载一批主机<input id="extraPage" type="checkbox" role="switch" /></label>
+            <p>只检查官网已加载的行，不自动扩容。CUDA 表示驱动支持的上限，镜像兼容性请自行核实。</p>
+            <div class="bad" id="filterError" role="status"></div>
+            <div class="row"><button id="resetFilters">清除筛选</button><button class="primary done">完成</button></div>
+          </dialog>
+          <dialog id="runSettings" aria-labelledby="runHeading">
+            <h2 id="runHeading">运行设置<button class="close" aria-label="关闭运行设置">×</button></h2>
+            <div class="cols">
+              <label>刷新间隔（秒）<input id="interval" type="number" required min="0.1" step="0.1" max="86400" inputmode="decimal" /></label>
+              <label>最长时长（分钟）<input id="minutes" type="number" required min="1" max="10080" inputmode="numeric" /></label>
             </div>
-            <p>
-              同一来源的有效草稿会自动保存到本机。监控许可与付费勾选不保存。上一轮读表完成后才开始计时。请先确认平台允许该频率。到时停止等卡，不会自动关机。
-            </p>
-          </details>
+            <label>连续异常几次后暂停<input id="failures" type="number" required min="1" max="100" inputmode="numeric" aria-describedby="failureHelp" /></label>
+            <p id="failureHelp">缺货不计异常。断网、加载超时或复核时掉卡会退避。登录失效、限流等情况直接暂停。</p>
+            <p>读表完成后开始计时。请先确认平台允许相应频率。到时停止等卡，不会自动关机。</p>
+            <div id="savedRun" role="status"></div>
+            <div class="row"><button id="resetRun" class="link">恢复默认</button><button id="saveRun">保存为默认</button><button class="primary done">完成</button></div>
+          </dialog>
         </fieldset>
         <section id="authorization" hidden aria-label="本次授权">
           <div id="waitChoice" role="radiogroup" aria-label="抢卡时无库存的处理方式">
@@ -208,21 +185,6 @@
             </span>
           </label>
         </section>
-        <details class="card">
-          <summary>使用限制与隐私</summary>
-          <p>
-            非官方扩展，默认本地运行。仅启用邮箱后，发信时会向 EmailJS 提交提醒所需信息。请先确认平台允许相关操作与频率。监控时保留实例列表和选机标签页。Edge
-            关闭、标签休眠或电脑睡眠时无法检查。停止任务不会撤销订单或停止官网计费。
-          </p>
-          <p>
-            按网页顺序选首台满足条件且有明确单卡报价的主机。单次抢卡最多尝试创建并开机 1
-            台。请先确认镜像兼容。未识别的弹窗请在官网处理，扩展不会重试提交。模拟和监控提醒不会付款。
-          </p>
-          <div class="row">
-            <button id="test">测试通知与声音</button>
-            <button id="forget">清除任务数据</button>
-          </div>
-        </details>
       </section>
       <section id="hosts" hidden>
         <div class="row">
@@ -270,14 +232,30 @@
         <button id="stop" disabled>停止</button>
       </div>
     </footer>
+    <dialog id="about" aria-labelledby="helpTitle">
+      <h2 id="helpTitle">使用与隐私<button class="close" aria-label="关闭使用说明">×</button></h2>
+      <h3>使用前</h3>
+      <p>在 AutoDL 打开容器实例列表或克隆页，选好已关机来源和所需 GPU。按网页顺序选首台能核价的匹配主机。建议先模拟检查。</p>
+      <p>请确认平台允许相应频率和操作。保持 Edge、实例列表和克隆页打开。电脑休眠或网页冻结时可能无法监测。</p>
+      <h3>付费与核对</h3>
+      <p>模拟和提醒不自动下单。单次抢卡最多尝试开机 1 台。点击创建就可能计费，停止任务不影响官网计费。提交结果不明时先核对订单，勿重复创建。</p>
+      <h3>本机数据</h3>
+      <p>非官方扩展。默认本地运行，保留最近一份有效草稿，不自动勾选授权。仅在启用邮箱后向 EmailJS 提交发信所需信息。本机存储不另行加密。</p>
+      <div id="helpNote" role="status"></div>
+      <button id="test">测试通知与声音</button>
+      <div class="row">
+        <button id="repo" class="link" title="在后台标签页打开 GitHub 项目仓库" aria-label="打开 GitHub 项目仓库"><img src="github.svg" width="18" height="18" alt="" />GitHub ↗</button>
+        <button id="forget" class="link danger">清除任务数据</button>
+      </div>
+    </dialog>
     <dialog id="emailDialog" aria-labelledby="emailHeading">
       <h2 id="emailHeading">
         邮箱提醒
         <span class="tag" id="emailBadge">未启用</span>
-        <button class="link" id="emailClose" aria-label="关闭邮箱设置">关闭</button>
+        <button class="close" id="emailClose" aria-label="关闭邮箱设置">×</button>
       </h2>
       <p>监控命中、订单待核对或持续任务异常暂停时提醒。模拟检查不发信。</p>
-      <p class="emailHelp">在 EmailJS 连接发件服务，模板收件人固定为本人。主题用 <code>{{title}}</code>，正文用 <code>{{message}}</code>。</p>
+      <p class="emailHelp">先在 EmailJS 连接发件邮箱，模板收件人固定为本人。主题用 <code>{{title}}</code>，正文用 <code>{{message}}</code>。</p>
       <div class="emailFields">
         <div class="emailField"><label for="emailService">Service ID</label><button class="link" id="emailServices" type="button">服务 ↗</button>
           <input id="emailService" aria-label="Service ID" autocomplete="off" spellcheck="false" placeholder="service_…" />
@@ -299,10 +277,10 @@
       </div>
       <p id="emailResult" role="status" aria-live="polite"></p>
     </dialog>
-    <dialog id="plans">
-      <h2>
+    <dialog id="plans" aria-labelledby="plansTitle">
+      <h2 id="plansTitle">
         管理方案
-        <button class="link" id="close">关闭</button>
+        <button class="close" id="close" aria-label="关闭管理方案">×</button>
       </h2>
       <label>
         方案名称
@@ -311,7 +289,7 @@
       <p id="planError" class="bad" role="alert" hidden></p>
       <div class="row">
         <button class="primary" id="commit">保存当前条件</button>
-        <button id="delete">删除所选</button>
+        <button id="delete" class="danger">删除所选</button>
       </div>
       <p>同名将询问是否更新。导出只包含方案条件，不含实例 ID、任务和日志。</p>
       <div class="row">

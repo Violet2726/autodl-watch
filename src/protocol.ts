@@ -1,11 +1,13 @@
 import {
   check,
+  defaults,
   continuous,
   locked,
   CREATE_PROMPT,
   instancePattern,
   issues,
   phases,
+  type Plan,
   type State,
   type Job,
   type Command,
@@ -411,6 +413,34 @@ export function startRequest(v: unknown): asserts v is Start & { tab: number; do
   } else check(a === undefined, '非付费任务不能携带创建授权', '权限')
 }
 
+export interface LastDraft {
+  account: string
+  sourceId: string
+  plan: Plan
+  spec?: string
+}
+// 草稿只能提供已校验的输入，不能携带授权、快照或订单。
+export function readDraft(value: unknown): LastDraft | undefined {
+  if (
+    !object(value) ||
+    !account(value.account) ||
+    !id(value.sourceId) ||
+    !Object.keys(value).every((k) => ['account', 'sourceId', 'plan', 'spec'].includes(k)) ||
+    (value.spec !== undefined && !nonempty(value.spec, 256))
+  )
+    return
+  try {
+    return {
+      account: String(value.account),
+      sourceId: String(value.sourceId),
+      plan: { ...defaults, ...validate(value.plan) },
+      ...(value.spec && { spec: value.spec })
+    }
+  } catch {
+    return
+  }
+}
+
 // 独立于任务和方案。只有启用或替换时才需传入公钥，回执不携带服务端原文。
 export const EMAIL_ORIGIN = 'https://api.emailjs.com/*'
 export const emailId = (v: unknown): v is string => typeof v === 'string' && /^[a-z0-9_-]{1,80}$/i.test(v)
@@ -421,33 +451,45 @@ export const emailResults = {
   revoked: '网站权限已撤销，请重新启用。',
   unknown: '尚未取得回执，请先检查邮箱，勿重复发送。',
   accepted: 'EmailJS 已受理，请到邮箱确认送达。',
-  invalid: '配置无效，请检查服务、模板及 Public Key 后重新启用。',
-  denied: '请求未获授权，请检查 EmailJS 账号和发件服务后重新启用。',
-  quota: '额度或套餐受限，请在 EmailJS 核实后重新启用。',
+  invalid: '服务未接受请求，请核对配置和模板收件人后重新启用。',
+  denied: '服务拒绝请求，请检查账号、服务授权和访问限制后重新启用。',
+  quota: '服务要求核对付费条件，请检查套餐或额度后重新启用。',
   limited: '发送过于频繁，本次已跳过。请稍后再试。',
-  rate: '服务已限流，请检查剩余额度，至少一分钟后再试。',
+  rate: '服务已限流，请检查额度，等待冷却后再试。',
   network: '网络异常，受理情况未知，未重试。',
   timeout: '请求超时，受理情况未知，未重试。',
   server: '邮件服务异常，未重试。',
   format: '无法确认服务回执，请先检查收件箱。'
 }
+export type EmailResult = keyof typeof emailResults
+export type EmailReply = {
+  ok: boolean
+  result?: EmailResult | 'cancelled'
+  dispatched?: boolean
+  message?: string
+  email?: EmailStatus
+}
 export interface EmailStatus {
   service: string
   template: string
   enabled: boolean
-  result: keyof typeof emailResults
+  result: EmailResult
+  stamp?: string
   at?: number
   next?: number
 }
 export function emailStatus(v: unknown): v is EmailStatus {
   return (
     object(v) &&
-    Object.keys(v).every((k) => ['enabled', 'service', 'template', 'result', 'at', 'next'].includes(k)) &&
+    Object.keys(v).every((k) =>
+      ['enabled', 'service', 'template', 'result', 'at', 'next', 'stamp'].includes(k)
+    ) &&
     emailId(v.service) &&
     emailId(v.template) &&
     typeof v.enabled === 'boolean' &&
     typeof v.result === 'string' &&
     Object.hasOwn(emailResults, v.result) &&
+    (v.stamp === undefined || nonempty(v.stamp, 64)) &&
     (v.next === undefined || int(v.next)) &&
     (v.at === undefined || int(v.at, 0, 8640000000000000))
   )

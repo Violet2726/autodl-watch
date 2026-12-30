@@ -21,7 +21,7 @@ test('仓库按钮仅在点击时打开固定地址，保持当前页面和草�
     await new Promise<void>((r) => setTimeout(r, 10))
     assert.equal(opened.length, 0)
     const field = w.document.querySelector<HTMLTextAreaElement>('#models')!
-    const link = w.document.querySelector<HTMLButtonElement>('header #repo')!
+    const link = w.document.querySelector<HTMLButtonElement>('#about #repo')!
     field.value = 'RTX 5090'
     assert.match(link.getAttribute('aria-label') ?? '', /GitHub/)
     assert.equal(link.querySelector('img')?.getAttribute('src'), 'github.svg')
@@ -30,7 +30,7 @@ test('仓库按钮仅在点击时打开固定地址，保持当前页面和草�
     assert.equal(opened.length, 1)
     assert.equal(opened[0].url, 'https://github.com/Violet2726/autodl-watch')
     assert.equal(opened[0].active, false)
-    assert.equal(link.textContent.trim(), '')
+    assert.match(link.textContent, /GitHub/)
     assert.equal(field.value, 'RTX 5090')
   } finally {
     w.close()
@@ -56,7 +56,8 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
       },
       runtime: {
         getManifest: () => manifest,
-        sendMessage: async (m: unknown) => {
+        sendMessage: async (m: { op: string }) => {
+          if (m.op === 'draft') return { ok: true }
           sent.push(m)
           return { ok: true }
         }
@@ -229,6 +230,7 @@ test('面板打开、页面加载、切换标签后自动读取，已有自选�
         getManifest: () => manifest,
         sendMessage: async (m: { op: string }) => {
           ops.push(m.op)
+          if (m.op === 'draft') return { ok: true }
           count++
           notify(
             { state: { newValue: { ...state, revision: count, bind: { at: count, tab: 2, page: clone } } } },
@@ -253,7 +255,7 @@ test('面板打开、页面加载、切换标签后自动读取，已有自选�
     updated(2, { status: 'complete' }, { active: true })
     await wait()
     assert.equal(field.value, clone.models[1])
-    assert.deepEqual(ops, ['autoScan', 'autoScan', 'autoScan'])
+    assert.deepEqual(ops, ['autoScan', 'draft', 'autoScan', 'autoScan'])
   } finally {
     w.close()
   }
@@ -604,6 +606,7 @@ test('保存方案时先验证名称，回执早于存储事件也能选中，�
       runtime: {
         getManifest: () => manifest,
         sendMessage: async (m: { op: string; input: State['presets'] }) => {
+          if (m.op === 'draft') return { ok: true }
           writes.push(m.op)
           state.presets = structuredClone(m.input)
           state.revision++
@@ -728,7 +731,7 @@ test('模拟和提醒结果折叠展示，下一次配置可直接编辑，切�
   node('count').dispatchEvent(new w.Event('input', { bubbles: true }))
   state.bind = { at: now + 1, tab: 1, page: { ...list, sources: [source, other] }, reviewFor: job.id }
   emit()
-  assert.equal(node('total').textContent, '1')
+  assert.equal(node('total').textContent, '历史 1')
   view('hosts')
   assert.ok(node('controls').hidden)
   assert.match(node('snapshot').textContent!, /上次任务.*aaaaaaaaaa-12345678/)
@@ -742,7 +745,7 @@ test('模拟和提醒结果折叠展示，下一次配置可直接编辑，切�
   state.bind = { at: now - 9000, tab: 3, page: { ...clone, sourceId: other.id, hosts: [] } }
   emit()
   assert.equal(node('total').textContent, '0')
-  assert.equal(node('models').value, plan.models[1])
+  assert.equal(node('models').value, clone.models.join(', '), '切换来源后沿用新克隆页实际型号')
   assert.match(node('rows').textContent!, /暂未显示主机行/)
   state.bind = { at: now, tab: 3, page: { ...clone, sourceId: other.id, hosts: [], loading: true } }
   emit()
@@ -1005,7 +1008,8 @@ test('面板隐藏时连续监控只接收最新状态，恢复可见时更新�
 const nextFrame = () => new Promise<void>((resolve) => setImmediate(resolve))
 async function localPanel(
   data: Record<string, unknown>,
-  page: State['bind'] = { tab: 1, at: 10000, page: list }
+  page: State['bind'] = { tab: 1, at: 10000, page: list },
+  race?: (change: (patch: object, area: string) => void, state: State) => void
 ) {
   const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), { runScripts: 'outside-only' }).window
   let state: State = { revision: 4, presets: [], logs: [], bind: page }
@@ -1029,16 +1033,11 @@ async function localPanel(
           get: async (keys: string[] | string) => {
             const list = typeof keys === 'string' ? [keys] : Array.from(keys)
             assert.ok(!list.includes('emailKey'))
-            return structuredClone(Object.fromEntries(list.map((k) => [k, k === 'state' ? state : data[k]])))
-          },
-          set: async (patch: Record<string, unknown>) => {
-            if (settings.fail) throw Error()
-            assert.deepEqual(Object.keys(patch), ['lastDraft'])
-            writes.push(patch)
-            Object.assign(data, structuredClone(patch))
-          },
-          remove: async (key: string) => {
-            delete data[key]
+            const initial = structuredClone(
+              Object.fromEntries(list.map((k) => [k, k === 'state' ? state : data[k]]))
+            )
+            race?.(change, state)
+            return initial
           }
         },
         onChanged: { addListener: (f: typeof change) => (change = f), removeListener() {} }
@@ -1051,7 +1050,15 @@ async function localPanel(
           key?: string
           service?: string
           template?: string
+          input?: unknown
         }) => {
+          if (m.op === 'draft') {
+            if (settings.fail) throw Error()
+            writes.push(m.input)
+            data.lastDraft = structuredClone(m.input)
+            change({ lastDraft: { newValue: data.lastDraft } }, 'local')
+            return { ok: true }
+          }
           requests.push(m)
           if (m.channel === 'watch-email') {
             if (m.op === 'enable')
@@ -1084,6 +1091,7 @@ async function localPanel(
     w,
     node,
     enter,
+    emit: change,
     settings,
     writes,
     requests,
@@ -1225,4 +1233,167 @@ test('顶部邮箱弹窗独立，权限拒绝不发送，保存关闭重开和�
   reopened.node('emailClear').click()
   await nextFrame()
   assert.equal(data.email, undefined)
+})
+
+test('首次存储读取前出现业务更新仍恢复来源草稿，保留更新的业务状态', async (t) => {
+  const other = { ...source, id: 'cccccccccc-12345678' }
+  const saved = { account: list.account, sourceId: source.id, plan: { ...plan, count: 6, copy: false } }
+  const ui = await localPanel({ lastDraft: saved }, undefined, (emit, initial) => {
+    emit(
+      {
+        state: {
+          newValue: {
+            ...initial,
+            revision: 5,
+            bind: { ...initial.bind, page: { ...list, sources: [other, source] } }
+          }
+        }
+      },
+      'local'
+    )
+  })
+  t.after(() => ui.w.close())
+  assert.equal(ui.w.document.querySelectorAll('#source option').length, 3)
+  assert.equal(ui.node('source').value, source.id)
+  assert.equal(ui.node('count').value, '6')
+  assert.equal(ui.node('copy').checked, false)
+  assert.equal(ui.writes.length, 0)
+})
+test('关闭侧栏再打开时，原来源缺失不能自动改选另一个已关机实例', async (t) => {
+  const saved = { account: list.account, sourceId: source.id, plan: { ...plan, count: 6, copy: false } }
+  const ui = await localPanel(
+    { lastDraft: saved },
+    { tab: 1, at: 1234, page: { ...list, sources: [{ ...source, id: 'cccccccccc-12345678' }] } }
+  )
+  t.after(() => ui.w.close())
+  assert.equal(ui.node('source').value, '')
+  assert.ok(ui.node('start').disabled)
+  assert.match(ui.node('blocked').textContent!, /来源/)
+})
+
+test('草稿仅在有效编辑完成时提交，字段顺序、同值重复、半截输入和清除不会重复落盘', async (t) => {
+  const data: Record<string, unknown> = {}
+  const p = await localPanel(data)
+  t.after(() => p.w.close())
+  for (const v of ['1', '12', '12.', '12.8']) p.enter('cuda', v, false)
+  assert.equal(p.writes.length, 0)
+  p.enter('cuda', '12.8')
+  assert.equal(p.writes.length, 1)
+  const saved = structuredClone(data.lastDraft as { plan: typeof plan })
+  p.emit(
+    { lastDraft: { newValue: { ...saved, plan: Object.fromEntries(Object.entries(saved.plan).reverse()) } } },
+    'local'
+  )
+  p.enter('cuda', '12.8')
+  p.enter('cuda', '12.')
+  assert.equal(p.writes.length, 1)
+  p.enter('minutes', '88', false)
+  p.emit(
+    { lastDraft: { newValue: null }, state: { newValue: { revision: 5, logs: [], presets: [] } } },
+    'local'
+  )
+  p.w.dispatchEvent(new p.w.Event('pagehide'))
+  assert.equal(p.writes.length, 1)
+  assert.equal(p.node('source').value, '')
+  assert.equal(p.node('minutes').value, '120')
+})
+
+test('未完成的编辑不能跨账号、来源或同 ID 规格变化，其他面板编辑不覆盖当前表单', async (t) => {
+  const p = await localPanel({})
+  t.after(() => p.w.close())
+  p.enter('driver', '551')
+  p.enter('count', '5', false)
+  p.emit(
+    {
+      lastDraft: {
+        newValue: { account: list.account, sourceId: source.id, plan: { ...plan, count: 4, driver: '500' } }
+      }
+    },
+    'local'
+  )
+  assert.equal(p.node('count').value, '5')
+  p.bind({ ...list, account: 'a'.repeat(64) })
+  assert.equal(p.node('source').value, '')
+  assert.equal(p.node('driver').value, '')
+  p.enter('source', source.id)
+  p.enter('driver', '552')
+  p.node('copy').click()
+  p.bind({ ...list, account: 'a'.repeat(64), sources: [{ ...source, gpu: 'Other GPU' }] })
+  assert.equal(p.node('source').value, '')
+  assert.ok(p.node('start').disabled)
+  p.enter('source', source.id)
+  assert.equal(p.node('driver').value, '')
+  assert.equal(p.node('models').value, 'Other GPU')
+  assert.ok(p.node('copy').checked)
+})
+
+test('首读期间草稿清除和多次业务事件按键处理，不让过期修订覆盖较新来源', async (t) => {
+  const data = {
+    lastDraft: { account: list.account, sourceId: source.id, plan: { ...plan, count: 7, copy: false } }
+  }
+  const ui = await localPanel(data, undefined, (changed, initial) => {
+    changed(
+      {
+        state: {
+          newValue: { ...initial, revision: 6, settings: { ...{ minutes: 25, interval: 3, failures: 4 } } }
+        },
+        lastDraft: { newValue: null }
+      },
+      'local'
+    )
+    changed({ state: { newValue: { ...initial, revision: 5 } } }, 'local')
+  })
+  t.after(() => ui.w.close())
+  assert.equal(ui.node('count').value, String(source.count))
+  assert.equal(ui.node('minutes').value, '25')
+  assert.ok(ui.node('copy').checked)
+})
+
+test('多面板换钥时保护正在编辑的邮箱输入，重新打开前不能盲目覆盖新设置', async (t) => {
+  const data = {
+    email: {
+      enabled: true,
+      result: 'ready',
+      service: 'service_mock',
+      template: 'template_mock',
+      stamp: 'before'
+    }
+  }
+  const p = await localPanel(data)
+  t.after(() => p.w.close())
+  p.node('emailButton').click()
+  p.enter('emailService', 'pending_edit')
+  p.emit({ email: { newValue: { ...data.email, service: 'replacement', stamp: 'after' } } }, 'local')
+  assert.equal(p.node('emailService').value, 'pending_edit')
+  assert.match(p.node('emailResult').textContent!, /其他侧栏/)
+  assert.ok(p.node('emailSave').disabled && p.node('emailTest').disabled && p.node('emailClear').disabled)
+  p.node('emailClose').click()
+  p.node('emailButton').click()
+  assert.equal(p.node('emailService').value, 'replacement')
+  assert.ok(!p.node('emailTest').disabled)
+})
+
+test('从文件存储返回有效列表时，自动消除旧读页提示，保留无关错误', async (t) => {
+  const p = await localPanel({})
+  t.after(() => p.w.close())
+  const failed = '请切换至已加载的实例列表或克隆选机页'
+  const { w, node, bind, emit } = p
+  const dismount = () => emit({ state: { newValue: { revision: 4, logs: [], presets: [] } } }, 'local')
+  dismount()
+  Object.assign((w as unknown as { chrome: typeof chrome }).chrome.runtime, {
+    sendMessage: async () => ({ ok: false, message: failed })
+  })
+  node('scan').click()
+  await nextFrame()
+  assert.equal(node('notice').textContent, failed)
+  assert.ok(!node('notice').hidden)
+  bind(list)
+  assert.ok(node('connected').textContent?.includes('实例列表'))
+  assert.equal(node('notice').textContent, '')
+  assert.equal(node('notice').hidden, true)
+  node('repo').click()
+  await nextFrame()
+  assert.match(node('notice').textContent!, /仓库未打开/)
+  bind({ ...clone, documentKey: 'fresh' })
+  assert.match(node('notice').textContent!, /仓库未打开/)
 })

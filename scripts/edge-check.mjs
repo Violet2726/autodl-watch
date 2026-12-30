@@ -714,7 +714,10 @@ function serve(u, res, req) {
     let rows = refresh && listLoads === 2 ? listMarkup.replace('测试来源', '刷新后') : listMarkup
     if (order && events.some((e) => e.key === 'continue')) {
       const row = listMarkup.match(/<tbody>([\s\S]+)<\/tbody>/)[1]
+      // 列表中的新实例不能复用来源行的详情与菜单标识。
       const added = row
+        .replace('el-popper-17', 'el-popper-18')
+        .replace('dropdown-menu-1', 'dropdown-menu-2')
         .replace(source.id, target)
         .replace(source.gpu, orderPlan.models[0])
         .replace(source.machine, 'Z2机')

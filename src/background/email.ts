@@ -1,5 +1,14 @@
 import { continuous, type Job } from '../domain'
-import { EMAIL_ORIGIN, emailId, emailResults, emailStatus, publicKey, type EmailStatus } from '../protocol'
+import {
+  EMAIL_ORIGIN,
+  emailId,
+  emailResults,
+  emailStatus,
+  publicKey,
+  object,
+  type EmailReply,
+  type EmailStatus
+} from '../protocol'
 import type { TaskNotice } from '../workflow'
 
 const permission = { origins: [EMAIL_ORIGIN] }
@@ -12,9 +21,47 @@ const messages = {
   test: ['扩展邮箱测试', '这是 AutoDL Watch 扩展发出的测试邮件。未启动监控，未提交订单，也未修改任何实例。']
 }
 type Event = keyof typeof messages
-type Outcome = { result: EmailStatus['result']; stop?: true; next?: number }
+type Outcome = { result: EmailStatus['result']; stop?: true; delay?: number }
+const gap = 1100
+// 同一工作进程按单调时钟约束实际派发。持久记录仅包含冷却截止和长度。
+const now = () => performance.timeOrigin + performance.now()
+let gate = { until: 0, delay: gap }
+function reserve(delay: number) {
+  const until = Math.ceil(now() + delay)
+  if (until > gate.until) gate = { until, delay }
+}
+function restore(limit: unknown) {
+  if (gate.until || limit === undefined) return
+  // 请求进行中断开，无法知道派发时间。新工作进程先保留完整间隔。
+  if (limit === 0) {
+    gate = { until: performance.timeOrigin + gap, delay: gap }
+    return
+  }
+  if (
+    !object(limit) ||
+    !Number.isSafeInteger(limit.until) ||
+    !Number.isSafeInteger(limit.delay) ||
+    Number(limit.delay) < gap ||
+    Number(limit.until) < 0 ||
+    Number(limit.delay) > 8640000000000000
+  ) {
+    // 故障只影响邮箱。损坏的冷却记录按保守等待处理，避免配置永久不可用。
+    reserve(60000)
+    return
+  }
+  const delay = Number(limit.delay)
+  gate = { until: Math.ceil(Math.min(Number(limit.until), now() + delay)), delay }
+}
+function save(email: EmailStatus, key?: string) {
+  // 更换配置会中断旧请求。用同一次写入将占位替换为已知的实际期限。
+  return chrome.storage.local.set({
+    email,
+    ...(key && { emailKey: key }),
+    ...(gate.until && { emailLimit: gate })
+  })
+}
 
-// 只串行处理邮箱设置和回执，不在业务队列中，也不在这里等待网络。
+// 只串行处理配置、派发和回执，网络与短暂的订单等待均在序列之外。
 let edits = Promise.resolve()
 function edit<T>(fn: () => Promise<T>) {
   const pending = edits.then(fn)
@@ -33,26 +80,43 @@ function cancel() {
   active.clear()
   last = undefined
 }
-
-async function read() {
-  const { email } = await chrome.storage.local.get('email')
-  if (email === undefined) return
-  if (!emailStatus(email)) throw Error()
-  return email
+const failure = (message: string): EmailReply => ({ ok: false, message })
+const cancelled = (dispatched: boolean): EmailReply => ({
+  ok: false,
+  result: 'cancelled',
+  dispatched,
+  message: dispatched ? '设置已改变，已停止等待。此前请求可能已被接收。' : '邮箱设置已改变，未发送。'
+})
+function receipt(result: EmailStatus['result'], dispatched: boolean): EmailReply {
+  return { ok: result === 'accepted', result, dispatched, message: emailResults[result] }
 }
-async function disable(result: EmailStatus['result'], revoke = true) {
+async function read() {
+  const { email, emailLimit } = await chrome.storage.local.get(['email', 'emailLimit'])
+  if (email !== undefined && !emailStatus(email)) throw Error()
+  restore(
+    emailLimit ??
+      (email?.next
+        ? { until: email.next, delay: Math.max(gap, email.next - (email.at ?? email.next)) }
+        : undefined)
+  )
+  return email as EmailStatus | undefined
+}
+async function disable(result: EmailStatus['result'], revoke = true, current?: EmailStatus) {
   cancel()
   try {
-    const current = await read()
-    if (current?.enabled)
-      await chrome.storage.local.set({ email: { ...current, enabled: false, result, at: Date.now() } })
+    current ??= await read()
+    let email = current
+    if (current?.enabled) {
+      email = { ...current, enabled: false, result, at: Date.now(), stamp: crypto.randomUUID() }
+      await save(email)
+    }
+    return email
   } finally {
     if (revoke) await chrome.permissions.remove(permission)
   }
 }
 export function permissionRemoved(change: chrome.permissions.Permissions) {
   if (!change.origins?.includes(EMAIL_ORIGIN)) return
-  cancel()
   void edit(async () => {
     if (!(await chrome.permissions.contains(permission))) await disable('revoked', false)
   }).catch(() => {})
@@ -109,8 +173,8 @@ async function deliver(
     void response.body?.cancel().catch(() => {})
     if (code === 429) {
       const header = response.headers.get('retry-after') ?? ''
-      const at = /^\d{1,8}$/.test(header) ? Date.now() + Number(header) * 1000 : Date.parse(header)
-      return { result: 'rate', next: Math.max(Date.now() + 60000, at || 0) }
+      const delay = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now()
+      return { result: 'rate', delay: Math.min(8640000000000000, Math.max(60000, delay || 0)) }
     }
     if (code === 401 || code === 403 || code === 412) return { stop: true, result: 'denied' }
     if (code === 402) return { stop: true, result: 'quota' }
@@ -123,95 +187,132 @@ async function deliver(
   }
 }
 
-async function finish(request: AbortController, outcome: Outcome) {
-  // 旧配置的回执失效。普通结果只更新最近一次，同一配置的停用或限流全局生效。
-  if (!active.delete(request) || (last !== request && !outcome.stop && !outcome.next)) return
+async function finish(request: AbortController, outcome: Outcome): Promise<EmailReply> {
+  if (!active.delete(request)) return cancelled(true)
+  const reply = receipt(outcome.result, true)
+  if (last !== request && !outcome.stop && !outcome.delay) return reply
   if (last === request) last = undefined
-  if (outcome.stop) return disable(outcome.result)
-  const email = await read()
-  if (!email?.enabled) return
-  await chrome.storage.local.set({
-    email: {
-      ...email,
-      result: outcome.result,
-      at: Date.now(),
-      next: Math.max(email.next ?? 0, outcome.next ?? 0)
-    }
-  })
+  if (outcome.stop) {
+    await disable(outcome.result)
+    return reply
+  }
+  const current = await read()
+  if (!current?.enabled) return cancelled(true)
+  // 稍早的 429 同样作用于本配置，之后的普通回执不能解除冷却。
+  if (gate.delay > gap && gate.until > now() && !outcome.delay) return reply
+  const email = { ...current, result: outcome.result, at: Date.now() }
+  await save(email)
+  return reply
 }
 
-async function start(event: Event, details: string, version: number) {
-  if (version !== generation) return '邮箱配置已改变，未发送'
+async function start(
+  event: Event,
+  details: string,
+  version: number,
+  expected: string | undefined,
+  canWait: boolean
+): Promise<EmailReply | { done: Promise<EmailReply> } | { wait: number }> {
+  if (version !== generation) return cancelled(false)
   const email = await read()
-  if (!email?.enabled) return '请先保存并启用邮箱提醒'
-  const now = Date.now()
-  if ((email.next ?? 0) > now) {
-    if (email.result === 'rate') return emailResults.rate
-    if (email.result !== 'limited')
-      await chrome.storage.local.set({ email: { ...email, result: 'limited', at: now } })
-    return emailResults.limited
+  if (!email?.enabled) return failure('请先保存并启用邮箱提醒')
+  if (event === 'test' && email.stamp !== expected) return cancelled(false)
+  const remaining = Math.ceil(gate.until - now())
+  if (remaining > 0) {
+    if (gate.delay > gap) return receipt('rate', false)
+    if (canWait && remaining <= gap + 1) return { wait: remaining }
+    return receipt('limited', false)
   }
   const { emailKey } = await chrome.storage.local.get('emailKey')
   if (!publicKey(emailKey)) {
-    await disable('invalid')
-    return emailResults.invalid
+    await disable('invalid', true, email)
+    return receipt('invalid', false)
   }
-  if (version !== generation) return '邮箱配置已改变，未发送'
-  // 先记录限频时间。后台回收后不会重发一笔结果不明的请求。
-  await chrome.storage.local.set({ email: { ...email, result: 'unknown', at: now, next: now + 1100 } })
+  if (version !== generation) return cancelled(false)
+  if (gate.until > now()) return receipt('rate', false)
+  await chrome.storage.local.set({ email: { ...email, result: 'unknown', at: Date.now() }, emailLimit: 0 })
   if (!(await chrome.permissions.contains(permission))) {
-    await disable('revoked', false)
-    return emailResults.revoked
+    await disable('revoked', false, email)
+    return receipt('revoked', false)
   }
-  if (version !== generation) return '邮箱配置已改变，未发送'
+  if (version !== generation) return cancelled(false)
+  if (gate.until > now()) return receipt('rate', false)
   const request = new AbortController()
-  last = request
   active.add(request)
-  const done = deliver(email, emailKey, event, details, request).then((result) =>
-    edit(() => finish(request, result))
-  )
+  last = request
+  // deliver 同步调用 fetch 后才第一次让出执行权。预检和持久化再慢也不消耗间隔。
+  const network = deliver(email, emailKey, event, details, request)
+  reserve(gap)
+  const done = network.then((result) => {
+    if (active.has(request)) {
+      if (result.delay) reserve(result.delay)
+      if (result.stop) generation++
+    }
+    return edit(() => finish(request, result)).catch(() => ({
+      ...receipt(result.result, true),
+      message: emailResults[result.result] + ' 本机回执未能保存。'
+    }))
+  })
   return { done }
 }
-async function sendEmail(event: Event, details = ''): Promise<string | undefined> {
+
+async function sendEmail(event: Event, details = '', expected?: string): Promise<EmailReply> {
   const version = generation
-  const started = await edit(() => start(event, details, version))
-  if (typeof started === 'string') return started
-  await started.done
+  const run = (wait: boolean) => edit(() => start(event, details, version, expected, wait))
+  let attempt = await run(event === 'submitted' || event === 'uncertain')
+  if ('wait' in attempt) {
+    // 只给尚未派发的订单提醒让出一次本地间隔，不重试网络或服务限流。
+    const { wait } = attempt
+    await new Promise((resolve) => setTimeout(resolve, wait))
+    attempt = await run(false)
+  }
+  if ('done' in attempt) return attempt.done
+  if ('wait' in attempt) return receipt('limited', false)
+  return attempt
 }
 
-export async function emailCommand(m: Record<string, unknown>): Promise<string | undefined> {
-  const { op, service, template, key } = m
+export async function emailCommand(m: Record<string, unknown>): Promise<EmailReply> {
+  const { op, service, template, key, stamp } = m
   if (
+    (stamp !== undefined && typeof stamp !== 'string') ||
     !Object.keys(m).every(
-      (k) => k === 'channel' || k === 'op' || (op === 'enable' && ['service', 'template', 'key'].includes(k))
+      (k) =>
+        ['channel', 'op', 'stamp'].includes(k) ||
+        (op === 'enable' && ['service', 'template', 'key'].includes(k))
     )
   )
-    return '邮箱设置参数无效'
-  if (op === 'test') return sendEmail('test')
-  if (op === 'disable' || op === 'clear' || (op === 'enable' && publicKey(key))) cancel()
+    return failure('邮箱设置参数无效')
+  if (op === 'test') return sendEmail('test', '', stamp)
   return edit(async () => {
-    if (op === 'disable') {
-      await disable('off')
-      return
-    }
     if (op === 'clear') {
+      const { email } = await chrome.storage.local.get('email')
+      if (emailStatus(email) && email.stamp !== stamp) return cancelled(false)
       try {
         await chrome.storage.local.remove(['email', 'emailKey'])
       } finally {
+        cancel()
         await chrome.permissions.remove(permission)
       }
-      return
+      return { ok: true }
     }
-    if (op !== 'enable' || !emailId(service) || !emailId(template) || (key !== undefined && !publicKey(key)))
-      return '请核对服务 ID、模板 ID 和 Public Key'
-    await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
-    if (!(await chrome.permissions.contains(permission))) return '请允许访问 EmailJS'
     const saved = await read()
+    if (saved?.stamp !== stamp) return cancelled(false)
+    if (op === 'disable') return { ok: true, email: await disable('off', true, saved) }
+    if (op !== 'enable' || !emailId(service) || !emailId(template) || (key !== undefined && !publicKey(key)))
+      return failure('请核对服务 ID、模板 ID 和 Public Key')
+    await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
     if (!key && (!saved || !publicKey((await chrome.storage.local.get('emailKey')).emailKey)))
-      return '请填写 Public Key'
+      return failure('请填写 Public Key')
+    if (!(await chrome.permissions.contains(permission))) return failure('请允许访问 EmailJS')
+    const email: EmailStatus = {
+      enabled: true,
+      service,
+      template,
+      result: 'ready',
+      stamp: crypto.randomUUID()
+    }
+    await save(email, key)
     cancel()
-    const email: EmailStatus = { enabled: true, service, template, result: 'ready', next: saved?.next }
-    await chrome.storage.local.set({ email, ...(key && { emailKey: key }) })
+    return { ok: true, email }
   })
 }
 
