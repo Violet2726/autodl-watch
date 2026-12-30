@@ -25,6 +25,7 @@ import { assertAuthorized, checkGrant, scope } from './authorization'
 
 type Trigger = 'start' | 'alarm' | 'resume' | 'change' | 'page'
 
+export type TaskNotice = 'stock' | 'submitted' | 'uncertain' | 'pause'
 export interface Ports {
   now(): number
   save(job: Job, level?: '信息' | '警告' | '错误', kind?: Issue): Promise<void>
@@ -32,7 +33,7 @@ export interface Ports {
   openList(active?: boolean): Promise<number>
   reload(tab: number, list?: boolean): Promise<void>
   waitTab(tab: number, kind: 'list' | 'clone'): Promise<void>
-  notify(title: string, message: string): Promise<void>
+  notify(title: string, message: string, event?: TaskNotice): Promise<void>
   listSleeping(tab: number): Promise<boolean>
   activeClone(tab: number): Promise<boolean>
   readJob(verify: (saved: Job) => boolean): Promise<Job | undefined>
@@ -127,8 +128,8 @@ export class Workflow {
     }
   }
   // 通知通道独立于业务回执。即使音频、通知或附属日志失败，任务也不应重新执行。
-  private notify(title: string, message: string) {
-    return this.io.notify(title, message).catch(() => {})
+  private notify(event: TaskNotice, title: string, message: string) {
+    return this.io.notify(title, message, event).catch(() => {})
   }
   private async phase(j: Job, p: Phase, s: string) {
     this.alive()
@@ -325,6 +326,8 @@ export class Workflow {
       j.phase = dispatch >= j.until ? 'STOPPED' : 'PAUSED'
       j.reason = io.cancelled() ? '已在发送创建前取消，未下单' : '时限或报价已失效，未发送创建，请重新核对'
       await io.save(j, '警告')
+      if (j.phase === 'PAUSED' && !io.cancelled() && continuous(j))
+        await this.notify('pause', '选机任务暂停', j.reason)
       return
     }
     this.alive(j)
@@ -360,6 +363,7 @@ export class Workflow {
     j.reason = '已点击创建和继续，尚未确认平台受理。请核对官网订单和新实例'
     await io.save(j)
     await this.notify(
+      'submitted',
       '请核对新实例',
       h.id + ' · ' + h.gpu + ' × ' + j.plan.count + '，请查看官网受理结果和新 ID'
     )
@@ -643,6 +647,7 @@ export class Workflow {
       )
       if (continuous(j))
         await this.notify(
+          'stock',
           '发现符合条件的主机',
           current.id +
             ' · ' +
@@ -660,7 +665,7 @@ export class Workflow {
         j.lastError = error instanceof Fault ? error.message : '未取得明确回执'
         j.reason = j.lastError + '。已锁定，请核对官网，勿重复下单'
         await io.save(j, '警告', error instanceof Fault ? error.kind : '任务')
-        await this.notify('请核实创建结果', j.reason)
+        await this.notify('uncertain', '请核实创建结果', j.reason)
         return
       }
       if (io.cancelled()) return
@@ -677,7 +682,7 @@ export class Workflow {
         j.reason = '更多菜单未打开。请在新标签页手动进入同一源实例的克隆选机页，再点继续任务'
       }
       await io.save(j, '错误', e.kind)
-      if (j.phase !== 'BACKOFF') await this.notify('选机任务暂停', j.reason)
+      if (j.phase !== 'BACKOFF') await this.notify('pause', '选机任务暂停', j.reason)
     }
   }
 }

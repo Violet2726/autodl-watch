@@ -2,15 +2,15 @@
 
 **在 Edge 侧栏给已关机的 AutoDL 实例找同区空闲 GPU。** 可以先模拟核价，也可以等到有卡时再提醒。仅在本人授权后，才会尝试付费克隆。
 
-**[下载 Edge 扩展](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-edge.zip)**　[下载源码](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-source.zip)　[使用指南](docs/user-guide.md)　[测试报告](docs/test-report.md)
+**[下载 main 分支扩展](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-edge.zip)**　[下载 main 分支源码](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-source.zip)　[使用指南](docs/user-guide.md)　[测试报告](docs/test-report.md)
 
-v1.4.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
+v1.5.1 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 
 点击「读取当前页」，扩展会刷新当前实例列表或克隆选机页，等加载完成后自动读取。打开侧栏和切换标签时只同步已显示的数据。
 
 **模拟和提醒会在来源核实后再确认目标仍可选。** 期间掉卡、已经改选或出现额外费用时不会报告命中。订单结果不明时，只能核对，禁止自动重提。
 
-上方下载链接指向仓库 `main`。完整仓库的 `release/` 存放发行包，`dist/` 可直接加载。仅下载源码 ZIP 时需先构建。
+上方链接指向仓库 `main`，可能与本地测试版不同。请核对侧栏或扩展管理页中的版本号。完整仓库的 `release/` 存放发行包，`dist/` 可直接加载。仅下载源码 ZIP 时需先构建。
 
 ## 适合谁
 
@@ -24,7 +24,9 @@ v1.4.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 4. 选择已关机的源实例，核对完整 ID。默认克隆系统盘和数据盘，只需要系统盘时取消「同时复制数据盘」。选好 GPU 型号与卡数，点「开始模拟（仅一轮）」。
 5. 打开「主机」查看逐行匹配结果。若已经在克隆页，侧栏会自动读取，来源、地区和磁盘复制选项随网页确定。
 
-<img src="docs/preview.png" width="760" alt="AutoDL Watch 侧栏。左侧为任务设置，右侧显示主机库存、报价和待核实条件。">
+同一浏览器配置中，侧栏自动记住最后一个来源的有效选机草稿。重开时核对账号、源 ID 和地区，恢复型号、卡数、筛选和运行参数。监控与付费授权仍需本人确认，重启不会自动创建。
+
+<img src="docs/preview.png" width="760" alt="AutoDL Watch 任务侧栏和顶部信封打开的独立邮箱设置弹窗。">
 
 *使用隔离 Edge 渲染本版侧栏，实例、库存和报价均为本机测试数据。*
 
@@ -41,6 +43,18 @@ v1.4.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 > [!IMPORTANT]
 > 请先核实 [AutoDL 服务协议](https://www.autodl.com/docs/agreements/) 及操作许可，确认平台允许监测、所选频率或自动下单后再启用相应操作。扩展不提供平台授权，也不能保证有卡。持续等卡需保留 Edge、实例列表和克隆页。若浏览器已卸载完整后台清单，每个任务最多在原窗口补开一个后台列表进行复核。电脑休眠或浏览器关闭时无法监测。
 
+## 可选邮箱提醒
+
+点击侧栏顶部的**信封**。此设置默认关闭，对本机当前扩展安装的所有任务生效，桌面通知和声音仍可独立使用。
+
+1. 在 [EmailJS](https://dashboard.emailjs.com/admin) 连接你自己的发件邮箱，创建一个[专用模板](https://dashboard.emailjs.com/admin/templates)。收件人固定填本人地址，主题用 `AutoDL Watch · {{title}}`，正文用 `{{message}}`。
+2. 在弹窗填写 **Service ID、Template ID 和 [Public Key](https://dashboard.emailjs.com/admin/account)**。扩展不需要邮箱地址、密码、SMTP 授权码或私钥。
+3. 点击「保存并启用」，按需允许访问 EmailJS。配置保存在浏览器本机，重启无需重填。点「测试邮件」会使用本人的发信额度，请核对收件箱。
+
+监控命中、订单待核对和持续任务异常暂停会尝试发信。模拟、缺货、临时退避及手动暂停或停止不发信。无法用邮件判断实例是否可用或迁移是否完成。
+
+[免费计划](https://www.emailjs.com/pricing/)目前提供每月 200 次请求。使用个人发件服务时还须遵守其自身限制。项目无需自建服务器、共享账号或新增运行依赖。[详细配置和隐私](docs/user-guide.md#邮箱提醒)
+
 ## 费用和订单
 
 > [!WARNING]
@@ -54,7 +68,7 @@ v1.4.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 
 ## 隐私和反馈
 
-扩展只在 `https://www.autodl.com/*` 读页面和操作控件，复用浏览器登录状态，不读取密码或登录 Cookie，不调用 AutoDL 业务 API。任务、设置和日志留在本机，无遥测或额外后台服务。[权限与本地数据](docs/user-guide.md#隐私)
+扩展只在 `https://www.autodl.com/*` 读页面和操作控件，复用浏览器登录状态，不读取密码或登录 Cookie，不调用 AutoDL 业务 API。默认本地运行，无遥测。仅在主动启用邮箱后，发信时向 EmailJS 提交所配的服务、模板、公钥和必要的提醒内容。[权限与本地数据](docs/user-guide.md#隐私)
 
 侧栏顶部的 GitHub 图标会在后台新标签页打开本仓库。遇到问题可先看[故障排查](docs/maintenance.md)，或在 [Issues](https://github.com/Violet2726/autodl-watch/issues) 提供版本、模式、所在页面、操作步骤、预期和实际结果。请去除账号、实例 ID、完整网址、凭据和订单信息。涉及扣费时，先在 AutoDL 核对并联系平台客服。
 

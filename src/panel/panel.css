@@ -661,23 +661,10 @@ footer .row button {
   resize: none;
 }
 #repo {
+  margin-left: 0;
   display: grid;
   place-items: center;
   padding: 6px;
-}
-@media (max-width: 359px) {
-  header {
-    gap: 6px;
-    padding-inline: 10px;
-  }
-  #version {
-    display: none;
-  }
-}
-@media (max-width: 305px) {
-  #scanLabel {
-    display: none;
-  }
 }
 @media (max-width: 335px) {
   main > section {
@@ -849,4 +836,91 @@ footer .row button {
     height: auto;
     min-height: 36px;
   }
+}
+
+#emailButton {
+  position: relative;
+  padding: 5px;
+  display: grid;
+  place-items: center;
+}
+#emailButton svg {
+  width: 19px;
+  height: 19px;
+}
+#emailButton[data-mark]::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 7px;
+  height: 7px;
+  border: 1px solid white;
+  border-radius: 50%;
+  background: #119e74;
+}
+#emailButton[data-mark='warning']::after {
+  background: #d97915;
+}
+#emailDialog {
+  color: inherit;
+  max-height: 94dvh;
+  scrollbar-width: thin;
+}
+#emailBadge {
+  margin-left: 1px;
+}
+.emailHelp {
+  padding: 9px 10px;
+  background: #f5f4ff;
+  border-radius: 8px;
+  color: #4c4978;
+}
+.emailFields,
+.emailActions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.emailField {
+  min-width:0;
+  margin-top: 10px;
+}
+.emailFields .emailField { margin-top: 3px; }
+#emailDialog .emailField .link {
+  float: right;
+  font-weight: 500;
+}
+#emailDialog label {
+  display:inline;
+  font-weight: 600;
+}
+#emailDialog input {
+  font-weight: 400;
+}
+.emailActions button {
+  padding-inline: 3px;
+  font-size: 12px;
+  margin: 0;
+}
+#emailResult {
+  margin-bottom: 0;
+}
+#emailResult:empty {
+  display: none;
+}
+@media (max-width: 391px) {
+  header { gap: 5px; padding-inline: 10px; }
+}
+@media (max-width: 368px) {
+  #version { display: none; }
+}
+@media (max-width: 327px) {
+  #scanLabel { display: none; }
+  .emailFields { grid-template-columns: 1fr; }
+  #emailDialog { padding: 12px; }
+}
+@media (max-width: 280px) {
+  header { gap: 3px; padding-inline: 6px; }
+  #repo, #emailButton { padding: 3px; }
 }

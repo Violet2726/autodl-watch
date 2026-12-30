@@ -618,7 +618,7 @@ test('保存方案时先验证名称，回执早于存储事件也能选中，�
   })
   w.eval(readFileSync('dist/panel.js', 'utf8'))
   const node = (key: string) => w.document.getElementById(key) as HTMLInputElement
-  const dialog = w.document.querySelector('dialog')!
+  const dialog = w.document.querySelector<HTMLDialogElement>('#plans')!
   dialog.showModal = () => (dialog.open = true)
   dialog.close = () => (dialog.open = false)
   const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
@@ -1000,4 +1000,229 @@ test('面板隐藏时连续监控只接收最新状态，恢复可见时更新�
   assert.equal(id('start').hidden, false)
   visibility('visible')
   assert.equal(id('phase').textContent, '已暂停')
+})
+
+const nextFrame = () => new Promise<void>((resolve) => setImmediate(resolve))
+async function localPanel(
+  data: Record<string, unknown>,
+  page: State['bind'] = { tab: 1, at: 10000, page: list }
+) {
+  const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), { runScripts: 'outside-only' }).window
+  let state: State = { revision: 4, presets: [], logs: [], bind: page }
+  const node = (id: string) => w.document.getElementById(id) as HTMLInputElement
+  let change!: (record: object, kind: string) => void
+  const writes: unknown[] = [],
+    requests: { channel: string; op: string; key?: string }[] = []
+  const settings = { granted: false, prompts: 0, fail: false }
+  Object.assign(w, {
+    confirm: () => true,
+    chrome: {
+      permissions: {
+        request: async (options: { origins: string[] }) => {
+          settings.prompts++
+          assert.deepEqual(Array.from(options.origins), ['https://api.emailjs.com/*'])
+          return settings.granted
+        }
+      },
+      storage: {
+        local: {
+          get: async (keys: string[] | string) => {
+            const list = typeof keys === 'string' ? [keys] : Array.from(keys)
+            assert.ok(!list.includes('emailKey'))
+            return structuredClone(Object.fromEntries(list.map((k) => [k, k === 'state' ? state : data[k]])))
+          },
+          set: async (patch: Record<string, unknown>) => {
+            if (settings.fail) throw Error()
+            assert.deepEqual(Object.keys(patch), ['lastDraft'])
+            writes.push(patch)
+            Object.assign(data, structuredClone(patch))
+          },
+          remove: async (key: string) => {
+            delete data[key]
+          }
+        },
+        onChanged: { addListener: (f: typeof change) => (change = f), removeListener() {} }
+      },
+      runtime: {
+        getManifest: () => manifest,
+        sendMessage: async (m: {
+          channel: string
+          op: string
+          key?: string
+          service?: string
+          template?: string
+        }) => {
+          requests.push(m)
+          if (m.channel === 'watch-email') {
+            if (m.op === 'enable')
+              data.email = { enabled: true, service: m.service, template: m.template, result: 'ready' }
+            if (m.op === 'disable') data.email = { ...(data.email as object), enabled: false, result: 'off' }
+            if (m.op === 'clear') delete data.email
+            change({ email: { newValue: data.email } }, 'local')
+          }
+          return { ok: true }
+        }
+      }
+    }
+  })
+  const dialog = w.document.querySelector<HTMLDialogElement>('#emailDialog')!
+  dialog.showModal = () => {
+    dialog.open = true
+  }
+  dialog.close = () => {
+    dialog.open = false
+    dialog.dispatchEvent(new w.Event('close'))
+  }
+  w.eval(readFileSync('dist/panel.js', 'utf8'))
+  await nextFrame()
+  function enter(id: string, value: string, commit = true) {
+    node(id).value = value
+    node(id).dispatchEvent(new w.Event('input', { bubbles: true }))
+    if (commit) node(id).dispatchEvent(new w.Event('change', { bubbles: true }))
+  }
+  return {
+    w,
+    node,
+    enter,
+    settings,
+    writes,
+    requests,
+    dialog,
+    bind(page: NonNullable<State['bind']>['page']) {
+      state = { ...state, bind: { tab: 2, at: 10000, page }, revision: state.revision + 1 }
+      change({ state: { newValue: structuredClone(state) } }, 'local')
+    }
+  }
+}
+test('重开侧栏按账号和来源恢复有效草稿，保留主动磁盘选择，不继承授权或运行模式', async (t) => {
+  const data: Record<string, unknown> = {}
+  const initial = await localPanel(data)
+  const { node, enter, w } = initial
+  assert.equal(initial.writes.length, 0)
+  enter('models', 'RTX 4090, RTX 5090')
+  enter('cuda', '12.8')
+  enter('driver', '550.18')
+  enter('minExpand', '96')
+  enter('interval', '2')
+  enter('minutes', '45')
+  enter('failures', '8')
+  node('copy').click()
+  node('extraPage').click()
+  enter('count', '4', false)
+  node('payConsent').checked = true
+  node('permission').checked = true
+  w.dispatchEvent(new w.Event('pagehide'))
+  w.close()
+  await nextFrame()
+  assert.ok(data.lastDraft)
+  assert.doesNotMatch(
+    JSON.stringify(data),
+    /permission|authorization|payConsent|mode"|hosts|password|emailKey|attempted/
+  )
+  const second = { ...source, id: 'bbbbbbbbbb-87654321', gpu: 'OTHER GPU', count: 1 }
+  const restored = await localPanel(data, { tab: 3, at: 12, page: { ...list, sources: [second, source] } })
+  t.after(() => restored.w.close())
+  assert.equal(restored.node('source').value, source.id)
+  for (const [k, v] of Object.entries({
+    models: 'RTX 4090, RTX 5090',
+    count: '4',
+    cuda: '12.8',
+    driver: '550.18',
+    minExpand: '96',
+    interval: '2',
+    minutes: '45',
+    failures: '8'
+  }))
+    assert.equal(restored.node(k).value, v, k)
+  assert.ok(!restored.node('copy').checked && restored.node('extraPage').checked)
+  assert.ok(!restored.node('payConsent').checked && !restored.node('permission').checked)
+  assert.equal(restored.w.document.querySelector('#modes .active')!.textContent, '模拟检查')
+  assert.equal(restored.requests.length, 0)
+  assert.equal(restored.writes.length, 0)
+  restored.bind({ ...clone, copy: true })
+  assert.ok(restored.node('copy').disabled && restored.node('copy').checked)
+  restored.bind({ ...list, sources: [source, second] })
+  assert.ok(!restored.node('copy').checked)
+  restored.enter('source', second.id)
+  assert.equal(restored.node('models').value, second.gpu)
+  assert.ok(restored.node('copy').checked)
+  assert.equal(restored.node('cuda').value, '')
+})
+test('无效输入、账号或地区变化、损坏草稿均不能放宽校验或复用原条件', async (t) => {
+  const saved = { account: list.account, sourceId: source.id, plan: { ...plan, count: 7, copy: false } }
+  for (const page of [
+    { ...list, account: 'a'.repeat(64) },
+    { ...list, sources: [{ ...source, region: '新地区' }] }
+  ]) {
+    const p = await localPanel({ lastDraft: saved }, { tab: 2, at: 99, page })
+    t.after(() => p.w.close())
+    assert.notEqual(p.node('count').value, '7')
+    assert.ok(p.node('copy').checked)
+  }
+  const data: Record<string, unknown> = { lastDraft: { ...saved, plan: { ...plan, count: 999 } } }
+  const p = await localPanel(data)
+  t.after(() => p.w.close())
+  assert.ok(!p.node('start').disabled)
+  p.enter('count', '3')
+  const last = JSON.stringify(data)
+  p.enter('count', '0')
+  assert.equal(JSON.stringify(data), last)
+  assert.ok(p.node('start').disabled)
+  p.settings.fail = true
+  p.enter('count', '5')
+  await nextFrame()
+  assert.equal(JSON.stringify(data), last)
+  assert.match(p.node('savedRun').textContent!, /未保存/)
+})
+test('顶部邮箱弹窗独立，权限拒绝不发送，保存关闭重开和清除不改付费草稿', async (t) => {
+  const data: Record<string, unknown> = {}
+  const p = await localPanel(data)
+  t.after(() => p.w.close())
+  const { node, enter, requests, settings } = p
+  const key = crypto.randomUUID()
+  p.w.document.querySelector<HTMLButtonElement>('[data-mode=once]')!.click()
+  node('payConsent').checked = true
+  const before = node('scope').textContent
+  node('emailButton').click()
+  assert.ok(p.dialog.open && node('emailTest').disabled)
+  assert.equal(node('emailKey').type, 'password')
+  enter('emailService', 'service_mock')
+  enter('emailTemplate', 'template_mock')
+  enter('emailKey', key)
+  node('emailSave').click()
+  assert.equal(settings.prompts, 1)
+  await nextFrame()
+  assert.equal(requests.length, 0)
+  assert.match(node('emailResult').textContent!, /权限/)
+  settings.granted = true
+  node('emailSave').click()
+  await nextFrame()
+  assert.equal(node('emailKey').value, '')
+  assert.equal(requests[0].key, key)
+  assert.ok(!node('emailTest').disabled)
+  node('emailTest').click()
+  await nextFrame()
+  node('emailDisable').click()
+  await nextFrame()
+  node('emailClose').click()
+  assert.ok(!p.dialog.open)
+  assert.equal(node('scope').textContent, before)
+  assert.ok(node('payConsent').checked)
+  assert.deepEqual(
+    requests.map((m) => m.op),
+    ['enable', 'test', 'disable']
+  )
+  assert.ok(requests.every((m) => m.channel === 'watch-email' && !('job' in m) && !('revision' in m)))
+  assert.ok(!JSON.stringify(data).includes(key))
+  assert.equal(p.writes.length, 0)
+  const reopened = await localPanel(data)
+  t.after(() => reopened.w.close())
+  reopened.node('emailButton').click()
+  assert.equal(reopened.node('emailService').value, 'service_mock')
+  assert.equal(reopened.node('emailTemplate').value, 'template_mock')
+  assert.equal(reopened.node('emailKey').value, '')
+  assert.equal(reopened.node('emailBadge').textContent, '已关闭')
+  reopened.node('emailClear').click()
+  await nextFrame()
+  assert.equal(data.email, undefined)
 })

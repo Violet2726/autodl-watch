@@ -11,6 +11,9 @@
       <img alt="" src="icon128.png" width="30" height="30" />
       <strong>AutoDL Watch</strong>
       <small id="version"></small>
+      <button id="emailButton" class="link" aria-label="邮箱提醒" title="邮箱提醒" aria-haspopup="dialog" aria-controls="emailDialog">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="m4 6 8 6 8-6"/></svg>
+      </button>
       <button id="repo" class="link" title="在后台新标签页打开 GitHub 仓库" aria-label="打开 GitHub 项目仓库">
         <img src="github.svg" width="20" height="20" alt="" />
       </button>
@@ -181,7 +184,7 @@
               <button class="link" id="resetRun">恢复默认</button>
             </div>
             <p>
-              上一轮读表完成后才开始计时。请先确认平台允许该频率。到时停止等卡，不会自动关机。
+              同一来源的有效草稿会自动保存到本机。监控许可与付费勾选不保存。上一轮读表完成后才开始计时。请先确认平台允许该频率。到时停止等卡，不会自动关机。
             </p>
           </details>
         </fieldset>
@@ -208,7 +211,7 @@
         <details class="card">
           <summary>使用限制与隐私</summary>
           <p>
-            非官方扩展，数据仅在本机处理。请先确认平台允许相关操作与频率。监控时保留实例列表和选机标签页。Edge
+            非官方扩展，默认本地运行。仅启用邮箱后，发信时会向 EmailJS 提交提醒所需信息。请先确认平台允许相关操作与频率。监控时保留实例列表和选机标签页。Edge
             关闭、标签休眠或电脑睡眠时无法检查。停止任务不会撤销订单或停止官网计费。
           </p>
           <p>
@@ -267,6 +270,35 @@
         <button id="stop" disabled>停止</button>
       </div>
     </footer>
+    <dialog id="emailDialog" aria-labelledby="emailHeading">
+      <h2 id="emailHeading">
+        邮箱提醒
+        <span class="tag" id="emailBadge">未启用</span>
+        <button class="link" id="emailClose" aria-label="关闭邮箱设置">关闭</button>
+      </h2>
+      <p>监控命中、订单待核对或持续任务异常暂停时提醒。模拟检查不发信。</p>
+      <p class="emailHelp">在 EmailJS 连接发件服务，模板收件人固定为本人。主题用 <code>{{title}}</code>，正文用 <code>{{message}}</code>。</p>
+      <div class="emailFields">
+        <div class="emailField"><label for="emailService">Service ID</label><button class="link" id="emailServices" type="button">服务 ↗</button>
+          <input id="emailService" aria-label="Service ID" autocomplete="off" spellcheck="false" placeholder="service_…" />
+        </div>
+        <div class="emailField"><label for="emailTemplate">Template ID</label><button class="link" id="emailTemplates" type="button">模板 ↗</button>
+          <input id="emailTemplate" aria-label="Template ID" autocomplete="off" spellcheck="false" placeholder="template_…" />
+        </div>
+      </div>
+      <div class="emailField"><label for="emailKey">Public Key</label><button class="link" id="emailAccount" type="button">账户 ↗</button>
+        <input id="emailKey" type="password" aria-label="Public Key" autocomplete="off" spellcheck="false"
+          placeholder="仅填公钥，不填私钥或密码" aria-describedby="emailPrivacy" />
+      </div>
+      <p id="emailPrivacy">配置保存在本机，不另加密。发送时向 EmailJS 提交以上配置、事件、时间及必要的地区与 GPU 信息。</p>
+      <div class="emailActions">
+        <button id="emailSave" class="primary" disabled>保存并启用</button>
+        <button id="emailTest" disabled>测试邮件</button>
+        <button id="emailDisable" hidden>关闭提醒</button>
+        <button id="emailClear" class="link" hidden>清除配置</button>
+      </div>
+      <p id="emailResult" role="status" aria-live="polite"></p>
+    </dialog>
     <dialog id="plans">
       <h2>
         管理方案

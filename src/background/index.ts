@@ -32,6 +32,7 @@ import {
   tabInfo
 } from './browser'
 import { notify } from './notify'
+import { alertByEmail, emailCommand, permissionRemoved } from './email'
 import { addCatalog, pagePath } from '../catalog'
 import { batch, catalog, jobSnapshot, object, savedState, startRequest } from '../protocol'
 
@@ -303,7 +304,8 @@ function ports(s: State, token: number, previousDocument?: string, documentId?: 
         log(s, job.reason, kind, level)
       await store(s, 'job')
     },
-    async notify(title, message) {
+    async notify(title, message, event) {
+      if (event && s.job) alertByEmail(s.job, event)
       try {
         await notify(title, message)
       } catch (error) {
@@ -324,6 +326,7 @@ async function recoverOrder(s: State) {
   j.reason = '创建期间连接或存储中断，请核对官网订单，禁止重复提交'
   log(s, j.reason, '任务', '警告')
   await store(s, 'job')
+  alertByEmail(j, 'uncertain')
   return true
 }
 async function tick(state?: State) {
@@ -336,6 +339,7 @@ async function tick(state?: State) {
     j.reason = j.tab < 0 ? '未完成导航，请停止后重新开始' : '上次网页操作中断，请核对页面后继续'
     log(s, j.reason, '任务', '警告')
     await store(s, 'job')
+    alertByEmail(j, 'pause')
     return
   }
   if (j.next > Date.now() && j.until > Date.now() && Date.now() >= j.last && Date.now() >= j.started) {
@@ -738,7 +742,18 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
     )
     return true
   }
-  if (sender.url !== chrome.runtime.getURL('panel.html') || m.channel !== 'watch-panel') return
+  if (sender.url !== chrome.runtime.getURL('panel.html')) return
+  if (m.channel === 'watch-email') {
+    if ((sender.frameId ?? 0) !== 0 || (sender.documentLifecycle && sender.documentLifecycle !== 'active'))
+      return
+    // 邮件设置与回执独立处理。网络等待及服务端错误都不能进入业务队列。
+    void emailCommand(m).then(
+      (message) => reply({ ok: !message, message }),
+      () => reply({ ok: false, message: '邮箱操作未确认，请检查权限和本机存储' })
+    )
+    return true
+  }
+  if (m.channel !== 'watch-panel') return
   const stop = (m.op === 'pause' || m.op === 'stop') && typeof m.job === 'string' ? m.job : ''
   if (stop) {
     stopping.add(stop)
@@ -777,6 +792,7 @@ function detached(id: number, replacement = -1) {
       await store(s)
     }
     if (!j || !locked(j) || unresolved(j) || (id !== j.tab && id !== j.listTab)) return
+    const wasRunning = busy(j)
     const isList = id === j.listTab
     if (replacement >= 0) {
       const next = await chrome.tabs.get(replacement).catch(() => undefined)
@@ -800,9 +816,10 @@ function detached(id: number, replacement = -1) {
         ? '任务依赖的标签页已关闭或已切换。请停止后重新打开实例列表或克隆页'
         : (isList ? '原实例列表' : '选机页') + '已被浏览器替换，请激活并等待加载后再继续'
     await ports(s, epoch).save(j, '警告', '网页')
-    await ports(s, epoch).notify('选机任务暂停', j.reason)
+    await ports(s, epoch).notify('选机任务暂停', j.reason, wasRunning ? 'pause' : undefined)
   })
 }
+chrome.permissions.onRemoved.addListener(permissionRemoved)
 chrome.tabs.onRemoved.addListener((id) => detached(id))
 chrome.tabs.onReplaced.addListener((added, removed) => detached(removed, added))
 chrome.alarms.onAlarm.addListener((a) => {
@@ -820,6 +837,7 @@ async function initialize() {
       j.reason = j.tab < 0 ? '未完成导航，请停止后重新开始' : '浏览器、扩展或存储操作中断，请核对原页面后继续'
       log(s, j.reason, '任务', '警告')
       await store(s, 'job')
+      alertByEmail(j, 'pause')
     } else {
       if (listening(j) && j.next > Date.now()) await observe(j)
       await tick(s)

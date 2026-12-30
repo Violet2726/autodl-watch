@@ -33,7 +33,16 @@ import {
 import { scope } from '../authorization'
 import { reviewEvidence } from '../workflow'
 import { modelSuggestions } from '../catalog'
-import { savedState } from '../protocol'
+import {
+  EMAIL_ORIGIN,
+  emailId,
+  emailResults,
+  emailStatus,
+  object,
+  publicKey,
+  savedState,
+  type EmailStatus
+} from '../protocol'
 import { followActivePage } from './sync'
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
@@ -150,6 +159,73 @@ function fill(p: Plan) {
   input('copy').checked = p.copy
   input('extraPage').checked = p.extraPage
 }
+// 只记最后一次有效编辑。草稿由面板独立写入，不参与任务修订、提交依据或授权。
+type LastDraft = { account: string; sourceId: string; plan: Plan }
+let remembered: LastDraft | undefined
+let dirty = false,
+  usingDraft = false
+function loadDraft(value: unknown) {
+  if (!object(value) || typeof value.account !== 'string' || typeof value.sourceId !== 'string') return
+  try {
+    remembered = { account: value.account, sourceId: value.sourceId, plan: validate(value.plan) }
+  } catch {
+    /* 无效草稿不能影响订单读取。 */
+  }
+}
+function restoreDraft() {
+  const page = s.bind?.page,
+    item = remembered
+  if (!item || !page) return
+  const id = val('source')
+  if (item.account !== page.account || (id && (id !== item.sourceId || val('region') !== item.plan.region))) {
+    if (usingDraft) {
+      usingDraft = dirty = modelEdits = countEdits = false
+      input('presets').value = editingName = ''
+      copyDraft = defaults.copy
+      fill(defaults)
+      fillSettings(s.settings ?? defaults)
+      updateSource(true)
+    }
+    return
+  }
+  if (!id || usingDraft || dirty || val('presets') || modelEdits || countEdits) return
+  if (page.kind === 'list' && !page.sources.some((x) => x.id === id && x.status === '已关机')) return
+  fill(item.plan)
+  copyDraft = item.plan.copy
+  if (page.kind === 'clone') input('copy').checked = page.copy
+  usingDraft = modelEdits = countEdits = true
+}
+function rememberDraft() {
+  const page = s.bind?.page,
+    sourceId = val('source')
+  if (!page || !sourceId || !canEdit(s.job) || storageInvalid || !dirty) return
+  let plan: Plan
+  try {
+    plan = fromForm()
+  } catch {
+    return
+  }
+  // 克隆页的磁盘开关由网站决定，不覆盖上次在列表主动做出的选择。
+  plan.copy = copyDraft
+  const next = { account: page.account, sourceId, plan }
+  dirty = false
+  if (JSON.stringify(remembered) === JSON.stringify(next)) return
+  remembered = next
+  usingDraft = true
+  void saveDraft(next)
+}
+async function saveDraft(lastDraft: LastDraft) {
+  try {
+    await chrome.storage.local.set({ lastDraft })
+  } catch {
+    if (remembered === lastDraft && !closed) {
+      remembered = undefined
+      dirty = true
+      write('savedRun', '草稿未保存')
+    }
+  }
+}
+
 function updateSource(reset = false) {
   const page = s.bind?.page
   const pick = page?.kind === 'list' ? page.sources.find((x) => x.id === val('source')) : undefined
@@ -208,6 +284,7 @@ function drawModels() {
           if (!selected && values.length >= MAX_MODELS) return notice('最多选择 8 种型号，请先取消一个')
           input('models').value = (selected ? values.filter((x) => x !== name) : [...values, name]).join(', ')
           input('models').dispatchEvent(new Event('input', { bubbles: true }))
+          rememberDraft()
         }
         return b
       })
@@ -236,7 +313,10 @@ function binding() {
     if (page.sources.some((x) => x.id === before)) box.value = before
     else if (!before && (!lastAccount || page.account === lastAccount)) {
       const off = page.sources.filter((item) => item.status === '已关机')
-      if (off.length === 1) box.value = off[0].id
+      const saved = remembered?.account === page.account ? remembered : undefined
+      const same = saved && off.find((x) => x.id === saved.sourceId && x.region === saved.plan.region)
+      if (same) box.value = same.id
+      else if (off.length === 1) box.value = off[0].id
       else if (page.sources.length === 1) box.value = page.sources[0].id
     }
   } else if (page?.kind === 'clone') {
@@ -248,6 +328,7 @@ function binding() {
   }
   disable('source', !page || page.kind === 'clone' || !page.sources.length)
   updateSource(true)
+  restoreDraft()
   const saved = s.presets.find((p) => p.name === val('presets'))
   if (
     saved &&
@@ -902,7 +983,9 @@ for (const b of document.querySelectorAll<HTMLButtonElement>('[data-mode]'))
     resetConsent()
     if (!$('authorization').hidden) $('authorization').scrollIntoView?.({ block: 'center' })
   }
+$('settings').addEventListener('change', rememberDraft)
 $('settings').addEventListener('input', (event) => {
+  if (event.target !== input('source')) dirty = true
   if (event.target !== input('presets') && event.target !== input('source')) presetEdited()
   write('savedRun', '')
   if (!scanning) notice()
@@ -919,6 +1002,14 @@ input('source').onchange = () => {
   )
     input('presets').value = ''
   updateSource(true)
+  restoreDraft()
+  if (
+    page?.kind === 'list' &&
+    page.sources.some((item) => item.id === lastSource && item.status === '已关机')
+  ) {
+    dirty = true
+    rememberDraft()
+  }
   drawModels()
   renderRows()
   resetConsent()
@@ -958,6 +1049,8 @@ on('resetRun', async () => {
     return
   }
   fillSettings(defaults)
+  dirty = true
+  rememberDraft()
   presetEdited()
   resetConsent()
   write('savedRun', '已恢复默认')
@@ -968,8 +1061,11 @@ on('saveRun', async () => {
     minutes: Number(val('minutes')),
     failures: Number(val('failures'))
   })
-  if ((await send('settings', next)) && runKeys.every((k) => Number(val(k)) === next[k]))
+  if ((await send('settings', next)) && runKeys.every((k) => Number(val(k)) === next[k])) {
+    dirty = true
+    rememberDraft()
     write('savedRun', '已保存到本机')
+  }
 })
 input('level').onchange = renderLogs
 input('only').onchange = renderRows
@@ -997,6 +1093,8 @@ input('presets').onchange = () => {
     fillSettings(s.settings ?? defaults)
     updateSource(true)
   }
+  dirty = true
+  rememberDraft()
   drawModels()
   resetConsent()
 }
@@ -1056,6 +1154,7 @@ $('start').onclick = async (event) => {
     $('tracking').scrollIntoView({ block: 'center' })
     return
   }
+  rememberDraft()
   pending = true
   disable('start', true)
   disable('settings', true)
@@ -1105,6 +1204,132 @@ $('repo').onclick = async () => {
     notice('仓库未打开，请在浏览器访问 github.com/Violet2726/autodl-watch')
   }
 }
+// 邮箱为扩展级设置，不读写方案、任务或授权。
+const emailDialog = $<HTMLDialogElement>('emailDialog')
+let mail: EmailStatus | undefined
+let mailLoaded = false,
+  malformed = false,
+  saving = false,
+  testing = false,
+  action = 0
+const secret = input('emailKey')
+function emailButtons() {
+  const service = val('emailService'),
+    template = val('emailTemplate')
+  const changed = !!val('emailKey') || service !== mail?.service || template !== mail?.template
+  const enabled = mail?.enabled === true
+  for (const field of ['emailService', 'emailTemplate', 'emailKey']) disable(field, saving)
+  secret.placeholder = mail ? '已保存，留空沿用原公钥' : '仅填公钥，不填私钥或密码'
+  write('emailSave', !mail ? '保存并启用' : !enabled ? '重新启用' : changed ? '保存更改' : '已启用')
+  disable(
+    'emailSave',
+    saving || (!changed && enabled) || !service || !template || (!mail && !val('emailKey'))
+  )
+  write('emailTest', testing ? '请求中…' : '测试邮件')
+  disable('emailTest', saving || testing || changed || !enabled)
+  visible('emailDisable', enabled)
+  disable('emailDisable', saving)
+  visible('emailClear', !!mail || malformed)
+  disable('emailClear', saving)
+}
+function emailNote(text: string, error = false) {
+  write('emailResult', text)
+  $('emailResult').classList.toggle('bad', error)
+}
+function emailView() {
+  input('emailService').value = mail?.service ?? ''
+  input('emailTemplate').value = mail?.template ?? ''
+  secret.value = ''
+  emailButtons()
+}
+function showEmail(value: unknown) {
+  const previous = mail
+  mailLoaded = true
+  mail = emailStatus(value) ? value : undefined
+  malformed = value !== undefined && !mail
+  const enabled = !!mail?.enabled
+  const problem = malformed || !!(mail && !['off', 'ready', 'accepted', 'unknown'].includes(mail.result))
+  const label = malformed ? '请检查' : enabled ? '已启用' : mail ? '已关闭' : '未启用'
+  const button = $('emailButton')
+  button.title = '邮箱提醒 · ' + (problem ? '请检查设置' : label)
+  if (problem || enabled) button.dataset.mark = problem ? 'warning' : 'on'
+  else delete button.dataset.mark
+  if (!emailDialog.open) return
+  if (previous?.service !== mail?.service || previous?.template !== mail?.template) emailView()
+  write('emailBadge', label)
+  $('emailBadge').classList.toggle('ok', enabled && !problem)
+  emailNote(
+    malformed
+      ? '邮箱设置异常，请清除后重新配置。'
+      : mail
+        ? (mail.at ? formatTime(mail.at) + ' · ' : '') + emailResults[mail.result]
+        : '',
+    problem
+  )
+  emailButtons()
+}
+$('emailButton').onclick = () => {
+  emailDialog.showModal()
+  emailView()
+  showEmail(malformed ? null : mail)
+}
+$('emailClose').onclick = () => emailDialog.close()
+emailDialog.onclose = () => {
+  secret.value = ''
+}
+for (const id of ['emailService', 'emailTemplate', 'emailKey']) input(id).oninput = emailButtons
+for (const [id, url] of [
+  ['emailServices', 'https://dashboard.emailjs.com/admin'],
+  ['emailTemplates', 'https://dashboard.emailjs.com/admin/templates'],
+  ['emailAccount', 'https://dashboard.emailjs.com/admin/account']
+]) {
+  $(id).onclick = () =>
+    chrome.tabs.create({ url, active: true }).catch(() => emailNote('请在浏览器打开 EmailJS 控制台。', true))
+}
+async function emailAction(op: 'enable' | 'disable' | 'clear' | 'test') {
+  const test = op === 'test'
+  if (saving || (test && testing)) return
+  const key = op === 'enable' ? val('emailKey') : ''
+  const service = val('emailService'),
+    template = val('emailTemplate')
+  if (op === 'enable' && (!emailId(service) || !emailId(template) || ((key || !mail) && !publicKey(key))))
+    return emailNote('请填写有效的 ID 和 Public Key，不要填写网址、授权码或密码。', true)
+  if (op === 'clear' && !confirm('关闭邮箱提醒并清除本机邮箱配置？不会删除 EmailJS 服务和模板。')) return
+  const current = ++action
+  if (test) testing = true
+  else saving = true
+  emailButtons()
+  try {
+    // 权限申请必须直接来自用户手势。
+    if ((op === 'enable' || test) && !(await chrome.permissions.request({ origins: [EMAIL_ORIGIN] }))) {
+      if (current === action) emailNote('未获得 EmailJS 权限，未保存或发送。', true)
+      return
+    }
+    if (closed || current !== action) return
+    const reply = await chrome.runtime.sendMessage({
+      channel: 'watch-email',
+      op,
+      ...(op === 'enable' && { service, template, ...(key && { key }) })
+    })
+    if (closed || current !== action) return
+    if (!reply?.ok) return emailNote(reply?.message || '邮箱操作未完成。', true)
+    if (!test) {
+      emailView()
+      if (op === 'clear') emailNote('已清除本机邮箱配置。')
+    }
+  } catch {
+    if (current === action) emailNote('邮箱操作未确认，请检查网站权限或重新打开侧栏。', true)
+  } finally {
+    if (test) testing = false
+    else saving = false
+    emailButtons()
+  }
+}
+$('emailSave').onclick = () => emailAction('enable')
+$('emailTest').onclick = () => emailAction('test')
+$('emailDisable').onclick = () => emailAction('disable')
+$('emailClear').onclick = () => emailAction('clear')
+
 on('test', async () => {
   if (await send('test')) notice('已发送测试提醒。若未收到，请查看日志和系统通知设置。')
 })
@@ -1155,7 +1380,16 @@ on(
     send('review', '确认失败', reviewTarget(s)?.id)
 )
 on('clear', () => confirm('清空本地日志？') && send('clear'))
-on('forget', () => confirm('清除本地页面、任务、结果与日志？预设将保留。') && send('forget'))
+on('forget', async () => {
+  if (
+    !confirm('清除本地页面、任务、草稿、结果与日志？预设、默认运行设置与邮箱配置将保留。') ||
+    !(await send('forget'))
+  )
+    return
+  remembered = undefined
+  dirty = usingDraft = false
+  await chrome.storage.local.remove('lastDraft')
+})
 on('clipboard', async () => {
   try {
     await navigator.clipboard.writeText(logText())
@@ -1209,13 +1443,18 @@ function acceptState(value: unknown) {
   }
 }
 function stateChanged(changes: Record<string, chrome.storage.StorageChange>, area: string) {
-  if (area === 'local' && changes.state) acceptState(changes.state.newValue)
+  if (area !== 'local') return
+  if (changes.state) acceptState(changes.state.newValue)
+  if (changes.email) showEmail(changes.email.newValue)
+  if (changes.lastDraft && !changes.lastDraft.newValue) remembered = undefined
 }
 chrome.storage.onChanged.addListener(stateChanged)
 void chrome.storage.local
-  .get('state')
+  .get(['state', 'email', 'lastDraft'])
   .then((data) => {
     if (closed) return
+    if (!mailLoaded) showEmail(data.email)
+    if (!initialized) loadDraft(data.lastDraft)
     if (!initialized) acceptState(data.state === undefined ? s : data.state)
     if (chrome.tabs?.onActivated) {
       pageSync = followActivePage(
@@ -1251,6 +1490,7 @@ function refreshVisible() {
     if (deferred) acceptState(deferred)
     else render(s)
   } else {
+    rememberDraft()
     clearTimeout(clock)
     clearTimeout(snapshotExpiry)
   }
@@ -1259,6 +1499,8 @@ document.addEventListener('visibilitychange', refreshVisible)
 window.addEventListener(
   'pagehide',
   () => {
+    rememberDraft()
+    secret.value = ''
     closed = true
     deferred = undefined
     pageSync?.stop()

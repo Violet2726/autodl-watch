@@ -13,6 +13,95 @@ function launchPanel() {
   })
 }
 
+// 仅给隔离副本计数，不记录请求参数、状态内容或凭据。
+function monitorWorker() {
+  const local = chrome.storage.local
+  const get = local.get.bind(local),
+    set = local.set.bind(local)
+  const events = {
+    reads: 0,
+    writes: 0,
+    mailReads: [],
+    mailWrites: [],
+    results: [],
+    requests: [],
+    alarms: 0,
+    timers: 0,
+    tabMessages: 0
+  }
+  local.get = (key) => {
+    if (key === 'email' || key === 'emailKey') events.mailReads.push(performance.now())
+    if (key === 'state') events.reads++
+    return get(key)
+  }
+  local.set = async (record) => {
+    if (record.email) events.mailWrites.push(performance.now())
+    if (record.state) events.writes++
+    await set(record)
+    if (['READY', 'VERIFYING'].includes(record.state?.job?.phase)) events.results.push(performance.now())
+  }
+  // 落盘和派发在同一个工作进程按序计数，不能用本机服务端的墙钟倒推调用顺序。
+  const originalFetch = self.fetch.bind(self)
+  self.fetch = (...args) => {
+    events.requests.push([events.results.length, performance.now()])
+    return originalFetch(...args)
+  }
+  const alarm = chrome.alarms.create.bind(chrome.alarms)
+  chrome.alarms.create = (...args) => {
+    events.alarms++
+    return alarm(...args)
+  }
+  const later = self.setTimeout
+  self.setTimeout = (...args) => {
+    events.timers++
+    return later(...args)
+  }
+  const send = chrome.tabs.sendMessage.bind(chrome.tabs)
+  chrome.tabs.sendMessage = (...args) => {
+    events.tabMessages++
+    return send(...args)
+  }
+  chrome.runtime.onMessage.addListener((m, _s, reply) => {
+    if (m.collectMailStats) reply(events)
+  })
+}
+function monitorPanel(site, mode, count) {
+  const enabled = mode === 'ok' || mode === 'timeout'
+  let complete,
+    started = 0
+  const done = new Promise((resolve) => {
+    complete = resolve
+  })
+  globalThis.prepareMail = async () => {
+    if (!enabled) return
+    await chrome.storage.local.set({
+      email: { enabled: true, service: 'service_mock', template: 'template_mock', result: 'ready' },
+      emailKey: crypto.randomUUID()
+    })
+    chrome.storage.onChanged.addListener((changes, area) => {
+      const result = changes.email?.newValue?.result
+      if (area !== 'local') return
+      if (result === 'unknown') started++
+      if (started === count && result === (mode === 'ok' ? 'accepted' : 'timeout')) complete()
+    })
+  }
+  globalThis.collectMail = async () => {
+    const end = Date.now()
+    const settled =
+      !enabled ||
+      (await Promise.race([done.then(() => true), new Promise((r) => setTimeout(() => r(false), 11000))]))
+    const sample = await chrome.runtime.sendMessage({ collectMailStats: true })
+    await new Promise((resolve) => {
+      const img = new Image()
+      img.onload = img.onerror = resolve
+      img.src =
+        site +
+        '/counts?stats=' +
+        encodeURIComponent(JSON.stringify({ ...sample, end, finish: Date.now(), settled }))
+    })
+  }
+}
+
 export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [] }) {
   const edge = ['ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA']
     .map((k) => join(process.env[k] ?? '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'))
@@ -21,15 +110,34 @@ export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [] }
   const root = mkdtempSync(join(tmpdir(), 'watch-trial-'))
   const dir = join(root, 'edge')
   const result = Promise.withResolvers()
+  const mode = process.env.WATCH_MAIL
+  const receipts = [],
+    cancelled = []
+  let stats
+  if (mode) assert.ok(['base', 'off', 'ok', 'timeout'].includes(mode))
   const server = createServer({ maxHeaderSize: 128 * 1024 }, (req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1')
     res.setHeader('Cache-Control', 'no-store')
+    if (mode && u.pathname === '/counts') {
+      stats = JSON.parse(u.searchParams.get('stats'))
+      return res.end()
+    }
+    if (mode && u.pathname === '/send') {
+      receipts.push(Date.now())
+      req.resume()
+      if (mode === 'timeout') {
+        res.on('close', () => cancelled.push(Date.now()))
+        return
+      }
+      res.setHeader('Content-Type', 'text/plain')
+      return res.end('OK')
+    }
     if (u.pathname === '/done') {
       res.end()
       result.resolve(u.searchParams.get('out') ?? '')
       return
     }
-    serve(u, res, req)
+    serve(u, res, req, join(root, 'profile'))
   })
   try {
     server.listen(0, '127.0.0.1')
@@ -41,7 +149,57 @@ export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [] }
     const manifest = JSON.parse(read('manifest.json'))
     manifest.host_permissions = manifest.content_scripts[0].matches = ['http://127.0.0.1/*']
     manifest.content_security_policy.extension_pages += "; img-src 'self' " + site
-    const header = prepare({ site, read, write, manifest })
+    // 所有测试副本只能连接本机模拟服务，不接收真实配置。
+    const relay = site.replace('127.0.0.1', 'localhost')
+    if (manifest.optional_host_permissions) {
+      const endpoint = 'https://api.emailjs.com/api/v1.0/email/send'
+      manifest.optional_host_permissions = ['http://localhost/*']
+      manifest.content_security_policy.extension_pages =
+        manifest.content_security_policy.extension_pages.replace(endpoint, relay + '/send')
+      assert.ok(manifest.content_security_policy.extension_pages.includes('connect-src ' + relay + '/send'))
+      for (const file of ['worker.js', 'panel.js']) {
+        const local = read(file)
+          .replaceAll('https://api.emailjs.com/*', 'http://localhost/*')
+          .replaceAll(endpoint, relay + '/send')
+        assert.ok(!local.includes('api.emailjs.com'))
+        write(file, local)
+      }
+    }
+    const header = prepare({ site, relay, read, write, manifest })
+    if (mode) {
+      // 授权流程另行验证。吞吐量测量只改变临时副本的本机授权与模拟服务行为。
+      if (mode === 'ok' || mode === 'timeout') {
+        manifest.host_permissions = [...manifest.host_permissions, ...manifest.optional_host_permissions]
+        delete manifest.optional_host_permissions
+      }
+      const file = header ? 'probe.js' : 'test.js'
+      const count = header ? Number(process.argv[4]) : 1
+      const bench = read(file)
+        .replace(
+          'const n = sizes[(k + i) % sizes.length]',
+          'if(i||k)await new Promise(ok=>setTimeout(ok,1200));$&'
+        )
+        .replace(
+          header ? "await loaded('/console/instance/list', false)" : "set('models', model)\n    if (dormant)",
+          'await prepareMail();$&'
+        )
+        .replace('observer.disconnect()\n    ', 'observer.disconnect();await collectMail();\n    ')
+      assert.ok(bench.includes('await prepareMail();') && bench.includes('await collectMail();'))
+      write(
+        file,
+        '(' +
+          monitorPanel +
+          ')(' +
+          JSON.stringify(site) +
+          ',' +
+          JSON.stringify(mode) +
+          ',' +
+          count +
+          ');\n' +
+          bench
+      )
+      write('worker.js', '(' + monitorWorker + ')();\n' + read('worker.js'))
+    }
     write('manifest.json', JSON.stringify(manifest))
     // 未完成的图片会让 Edge 整场持续加载。改用安装事件开页，完成时才向回环站点交付结果。
     write('worker.js', read('worker.js') + '\n;(' + launchPanel + ')();')
@@ -70,6 +228,17 @@ export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [] }
           throw Error('隔离 Edge 未返回结果，退出状态 ' + (signal ?? code))
         })
       ])
+      if (mode) {
+        assert.ok(stats, output.slice(0, 100))
+        console.log(JSON.stringify({ mode, stats, receipts, cancelled }))
+        assert.ok(stats.settled, '未收到对应邮件状态')
+        const expected = mode === 'ok' || mode === 'timeout' ? (header ? Number(process.argv[4]) : 1) : 0
+        assert.equal(receipts.length, expected)
+        assert.equal(cancelled.length, mode === 'timeout' ? expected : 0)
+        assert.ok(!stats.mailReads.length || stats.mailReads[0] >= stats.results[0])
+        assert.equal(stats.requests.length, expected)
+        assert.ok(stats.requests.every(([n, t], i) => n === i + 1 && t >= stats.results[i]))
+      }
       return { output, version: manifest.version }
     } finally {
       // 只终止当前脚本创建的子进程，等待其退出后再清理本次目录。

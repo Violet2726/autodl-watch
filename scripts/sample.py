@@ -94,16 +94,11 @@ def suite(folder, before, after, group):
         "scripts/edge-check.mjs", "scripts/edge-lab.mjs", "tests/fixture.ts", "src/authorization.ts")}
     env = {k: v for k, v in os.environ.items() if not k.startswith("WATCH_")}
 
-    def run(name, side, script, *args, trace=False):
+    def run(name, side, script, *args, trace=False, mail=None):
         prefix = out / name
         info = prefix.with_suffix(".info")
-        record = dict(name=name, side=side, script=script, args=args, trace=trace,
+        record = dict(name=name, side=side, script=script, args=args, trace=trace, mail=mail,
                       dist=bundles[side], tools=tools, start=time.time())
-
-        # Keep a known negative for the original paid fixture as a failing baseline.
-        def delayed_fee(code):
-            return (code == 1 and side == "before" and group == "release" and
-                    name.startswith(("latefee-", "latehour-", "latebill-")))
 
         # Only the reference build may report the specific terminal source freeze.
         # Preserve its nonzero exit status. The candidate must still reach READY.
@@ -113,9 +108,9 @@ def suite(folder, before, after, group):
 
         if info.exists():
             old = json.loads(info.read_bytes())
-            inputs = ("side", "script", "args", "trace", "dist", "tools")
+            inputs = ("side", "script", "args", "trace", "dist", "tools", "mail")
             same = all(old[k] == record[k] for k in inputs if k != "args") and old["args"] == list(args)
-            if (old.get("code") == 0 or paused(old.get("code")) or delayed_fee(old.get("code"))) and same and all(
+            if (old.get("code") == 0 or paused(old.get("code"))) and same and all(
                 prefix.with_suffix(ext).stat().st_size for ext in (".jsonl", ".memory")
             ):
                 print(name, "already recorded, exit", old["code"], flush=True)
@@ -124,6 +119,8 @@ def suite(folder, before, after, group):
         with info.open("x", encoding="utf8") as f:
             json.dump(record, f)
         settings = env.copy()
+        if mail:
+            settings.update(WATCH_MAIL=mail)
         if trace:
             settings.update(WATCH_TRACE=str(prefix.with_suffix(".trace")), WATCH_TRACE_SECONDS="18")
         command = [sys.executable, __file__, str(prefix), script, str(sides[side]), *map(str, args)]
@@ -134,11 +131,6 @@ def suite(folder, before, after, group):
         info.write_text(json.dumps(record), encoding="utf8")
         if paused(code):
             print(name, "baseline paused (exit 2). Kept all observations.", flush=True)
-        elif delayed_fee(code):
-            sample = json.loads(prefix.with_suffix(".jsonl").read_bytes().splitlines()[-1])
-            if not (sample.get("dispatched") and sample.get("content", {}).get("platform")):
-                raise SystemExit(f"{name} unexpected failure")
-            print(name, "baseline passed the delayed fee (exit 1). Kept the observation.", flush=True)
         elif code:
             raise SystemExit(f"{name} failed. Keep the sample and see {prefix}.log")
         if {p.name: digest(p) for p in sides[side].iterdir() if p.is_file()} != bundles[side]:
@@ -150,7 +142,16 @@ def suite(folder, before, after, group):
         for side in (sides if index % 2 else reversed(sides)):
             run(f"{label}-{index}-{side}", side, script, *args, trace=trace)
 
-    if group == "release":
+    if group == "mail":
+        # Balanced order across 4 independent profiles per condition. No browser overlap.
+        for task, script, args in [("paid", "measure", ("250", 5, "normal")),
+                                   ("watch", "edge-check", (4, "--watch", 250))]:
+            for i, order in enumerate(("0132", "1203", "2310", "3021"), 1):
+                for index in order:
+                    mode = ("base", "off", "ok", "timeout")[int(index)]
+                    side = "before" if mode == "base" else "after"
+                    run(f"{task}-{i}-{mode}", side, script, *args, mail=mode)
+    elif group == "release":
         # A short paired run of the exact release. No sleeping the PC or altering browser throttling.
         for i in (1, 2):
             pair("normal", i, "measure", "10,100,250,1000", 4, "normal")
@@ -205,7 +206,7 @@ def suite(folder, before, after, group):
             run(case, "after", "edge-check", 14 if case == "stale" else 3,
                 "--order" if case == "tail" else "--watch", 250, "--" + case)
     else:
-        raise SystemExit("compare OUTPUT_DIR BEFORE_DIST AFTER_DIST release|latency|soak|idle|trace|recovery")
+        raise SystemExit("compare OUTPUT_DIR BEFORE_DIST AFTER_DIST mail|release|latency|soak|idle|trace|recovery")
 
 
 if __name__ == "__main__":

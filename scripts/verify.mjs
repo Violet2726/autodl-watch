@@ -63,11 +63,16 @@ for (const name of ['AutoDL-Watch-edge.zip', 'AutoDL-Watch-source.zip']) {
 assert.deepEqual(manifest, JSON.parse(await readFile('manifest.json', 'utf8')))
 assert.equal(manifest.background.service_worker, 'worker.js')
 assert.equal(manifest.side_panel.default_path, 'panel.html')
-assert.deepEqual(
-  manifest.content_scripts.map((c) => c.js),
-  [['content.js']]
-)
-assert.ok(manifest.content_security_policy.extension_pages.includes("connect-src 'none'"))
+assert.deepEqual(manifest.content_scripts, [
+  { matches: ['https://www.autodl.com/*'], js: ['content.js'], run_at: 'document_end' }
+])
+const endpoint = 'https://api.emailjs.com/api/v1.0/email/send'
+assert.deepEqual(manifest.content_security_policy, {
+  extension_pages: "default-src 'self'; script-src 'self'; object-src 'none'; connect-src " + endpoint
+})
+assert.deepEqual(manifest.optional_host_permissions, ['https://api.emailjs.com/*'])
+for (const key of ['optional_permissions', 'web_accessible_resources', 'externally_connectable', 'sandbox'])
+  assert.ok(!Object.hasOwn(manifest, key), key)
 for (const file of [
   'docs/architecture.md',
   'docs/audit.md',
@@ -80,8 +85,6 @@ for (const file of [
   assert.ok((await readFile(file, 'utf8')).includes(manifest.version), file + ' 版本与清单不一致')
 assert.equal(manifest.manifest_version, 3)
 assert.deepEqual(manifest.host_permissions, ['https://www.autodl.com/*'])
-assert.deepEqual(manifest.content_scripts[0].matches, manifest.host_permissions)
-assert.equal(manifest.content_scripts[0].run_at, 'document_end')
 assert.deepEqual(manifest.permissions.sort(), [
   'alarms',
   'notifications',
@@ -95,6 +98,13 @@ for (const name of ['panel.html', 'audio.html']) {
     if (name === 'panel.html') {
       assert.equal(window.document.title, manifest.name)
       assert.equal(window.document.querySelector('header strong')?.textContent, manifest.name)
+      assert.equal(
+        window.document.querySelector('header #emailButton')?.getAttribute('aria-controls'),
+        'emailDialog'
+      )
+      assert.equal(window.document.querySelector('#emailDialog #emailKey')?.getAttribute('type'), 'password')
+      for (const id of ['emailService', 'emailTemplate', 'emailKey'])
+        assert.equal(window.document.getElementById(id)?.getAttribute('value'), null)
     }
     const nodes = (query) => [...window.document.querySelectorAll(query)]
     const ids = nodes('[id]').map((e) => e.id)
@@ -116,12 +126,25 @@ for (const name of names.filter((n) => n.endsWith('.js'))) {
   new Script(code)
   assert.doesNotMatch(
     code,
-    /127\.0\.0\.1|localhost|testtarget-|pricesRead|bench-armed|measure-armed|candidateTime|traceSend|showState|measureRows|lockTime|markContent|executeProbe|observeProbe|readBench|storageSpans|measureStorage|measureApi|comparePeer/,
+    /127\.0\.0\.1|localhost|testtarget-|pricesRead|bench-armed|measure-armed|candidateTime|traceSend|showState|measureRows|lockTime|markContent|executeProbe|observeProbe|readBench|storageSpans|measureStorage|measureApi|comparePeer|collectMailStats|prepareMail|service_mock|template_mock/,
     '发行版不得含本地测试代码'
   )
+  // 只扣除工作进程中经过核对的这一处完整调用。第二次 fetch、改址、改参数均失败。
+  let checked = code
+  if (name === 'worker.js') {
+    const allowed =
+      'fetch("' +
+      endpoint +
+      '",{method:"POST",credentials:"omit",redirect:"error",referrerPolicy:"no-referrer",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify({service_id:config.service,template_id:config.template,user_id:key,template_params:{title,message}}),signal:request.signal})'
+    assert.ok(code.includes(allowed), 'EmailJS 调用已改变，必须重新审查权限与字段')
+    checked = code.replace(allowed, '')
+    assert.ok(!checked.includes(endpoint))
+  }
+  if (name === 'content.js' || name === 'audio.js')
+    assert.doesNotMatch(code, /emailjs|emailKey|watch-email|chrome\.storage/i)
   assert.doesNotMatch(
-    code,
-    /\b(fetch|XMLHttpRequest|WebSocket|sendBeacon|EventSource|eval|importScripts|requestSubmit)\b|document\.cookie|chrome\.cookies|\.submit\s*\(/,
+    checked,
+    /\b(fetch|XMLHttpRequest|WebSocket|sendBeacon|EventSource|WebTransport|eval|importScripts|requestSubmit)\b|document\.cookie|chrome\.cookies|\.submit\s*\(/,
     name + ' 中存在不允许的调用'
   )
   if (name === 'content.js') {

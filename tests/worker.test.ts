@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { savedState } from '../src/protocol'
+import { EMAIL_ORIGIN, savedState, type EmailStatus } from '../src/protocol'
 import { runInNewContext } from 'node:vm'
 import assert from 'node:assert/strict'
 import { SITE, LIST, CLONE, CREATE_PROMPT, type State } from '../src/domain'
@@ -43,6 +43,18 @@ function worker(initial = code) {
   let removed!: (id: number) => void
   let replaceTab!: (added: number, removed: number) => void
   const actions: string[] = []
+  const mailbox: { email?: EmailStatus; emailKey?: string } = {}
+  const mail = {
+    grant: false,
+    reads: 0,
+    writes: 0,
+    fail: false,
+    login: false,
+    denied: false,
+    requests: [] as { url: string; options: RequestInit; phase?: string; job?: string }[],
+    respond: async (_request: RequestInit) => new Response('OK'),
+    revoke: () => {}
+  }
   const targets: [string, number, string | undefined][] = []
   const env = {
     tab: 2,
@@ -150,6 +162,23 @@ function worker(initial = code) {
     return { id: env.focusedWindow, focused: env.foreground, state: env.minimized ? 'minimized' : 'normal' }
   }
   const chrome = {
+    permissions: {
+      contains: async (details: { origins: string[] }) =>
+        mail.grant && details.origins.join() === EMAIL_ORIGIN,
+      remove: async () => {
+        mail.revoke()
+        return true
+      },
+      onRemoved: {
+        addListener(fn: (permissions: { origins: string[] }) => void) {
+          mail.revoke = () => {
+            const had = mail.grant
+            mail.grant = false
+            if (had) fn({ origins: [EMAIL_ORIGIN] })
+          }
+        }
+      }
+    },
     sidePanel: { setPanelBehavior: ignore },
     windows: { get: focused },
     action: {
@@ -197,8 +226,16 @@ function worker(initial = code) {
         }
       },
       local: {
-        setAccessLevel: ignore,
-        get: async () => {
+        setAccessLevel: async ({ accessLevel }: { accessLevel: string }) => {
+          assert.equal(accessLevel, 'TRUSTED_CONTEXTS')
+          if (mail.denied) throw Error('no storage access')
+        },
+        get: async (key: string) => {
+          if (key === 'email' || key === 'emailKey') {
+            mail.reads++
+            if (mail.fail) throw Error('mail storage unavailable')
+            return { [key]: structuredClone(mailbox[key]) }
+          }
           env.reads++
           if (env.failRead) throw new Error('read unavailable')
           if (state.job?.phase === 'CONFIRMING') {
@@ -208,7 +245,17 @@ function worker(initial = code) {
           }
           return { state: structuredClone(state) }
         },
+        remove: async (keys: ('email' | 'emailKey')[]) => {
+          for (const key of keys) delete mailbox[key]
+        },
         set: async (o: { state: State }) => {
+          if ('email' in o) {
+            if (mail.fail) throw Error('mail storage unavailable')
+            assert.ok(!('state' in o))
+            Object.assign(mailbox, structuredClone(o))
+            mail.writes++
+            return
+          }
           if (o.state.job?.reopenedList && !state.job?.reopenedList) {
             if (env.failReserve) {
               env.failReserve = false
@@ -378,6 +425,8 @@ function worker(initial = code) {
         }
         if (m.op === 'listen' || m.op === 'unlisten') return true
         const p = structuredClone(clone)
+        if (mail.login && (m.op === 'configure' || m.op === 'inspect'))
+          return { ok: false, kind: '登录', message: '请登录' }
         if (m.op === 'configure' && env.timeoutFirstRead) {
           env.timeoutFirstRead = false
           env.cloneAge = 26001
@@ -426,6 +475,13 @@ function worker(initial = code) {
       structuredClone,
       crypto,
       URL,
+      AbortController,
+      TextDecoder,
+      SyntaxError,
+      fetch: (url: string, options: RequestInit) => {
+        mail.requests.push({ url, options, phase: state.job?.phase, job: state.job?.id })
+        return mail.respond(options)
+      },
       Date,
       clearTimeout,
       console,
@@ -495,6 +551,20 @@ function worker(initial = code) {
   return {
     send,
     env,
+    mail,
+    mailbox,
+    configure(op: string, fields: Record<string, unknown> = {}, sender: Partial<Sender> = {}) {
+      return new Promise<Result>((resolve) => {
+        if (
+          !receive(
+            { channel: 'watch-email', op, ...fields },
+            { frameId: 0, id: 'test', url: testURL, ...sender },
+            resolve
+          )
+        )
+          resolve({})
+      })
+    },
     restart,
     actions,
     alarms,
@@ -2260,7 +2330,7 @@ if (priorDist)
     const prior = readFileSync(join(priorDist, 'worker.js'), 'utf8')
     assert.equal(
       createHash('sha256').update(prior).digest('hex'),
-      '9e6b0b0eb1dd147d3695184f43ad0d5c994dc2fb0e69916e907ad2175ecfdd39'
+      '66f1456078b70d3d22ec57a7c7b9c11425d415b2b955dae9bc0f59666c56e453'
     )
     const results = []
     const expected = {
@@ -2323,6 +2393,8 @@ if (priorDist)
         assert.equal((await w.start()).ok, false)
       }
       assert.equal(w.paid(), sent)
+      assert.equal(w.mail.requests.length, 0)
+      assert.deepEqual(w.mailbox, {})
       results.push([scenario, before.job!.phase, current.job!.phase, sent, w.paid()])
     }
     console.log(JSON.stringify(results))
@@ -2605,5 +2677,340 @@ test('最终来源消息尚未回信时冻结，同一时刻中止并暂停，�
     assert.equal(w.env.notices.includes('发现符合条件的主机'), false)
     assert.equal(w.paid(), 0)
     assert.equal(w.updates.size, 0)
+  }
+})
+
+// 整个工作进程在隔离上下文中执行。邮件请求全部交给内存响应器。
+const route = { service: 'service_mock', template: 'template_mock' }
+async function withMail() {
+  const w = worker()
+  w.mail.grant = true
+  const key = crypto.randomUUID()
+  const result = await w.configure('enable', { ...route, key })
+  assert.ok(result.ok && w.mailbox.email?.enabled)
+  assert.equal(w.mailbox.emailKey, key)
+  assert.ok(!JSON.stringify(result).includes(key))
+  return w
+}
+test('邮箱配置只接受顶层侧栏，禁用时无请求、无业务写入，不暴露公钥', async () => {
+  const w = worker(),
+    initial = structuredClone(w.state),
+    key = crypto.randomUUID()
+  assert.equal((await w.configure('test')).ok, false)
+  assert.equal((await w.configure('enable', { ...route, key })).ok, false)
+  w.mail.grant = true
+  for (const sender of [
+    { id: 'other' },
+    { frameId: 1 },
+    { url: SITE + CLONE, tab: { id: 2 } },
+    { url: 'chrome-extension://test/audio.html' },
+    { documentLifecycle: 'prerender' }
+  ])
+    assert.deepEqual(await w.configure('enable', { ...route, key }, sender), {})
+  for (const extra of [
+    { key: '' },
+    { key: 'https://invalid.local' },
+    { key: 1 },
+    { key: 'x'.repeat(129) },
+    { url: 'x' },
+    { service: 'to@example.invalid' },
+    { template: '../bad' },
+    { to: 'other' },
+    { accessToken: 'x' }
+  ])
+    assert.ok(!(await w.configure('enable', { ...route, key, ...extra })).ok)
+  assert.ok(!(await w.configure('test', { key })).ok)
+  assert.ok(!(await w.configure('enable', route)).ok)
+  w.mail.denied = true
+  assert.ok(!(await w.configure('enable', { ...route, key })).ok)
+  w.mail.denied = false
+  assert.deepEqual(w.mailbox, {})
+  assert.ok((await w.configure('enable', { ...route, key })).ok)
+  w.restart()
+  await flush()
+  assert.equal(w.mail.requests.length, 0)
+  assert.ok((await w.configure('disable')).ok)
+  assert.ok(!w.mail.grant && !w.mailbox.email?.enabled)
+  assert.equal(w.mailbox.emailKey, key)
+  assert.ok(!(await w.configure('test')).ok)
+  w.mail.grant = true
+  assert.ok((await w.configure('enable', route)).ok)
+  const replacement = crypto.randomUUID()
+  assert.ok((await w.configure('enable', { ...route, key: replacement })).ok)
+  const sent = await w.configure('test')
+  assert.equal(w.mail.requests.length, 1)
+  const { url, options } = w.mail.requests[0]
+  assert.equal(url, 'https://api.emailjs.com/api/v1.0/email/send')
+  assert.deepEqual(
+    [options.method, options.credentials, options.redirect, options.referrerPolicy, options.cache],
+    ['POST', 'omit', 'error', 'no-referrer', 'no-store']
+  )
+  const body = JSON.parse(String(options.body))
+  assert.deepEqual(Object.keys(body).sort(), ['service_id', 'template_id', 'template_params', 'user_id'])
+  assert.deepEqual(Object.keys(body.template_params).sort(), ['message', 'title'])
+  assert.equal(body.user_id, replacement)
+  assert.equal(body.service_id, route.service)
+  assert.equal(body.template_id, route.template)
+  assert.match(body.template_params.title, /测试/)
+  assert.equal(w.mailbox.email!.result, 'accepted')
+  assert.ok(!JSON.stringify([w.state, w.mailbox.email, sent]).includes(replacement))
+  w.mail.revoke()
+  await flush()
+  assert.equal(w.mailbox.email!.result, 'revoked')
+  w.mail.grant = true
+  assert.ok(!(await w.configure('test')).ok)
+  assert.ok((await w.configure('clear')).ok)
+  assert.deepEqual(w.mailbox, {})
+  assert.deepEqual(w.state, initial)
+})
+test('邮箱按 HTTP 与 OK 正文共同确认，对授权或配置错误停发，错误正文及原始异常永不回显', async () => {
+  for (const [http, text, expected, stop] of [
+    [200, 'OK', 'accepted'],
+    [200, '"OK"', 'accepted'],
+    [200, '', 'format'],
+    [200, 'html', 'format'],
+    [200, 'x'.repeat(2048), 'format'],
+    [201, 'OK', 'format'],
+    [400, '', 'invalid', true],
+    [401, '', 'denied', true],
+    [402, '', 'quota', true],
+    [403, '', 'denied', true],
+    [404, '', 'invalid', true],
+    [412, '', 'denied', true],
+    [422, '', 'invalid', true],
+    [429, '', 'rate'],
+    [502, '', 'server'],
+    [0, '', 'network']
+  ] as const) {
+    const w = await withMail(),
+      key = w.mailbox.emailKey!
+    w.mail.respond = async () => {
+      if (!http) throw Error(key)
+      return new Response(http === 200 ? text : key, { status: http })
+    }
+    const answer = await w.configure('test')
+    assert.equal(w.mailbox.email!.result, expected)
+    assert.ok(!JSON.stringify([answer, w.state, w.mailbox.email]).includes(key))
+    assert.equal(w.mailbox.email!.enabled, !stop)
+    if (stop) {
+      w.restart()
+      w.env.free = 2
+      await w.start()
+      await flush()
+      assert.equal(w.mail.requests.length, 1)
+      assert.equal(w.paid(), 1)
+    }
+  }
+})
+test('邮箱 6 秒取消请求，工作进程重启不重发，遵守本地限频和 Retry-After', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000000 })
+  const w = await withMail()
+  w.mail.respond = async (o) =>
+    new Promise((_, reject) => o.signal!.addEventListener('abort', () => reject(Error())))
+  const trial = w.configure('test')
+  await flush()
+  const signal = w.mail.requests[0].options.signal!
+  assert.equal((await w.configure('test')).ok, false)
+  t.mock.timers.tick(5999)
+  assert.ok(!signal.aborted)
+  t.mock.timers.tick(1)
+  await trial
+  assert.ok(signal.aborted)
+  assert.equal(w.mailbox.email!.result, 'timeout')
+  w.restart()
+  w.fireAlarm('watch-guard')
+  await flush()
+  assert.equal(w.mail.requests.length, 1)
+  w.mail.respond = async () => new Response(null, { status: 429, headers: { 'Retry-After': '120' } })
+  await w.configure('test')
+  t.mock.timers.tick(61000)
+  assert.equal((await w.configure('test')).ok, false)
+  assert.equal(w.mail.requests.length, 2)
+  t.mock.timers.tick(60000)
+  w.mail.respond = async () => new Response('OK')
+  await w.configure('test')
+  assert.equal(w.mail.requests.length, 3)
+})
+test('邮箱请求挂起不阻塞停止、提交和更换配置，迟到的失败回执不能改写新设置', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000000 })
+  for (const op of ['enable', 'clear', 'disable', 'revoke']) {
+    const w = await withMail()
+    let resolve!: (r: Response) => void
+    const pending = new Promise<Response>((f) => {
+      resolve = f
+    })
+    w.mail.respond = () => pending
+    const test = w.configure('test')
+    await flush()
+    await w.send('start', w.nonPaid('watch'))
+    await w.send('pause')
+    await w.send('stop')
+    assert.equal(w.state.job!.phase, 'STOPPED')
+    w.env.free = 2
+    await w.send('autoScan')
+    t.mock.timers.tick(1300)
+    await w.start()
+    await flush()
+    assert.equal(w.state.job!.phase, 'VERIFYING')
+    assert.equal(w.mail.requests.length, 2)
+    if (op === 'revoke') w.mail.revoke()
+    else await w.configure(op, op === 'enable' ? { ...route, key: crypto.randomUUID() } : {})
+    await flush()
+    assert.ok(w.mail.requests.every((r) => r.options.signal!.aborted))
+    const next = structuredClone(w.mailbox)
+    resolve(new Response('invalid', { status: 403 }))
+    await test
+    await flush()
+    assert.deepEqual(w.mailbox, next)
+    assert.equal(w.paid(), 1)
+  }
+})
+
+test('邮箱只在保存命中后发送，拒绝猜测、渲染重放和已记录实例的二次提醒', async () => {
+  for (const mode of ['watch', 'simulate', 'off']) {
+    const w = mode === 'off' ? worker() : await withMail()
+    w.env.free = 2
+    w.env.failNote = true
+    await w.send('start', w.nonPaid(mode === 'off' ? 'watch' : mode))
+    await flush()
+    assert.equal(w.state.job?.phase, 'READY')
+    assert.equal(w.mail.requests.length, mode === 'watch' ? 1 : 0)
+    if (mode !== 'watch') continue
+    const r = w.mail.requests[0]
+    assert.equal(r.phase, 'READY')
+    assert.equal(r.job, w.state.job.id)
+    const { title, message: content } = JSON.parse(String(r.options.body)).template_params
+    assert.match(title, /符合条件/)
+    assert.match(content, /尚未创建/)
+    for (const field of [
+      w.state.job.id,
+      w.state.job.account,
+      w.state.job.sourceId,
+      w.state.job.source.name,
+      w.state.job.source.machine,
+      w.state.job.picked!.id,
+      w.mailbox.emailKey!
+    ]) {
+      if (field) assert.ok(!content.includes(field) && !title.includes(field))
+    }
+    w.restart()
+    await w.send('autoScan')
+    await w.send('changed', undefined, 2)
+    w.fireAlarm('watch-next')
+    await flush()
+    assert.equal(w.mail.requests.length, 1)
+  }
+})
+test('邮箱缺货监控不读配置，不增加业务写入或唤醒，退避和手动暂停停止静默', async () => {
+  for (const enabled of [false, true]) {
+    const w = enabled ? await withMail() : worker()
+    const before = [w.mail.reads, w.mail.writes]
+    assert.ok((await w.send('start', w.nonPaid('watch'))).ok)
+    const writes = w.env.writes
+    await w.send('changed', undefined, 2)
+    assert.equal(w.env.writes, writes + 1)
+    w.env.free = 2
+    w.env.dropDuringDisk = true
+    await w.send('changed', undefined, 2)
+    assert.equal(w.state.job!.phase, 'BACKOFF')
+    await w.send('pause')
+    assert.equal(w.state.job!.phase, 'PAUSED')
+    w.closeTab(2)
+    await flush()
+    await w.send('stop')
+    await flush()
+    assert.deepEqual([w.mail.reads, w.mail.writes], before)
+    assert.equal(w.mail.requests.length, 0)
+    assert.equal(w.alarms.size, 0)
+  }
+})
+test('邮箱只在首次持久化登录失效、异常、标签关闭及重启暂停时唤起', async () => {
+  for (const issue of ['login', 'identity', 'closed', 'restart', 'interrupted', 'single']) {
+    const w = await withMail()
+    if (issue === 'login') w.mail.login = true
+    await w.send('start', w.nonPaid(issue === 'single' ? 'simulate' : 'watch'))
+    if (issue === 'identity') {
+      w.env.optOutDisk = true
+      await w.send('changed', undefined, 2)
+    }
+    if (issue === 'closed') w.closeTab(2)
+    if (issue === 'restart' || issue === 'interrupted') {
+      if (issue === 'restart') w.env.session = false
+      else w.state.job!.next = 0
+      w.restart()
+    }
+    await flush()
+    if (issue !== 'single') {
+      assert.equal(w.state.job?.phase, issue === 'login' ? 'LOGIN_REQUIRED' : 'PAUSED', issue)
+      assert.equal(w.mail.requests.length, 1, issue)
+      assert.equal(w.mail.requests[0].phase, w.state.job!.phase)
+      assert.match(String(w.mail.requests[0].options.body), issue === 'login' ? /重新登录/ : /已暂停/)
+      w.closeTab(1)
+      await flush()
+      w.restart()
+      await flush()
+      assert.equal(w.mail.requests.length, 1)
+    } else assert.equal(w.mail.requests.length, 0)
+  }
+})
+test('邮箱在已点击和未获回执时区分提示，不泄露订单，回读失败重启只核对一次', async () => {
+  for (const outcome of ['clicked', 'offline', 'restart', 'write']) {
+    const w = await withMail()
+    w.env.free = 2
+    w.env.offline = outcome === 'offline'
+    w.env.failVerify = outcome === 'restart'
+    w.env.failWrite = outcome === 'write'
+    await w.start()
+    await flush()
+    if (outcome === 'write') {
+      assert.equal(w.paid(), 0)
+      assert.ok(w.mail.requests.every((r) => r.phase === 'PAUSED'))
+      continue
+    }
+    if (outcome === 'restart') {
+      assert.equal(w.state.job!.phase, 'CONFIRMING')
+      assert.equal(w.mail.requests.length, 0)
+      w.env.failVerify = false
+      w.restart()
+      await flush()
+    }
+    assert.equal(w.mail.requests.length, 1, outcome)
+    assert.equal(w.mail.requests[0].phase, 'VERIFYING')
+    const data = JSON.parse(String(w.mail.requests[0].options.body)).template_params
+    assert.match(data.message, outcome === 'clicked' ? /已点击创建和继续/ : /可能已经计费/)
+    assert.doesNotMatch(data.title + data.message, /创建成功|迁移成功|已完成迁移|已受理|https:|@/)
+    assert.ok(!data.message.includes(w.state.job!.sourceId) && !data.message.includes(w.state.job!.account))
+    w.restart()
+    await w.send('autoScan')
+    assert.equal((await w.start()).ok, false)
+    await w.send('review', '已核实抢到')
+    await flush()
+    assert.equal(w.paid(), 1)
+    assert.equal(w.mail.requests.length, 1)
+    assert.equal(w.state.job!.phase, 'RECORDED')
+  }
+})
+test('邮箱异常不影响订单锁、任务结果或本地提醒', async () => {
+  for (const issue of ['malformed', 'read', 'server', 'offline', 'timeout']) {
+    const w = await withMail()
+    w.env.free = 2
+    if (issue === 'read') w.mail.fail = true
+    else if (issue === 'malformed') w.mailbox.email!.next = -2
+    else
+      w.mail.respond = async (options) => {
+        if (issue === 'offline') throw Error(w.mailbox.emailKey)
+        if (issue === 'timeout')
+          return new Promise((_, reject) => options.signal!.addEventListener('abort', () => reject(Error())))
+        return new Response(null, { status: 503 })
+      }
+    await w.start()
+    await flush()
+    assert.equal(w.paid(), 1)
+    assert.equal(w.state.job!.phase, 'VERIFYING')
+    assert.match(w.env.notices.join(), /核对/)
+    assert.ok(!JSON.stringify(w.state).includes(w.mailbox.emailKey!))
+    assert.equal((await w.start()).ok, false)
+    await w.configure('clear')
+    assert.equal(w.paid(), 1)
   }
 })

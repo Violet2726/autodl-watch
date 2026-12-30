@@ -1,4 +1,4 @@
-# AutoDL Watch 1.4.0 网页适配
+# AutoDL Watch 1.5.1 网页适配
 
 扩展仅操作 `https://www.autodl.com` 上的可见网页。定位依据是页面路径、控件关系、列名、选中状态和可见文本。表头、身份或费用无法唯一核实时，停止相关操作。
 
@@ -112,3 +112,14 @@
 - 本地夹具能验证控制顺序、DOM 识别和防重复逻辑。页面结构已改变、未登录、触发验证或出现未知费用时，需要本人介入。报价区域只接受当前已知两项的可见内容，新增说明也可能使任务安全暂停。
 - 未实测账号身份的全局唯一性、真实收费弹窗、付费源盘、平台受理时间、迁移成功率、库存服务端推送机制及授权限频。扩展只知道浏览器何时观测到了网页变化。
 - 浏览器版本、站点样式和系统负载均会影响结果。[测量方法与原始数据](test-report.md)列出范围。
+
+## EmailJS 依据与边界
+
+2026 年 12 月 30 日核对官方说明、已登录的服务和模板页面，并在本人授权范围内向固定的本人邮箱试发一封。下列信息不包含个人配置。
+
+- [免费计划](https://www.emailjs.com/pricing/)当前包含每月 200 次请求和 2 个模板，注册无需信用卡，用完不自动收取超额费用。用户使用自己的账号和额度。发件邮箱有独立限制，选用收费服务时需自行核对成本。没有承诺第三方的价格永不改变。
+- [发件服务](https://www.emailjs.com/docs/user-guide/connecting-email-services/)由用户自行连接，低频个人提醒可以使用已有邮箱。扩展不部署后端、SMTP 或中转。官方控制台可以设置通用 SMTP，也可以选择支持的个人邮箱服务。
+- [模板字段](https://www.emailjs.com/docs/tutorial/creating-email-template/)控制收件人。使用固定 To Email，并在正文里使用默认转义的[双花括号变量](https://www.emailjs.com/docs/user-guide/dynamic-variables-templates/)。扩展只提供文本值，最终排版由用户模板决定。
+- [发送接口](https://www.emailjs.com/docs/rest-api/send/)使用 HTTPS POST 和 JSON，文档标示每秒 1 次请求，成功示例为 200 和 OK。显式指定服务和模板可以避免用户切换默认发件服务后影响本配置。扩展不使用私钥，不查询云端历史。收到其他结果时采取保守处理，不能从单个 HTTP 码准确判断每一种账号问题。
+- [公开标识的用途](https://www.emailjs.com/docs/faq/is-it-okay-to-expose-my-public-key/)是触发预定义模板。知道调用参数的人可能借用该模板，应固定收件人、避免开放动态抄送与自动回复。按[隐私说明](https://www.emailjs.com/legal/privacy-policy/)可能保存请求及元数据，免费计划价格表列出的邮件历史为 7 天。可在模板设置中检查历史记录策略。
+- [可选权限](https://developer.chrome.com/docs/extensions/reference/api/permissions)在用户手势中申请，支持撤销事件。[本地存储](https://developer.chrome.com/docs/extensions/reference/api/storage)限制为受信任环境。[扩展网络请求](https://developer.chrome.com/docs/extensions/develop/concepts/network-requests)由后台发出，[内容安全策略](https://developer.chrome.com/docs/extensions/reference/manifest/content-security-policy)进一步限制[匹配路径](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy)。依据[后台生命周期](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle)，不能依赖内存常驻，也不对送达作保证。
