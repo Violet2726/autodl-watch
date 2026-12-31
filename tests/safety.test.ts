@@ -2,8 +2,8 @@ import test from 'node:test'
 import { diagnostic, CREATE_PROMPT, type Command } from '../src/domain'
 import assert from 'node:assert/strict'
 import { batch, jobSnapshot, reply, savedState } from '../src/protocol'
-import { money, presets, reasons, validate, verifyQuote } from '../src/filters'
-import { account, inspectSafety, readClone, readList, summary } from '../src/content/dom'
+import { hourly, money, presets, reasons, validate, verifyQuote } from '../src/filters'
+import { account, inspectSafety, memberRate, readClone, readList, summary } from '../src/content/dom'
 import { execute } from '../src/content/actions'
 import { clone, list, host, install, paidCard, listMarkup, markup, plan, source, adaMarkup } from './fixture'
 
@@ -1226,4 +1226,217 @@ test('只有库存错误可携带严格的未点击回执，不能由其他故�
   for (const kind of ['网络', '身份', '费用', '登录', '加载', '网页']) assert.ok(!reply({ ...drop, kind }))
   for (const notClicked of [true, [], ['task'], ['task', ''], ['', 'doc'], ['task', 'doc', 'extra']])
     assert.ok(!reply({ ...drop, notClicked }))
+})
+
+test('待报价单价和整单跨过首个稳定窗口分批出现，仍能完成一次试选', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  const row = document.querySelector('tbody tr')!
+  const price = row.querySelector('.price span')!
+  price.textContent = '待报价'
+  const button = row.querySelector('input')!
+  button.checked = false
+  row.querySelector('label')!.setAttribute('aria-checked','false')
+  document.querySelector('.sum .num')!.textContent = '-'
+  let clicks = 0
+  const timers: ReturnType<typeof setTimeout>[] = []
+  t.after(() => timers.forEach(clearTimeout))
+  button.onchange = () => {
+    ++clicks
+    row.querySelector('label')!.setAttribute('aria-checked','true')
+    timers.push(setTimeout(() => { price.textContent = '￥3.10' }, 280))
+    timers.push(setTimeout(() => {
+      const bill = document.querySelector('.pay-wrap')!
+      const next = bill.cloneNode(true) as HTMLElement
+      next.querySelector('.sum .num')!.textContent = '6.20'
+      bill.replaceWith(next)
+    }, 490))
+  }
+  const result = await execute({
+    op: 'select', account: await account(), plan, documentKey: 'current', sourceId: source.id,
+    expected: { ...host, at: Date.now(), selected: false, cents: null }, until: Date.now() + 10000
+  }, new AbortController().signal)
+  assert.equal(clicks, 1)
+  assert.ok(result.kind === 'clone' && result.hosts[0].cents === 310 && result.hosts[0].selected)
+})
+
+test('纯库存不要求未设置的规格和价格列，显式条件缺少证据时不报命中', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  const accountId = await account()
+  const cmd = { op: 'inspect' as const, account: accountId, sourceId: source.id, plan, until: Date.now() + 8000 }
+  const run = (criteria = plan) => execute({ ...cmd, plan: criteria, mode: 'watch' }, new AbortController().signal)
+  const row = document.querySelector<HTMLTableRowElement>('tbody tr')!
+  const header = document.querySelector<HTMLTableRowElement>('thead tr')!
+  header.cells[4].hidden = row.cells[4].hidden = true
+  const noCpu = await run()
+  assert.ok(noCpu.kind === 'clone' && noCpu.hosts.length === 1)
+  for (const i of [8,5,4]) { row.deleteCell(i); header.deleteCell(i) }
+  const filtered = await run({...plan,driver:'600',cuda:'13',minExpand:80})
+  assert.ok(filtered.kind==='clone' && filtered.hosts[0].expand===80 && filtered.hosts[0].cents===null)
+  row.cells[5].textContent = 'CUDA：13.2'
+  row.cells[4].textContent = '可扩容：80GB'
+  const minimal = await run({ ...plan, cuda: '13', minExpand: 80 })
+  assert.ok(minimal.kind === 'clone' && minimal.hosts[0].cuda === '13.2' && minimal.hosts[0].expand === 80)
+  for (const i of [5,4]) { row.deleteCell(i); header.deleteCell(i) }
+  const found = await run()
+  assert.ok(found.kind==='clone' && found.hosts.length===1 && found.hosts[0].free===2)
+  assert.equal(found.hosts[0].cpu, null)
+  for(const patch of [{driver:'600'}, {cuda:'13'}, {minExpand:1}]) await assert.rejects(run({...plan,...patch}), /硬盘|驱动|列/)
+  await assert.rejects(execute({ ...cmd, mode:'simulate' }, new AbortController().signal), /每GPU分配|列/)
+  row.cells[3].textContent = '9 / 4'
+  await assert.rejects(run(), /库存/)
+})
+
+test('等待补价时出现日费、掉卡或超时都不能通过，不重选、不点击创建', async (t) => {
+  for (const reason of ['费用', '库存', '无报价']) {
+    const w = install()
+    t.after(() => w.close())
+    const row = document.querySelector<HTMLTableRowElement>('tbody tr')!
+    const unit = row.querySelector('.price span')!
+    unit.textContent = '待报价'
+    const sums = document.querySelectorAll('.sum .num')
+    let clicks = 0
+    document.addEventListener('click', () => { clicks++ })
+    const args = { op: 'select' as const, account: await account(), plan,
+      expected: { ...host, at: Date.now(), cents: null }, documentKey: 'current', sourceId: source.id,
+      until: Date.now() + 10000 }
+    const result = execute(args, new AbortController().signal)
+    const timer = setTimeout(() => {
+      if (reason === '库存') row.cells[3].textContent = '0 / 4'
+      if (reason === '费用') {
+        unit.textContent = '￥3.20'
+        setTimeout(() => { sums[1].textContent = '0.01' }, 75)
+      }
+    }, 320)
+    t.after(() => clearTimeout(timer))
+    if (reason === '无报价') await assert.rejects(result, /报价未同步/)
+    else await assert.rejects(result, { kind: reason })
+    assert.equal(clicks, 0)
+  }
+})
+
+test('整份费用区域暂时卸载后重新挂载，缺少日费期间不能误用旧账单', async (t) => {
+  const w = install()
+  t.after(() => w.close())
+  const bill = document.querySelector('.sum')!
+  const day = bill.querySelectorAll('.num')[1]
+  bill.remove()
+  const key = await account()
+  let ready = false
+  day.textContent = '-'
+  const timers = [
+    setTimeout(() => document.querySelector('.pay-wrap')!.prepend(bill), 260),
+    setTimeout(() => { day.textContent = '0.00'; ready = true }, 500)
+  ]
+  t.after(() => timers.forEach(clearTimeout))
+  const result = await execute({
+    op: 'select', account:key, plan, sourceId: source.id, documentKey:'current',
+    expected:{ ...host, at: Date.now() }, until: Date.now() + 8000
+  }, new AbortController().signal)
+  assert.ok(ready && result.kind === 'clone' && result.hosts[0].selected)
+})
+
+const billExample = '我的会员折扣：9.5折 * 价格计算公式：（原价 - 优惠券优惠金额）× 会员折扣\n' +
+  '计费项 原价 优惠金额 最终价格 实例 ￥6.28/时 ￥- 0.00/时 ￥5.97/时 ￥6.28/时\n' +
+  '付费数据盘 ￥0.00/日 ￥- 0.00/日 ￥0.00/日 ￥0.00/日'
+
+test('折扣整单精确到分，禁止按一分误差放行、忽略优惠券或复用其他浮层', (t) => {
+  const w = install()
+  t.after(() => w.close())
+  const trigger = document.createElement('span')
+  trigger.setAttribute('aria-describedby','rate')
+  const tip = document.createElement('div')
+  tip.id = 'rate'
+  tip.setAttribute('role','tooltip')
+  tip.textContent = billExample
+  document.body.append(trigger, tip)
+  const offer = { ...host, cents:298, discount:[314,95] as [number,number] }
+  assert.equal(hourly(offer, 1), 298)
+  assert.equal(hourly(offer, 2), 597)
+  const accepts = (row: unknown) => reply({
+    ok: true, page: { ...clone, documentKey: 'doc', documentAt: 10000, hosts: [row] }
+  })
+  assert.ok(accepts(offer))
+  assert.ok(!accepts({ ...offer, selected: false }))
+  for (const discount of [[314, 96], [314, 95, 1], [314, 95.1], [314, 0], null])
+    assert.ok(!accepts({ ...offer, discount }))
+  assert.equal(hourly({ ...offer, discount:[314,96] }, 2), null)
+  assert.equal(hourly({ ...offer, discount:[Number.MAX_SAFE_INTEGER,95] }, 2), null)
+  assert.throws(() => verifyQuote({ ...host, cents:298 }, plan, host.at, { ...summary(), hour:597 }))
+  verifyQuote(offer, plan, host.at, { ...summary(), hour:597 })
+  assert.equal(memberRate(trigger,628,597),95)
+  assert.equal(memberRate(trigger,628,598),undefined)
+  assert.equal(memberRate(trigger,629,597),undefined)
+  for (const text of [billExample + '其他收费', billExample.replace('0.00/时','0.01/时'),
+    billExample.replace('0.00/日','0.01/日'), billExample.replace('×','+')]) {
+    tip.textContent = text
+    assert.equal(memberRate(trigger,628,597),undefined)
+  }
+  tip.textContent = billExample
+  trigger.setAttribute('aria-describedby','other')
+  assert.equal(memberRate(trigger,628,597),undefined)
+  trigger.setAttribute('aria-describedby','rate')
+  tip.after(tip.cloneNode(true))
+  assert.equal(memberRate(trigger,628,597),undefined)
+})
+
+test('会员价只在单价与整机取整不同的点选阶段读取明细，模拟终检重新核实金额', async (t) => {
+  const w = install(markup.replace('￥3.20','￥2.98').replace('￥3.50','￥3.14').replace('6.40','5.97'))
+  t.after(() => w.close())
+  const trigger = document.createElement('span')
+  trigger.className = 'price-tooltip'
+  trigger.textContent = '费用明细'
+  document.querySelector('.sum .unit')!.after(trigger)
+  const tip = document.createElement('div')
+  tip.id = 'rate'
+  tip.setAttribute('role','tooltip')
+  tip.textContent = billExample
+  let opens = 0
+  trigger.onmouseenter = () => {
+    ++opens
+    setTimeout(() => {
+      trigger.setAttribute('aria-describedby','rate')
+      document.body.append(tip)
+    }, 90)
+  }
+  trigger.onmouseleave = () => tip.remove()
+  const input = { account:await account(), documentKey:'present', sourceId:source.id,
+    plan, until: Date.now()+12000, expected:{...host, cents:298, at:Date.now()} }
+  const signal = new AbortController().signal
+  const result = await execute({...input, op:'select'},signal)
+  assert.ok(result.kind === 'clone')
+  const [expected] = result.hosts
+  assert.equal(hourly(expected,2),597)
+  assert.ok(!tip.isConnected)
+  const final = await execute({...input, op:'recheck', expected},signal)
+  assert.ok(final.kind === 'clone' && hourly(final.hosts[0],2) === 597)
+  assert.equal(opens,1)
+  document.querySelector('.sum .num')!.textContent = '5.98'
+  await assert.rejects(execute({...input, op:'recheck',expected},signal), {kind:'费用'})
+})
+
+test('费用区变化后即使折扣浮层已经出现，也要等待新账单稳定并拦住迟到日费', async (t) => {
+  const w = install(markup.replace('￥3.20','￥2.98').replace('￥3.50','￥3.14').replace('6.40','5.97'))
+  t.after(() => w.close())
+  const trigger = document.createElement('span')
+  trigger.className = 'price-tooltip'
+  trigger.textContent = '费用明细'
+  trigger.setAttribute('aria-describedby','price-id')
+  document.querySelector('.sum .unit')!.after(trigger)
+  trigger.onmouseenter = () => {
+    setTimeout(() => { document.querySelector('.sum .num')!.textContent = '5.97' }, 15)
+    setTimeout(() => {
+      const tip = document.createElement('div')
+      tip.id = 'price-id'
+      tip.setAttribute('role','tooltip')
+      tip.textContent = billExample
+      document.body.append(tip)
+    }, 40)
+    setTimeout(() => { document.querySelectorAll('.sum .num')[1].textContent = '0.01' }, 90)
+  }
+  await assert.rejects(execute({
+    op:'select', account:await account(), documentKey:'current', sourceId:source.id, plan,
+    expected:{...host,cents:298,at:Date.now()},until:Date.now()+6000
+  },new AbortController().signal), /日费/)
 })

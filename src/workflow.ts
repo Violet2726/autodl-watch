@@ -3,7 +3,7 @@ import {
   CREATE_PROMPT,
   Fault,
   ReaderDisconnected,
-  StockLossBeforeClick,
+  BeforeClick,
   busy,
   resumable,
   sameList,
@@ -35,7 +35,6 @@ export interface Ports {
   reload(tab: number): Promise<void>
   waitTab(tab: number, kind: 'list' | 'clone'): Promise<void>
   notify(title: string, message: string, event?: TaskNotice): Promise<void>
-  activeClone(tab: number): Promise<boolean>
   readJob(verify: (saved: Job) => boolean): Promise<Job | undefined>
   cancelled(): boolean
 }
@@ -172,6 +171,9 @@ export class Workflow {
       '加载'
     )
     const expired = received - inventoryAt >= FRESH
+    // 页面返回了当时有效的库存，却在回信途中超时。不能借此推断官网没有刷新按钮。
+    if (expired && cmd.op === 'reloadCheck' && cmd.refresh)
+      check(sent - inventoryAt >= FRESH, '库存回复途中已过期，未使用原表', '加载')
     check(received >= sent, '系统时间发生回拨，请校准后继续', '任务')
     check(received - sent <= FRESH, '读取主机耗时超过 25 秒，未使用本轮数据', '加载')
     check(
@@ -249,19 +251,9 @@ export class Workflow {
     }
     const saved = await io.readJob(verify)
     check(saved, '无法核实本次提交记录', '任务')
-    // 仅本次尚未调用 confirmOnce 的执行栈能证明未发送。重启后不得走此分支。
     const dispatch = io.now()
-    if (io.cancelled() || dispatch < now || dispatch >= Math.min(j.until, h.at + FRESH)) {
-      delete j.attempted
-      delete j.picked
-      j.phase = dispatch >= j.until ? 'STOPPED' : 'PAUSED'
-      j.reason = io.cancelled() ? '已在发送创建前取消，未下单' : '时限或报价已失效，未发送创建，请重新核对'
-      await io.save(j, '警告')
-      if (j.phase === 'PAUSED' && !io.cancelled() && continuous(j))
-        await this.notify('pause', '选机任务暂停', j.reason)
-      return
-    }
-    this.alive(j)
+    if (io.cancelled() || dispatch < now || dispatch >= Math.min(j.until, h.at + FRESH))
+      throw new BeforeClick('任务', '时限或报价已失效，未发送创建，请重新核对')
     const submitted = verifyPage(
       await io.ask(j.tab, {
         op: 'confirmOnce',
@@ -273,9 +265,6 @@ export class Workflow {
         expected: h,
         plan: j.plan,
         until: j.until
-      }).catch((error) => {
-        if (error instanceof StockLossBeforeClick && !io.cancelled()) delete j.attempted
-        throw error
       }),
       j
     )
@@ -428,7 +417,6 @@ export class Workflow {
   private async readRound(j: Job, g: Guard, why: Trigger, refreshAt: number, initial?: Page) {
     const io = this.io
     const routine = why === 'alarm' && listening(j)
-    const resumedWait = why === 'resume' && continuous(j) && j.checks > 0 && j.next > 0
     const probe = { ...g, diskGB: j.source?.diskGB, mode: j.mode }
     const checking = why === 'resume' || why === 'alarm'
     j.next = 0
@@ -436,7 +424,7 @@ export class Workflow {
     if (checking) check(j.tab >= 0, '导航未完成，请停止后重新开始')
     if (why === 'change') {
       const page = await this.inventory(j, { ...probe, op: 'inspect' })
-      if (page.expired || (j.last > 0 && page.received - j.last >= FRESH)) return
+      if (page.expired) return
       return page
     }
     let replaced: string | undefined
@@ -446,34 +434,23 @@ export class Workflow {
       await this.phase(j, 'NAVIGATING', '进入克隆选机页')
       await io.ask(j.tab, { ...g, op: 'enter' })
       await io.waitTab(j.tab, 'clone')
-    } else if (initial?.kind === 'clone' && initial.documentAt &&
-      io.now() - (initial.inventoryAt ?? initial.documentAt) >= FRESH) {
-      // 有官网控件就留在原文档，先同步指定条件再取新库存。
-      const current = await this.inventory(j, {
-        ...probe, op: 'reloadCheck', refresh: true, documentKey: initial.documentKey
-      })
-      if (current.refreshed) {
-        check(!current.expired, '刷新库存期间页面已过期，本轮未采用原表', '加载')
-        return current
-      }
-      replaced = initial.documentKey
-    } else if (checking) {
+    } else if (checking || (initial?.kind === 'clone' && initial.documentAt &&
+      io.now() - (initial.inventoryAt ?? initial.documentAt) >= FRESH)) {
+      // 到期（含退避恢复）先接住当前库存。单轮继续只换过期表，提前继续绝不提前刷新。
+      const refresh = initial || !continuous(j) ? 'expired' : io.now() >= refreshAt ? 'due' : undefined
       const live = await this.inventory(j, {
-        ...probe,
-        op: 'reloadCheck',
-        refresh: (routine || resumedWait) && io.now() >= refreshAt ? true : undefined
+        ...probe, op: 'reloadCheck', refresh, ...(initial && { documentKey: initial.documentKey })
       })
-      check(!routine || live.configured, '网页筛选条件已变化，请恢复原条件后继续', '配置')
-      const stale = live.expired || (j.last > 0 && live.received - j.last >= FRESH)
       if (live.refreshed) {
         check(!live.expired, '刷新库存期间页面已过期，本轮未采用原表', '加载')
         return live
       }
-      if (live.configured && !stale && live.hosts.some((h) => matches(h, j.plan, live.received, probe.diskGB, j.mode)))
-        return live
-      // 单轮没有定时刷新，但用户明确继续时必须替换过期文档。持续任务遵守已有期限。
-      if (continuous(j) ? io.now() >= refreshAt : live.expired) replaced = live.documentKey
-      else if (continuous(j) && stale) return
+      check(!routine || live.configured, '网页筛选条件已变化，请恢复原条件后继续', '配置')
+      // 暂停期间可能已换成新文档。以本表的证据起点判断，不拿上次检查时间代替表龄。
+      if (!live.expired && live.configured && (refresh !== 'due' ||
+          live.hosts.some((h) => matches(h, j.plan, live.received, probe.diskGB, j.mode)))) return live
+      if (!refresh && live.expired) return
+      if (refresh === 'due' || live.expired) replaced = live.documentKey
     }
     this.alive(j)
     if (replaced) {
@@ -557,8 +534,6 @@ export class Workflow {
       if (read.status === 'rejected') throw read.reason
       const selection = read.value
       const selected = selection.hosts.find((h) => h.selected)
-      check(await io.activeClone(j.tab), '请先定位至当前选机页', '网页')
-      this.alive(j)
       const ready = io.now()
       if (selected && (!selected.enabled || selected.free < j.plan.count)) throw new Fault('库存', '选机时空闲不足')
       check(selected && sameMachine(first, selected) && !selection.expired &&
@@ -583,6 +558,21 @@ export class Workflow {
       const end = checked.preparedAt && checked.preparedAt >= ready && checked.preparedAt <= at ? checked.preparedAt : at
       await this.phase(j, 'READY', '匹配至提交准备 ' + (end - j.last) + ' 毫秒 · 未提交')
     } catch (error) {
+      // 只在锁定的这次执行中接受本地未派发、或未被取消的同文档未点击证明。
+      // 清锁写入失败时由外层重新加载盘上记录，不再把本轮内存状态写回。
+      if (j.phase === 'CONFIRMING' && error instanceof BeforeClick &&
+          (error.kind !== '库存' || !io.cancelled())) {
+        delete j.attempted
+        delete j.picked
+        if (error.kind !== '库存') {
+          j.phase = io.now() >= j.until ? 'STOPPED' : 'PAUSED'
+          j.reason = io.cancelled() ? '已在发送创建前取消，未下单' : error.message
+          await io.save(j, '警告')
+          if (j.phase === 'PAUSED' && !io.cancelled() && continuous(j))
+            await this.notify('pause', '选机任务暂停', j.reason)
+          return
+        }
+      }
       if (j.attempted !== undefined) {
         j.phase = 'VERIFYING'
         j.next = 0

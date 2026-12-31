@@ -62,7 +62,10 @@ function host(v: unknown): v is Host {
     text(v.cuda) &&
     text(v.cpuModel) &&
     (v.vram === null || (typeof v.vram === 'number' && Number.isFinite(v.vram) && v.vram > 0)) &&
-    [v.cpu, v.memory, v.disk, v.expand, v.cents].every((n) => n === null || int(n))
+    [v.cpu, v.memory, v.disk, v.expand, v.cents].every((n) => n === null || int(n)) &&
+    (v.discount === undefined || (v.selected && Array.isArray(v.discount) && v.discount.length === 2 &&
+      int(v.cents, 1) && int(v.discount[0], 1) && int(v.discount[1], 1, 99) &&
+      hourly({ cents: v.cents, discount: [v.discount[0], v.discount[1]] }, 1) !== null))
   )
 }
 function rows<T extends { id: string }>(v: unknown, isRow: (r: unknown) => r is T): v is T[] {
@@ -381,7 +384,7 @@ export function command(v: unknown): asserts v is Command {
   if (v.op === 'configure' || v.op === 'inspect' || v.op === 'reloadCheck') {
     check(v.diskGB === undefined || int(v.diskGB, 1), error)
     check(v.mode === undefined || v.mode === 'watch' || v.mode === 'once' || v.mode === 'simulate', error)
-    check(v.refresh === undefined || (v.op === 'reloadCheck' && v.refresh === true), error)
+    check(v.refresh === undefined || (v.op === 'reloadCheck' && (v.refresh === 'due' || v.refresh === 'expired')), error)
     check(v.documentKey === undefined || (v.op === 'reloadCheck' && nonempty(v.documentKey, 64)), error)
     return
   }

@@ -145,7 +145,9 @@ export async function account() {
   return lastKey
 }
 function table(root: Element, names: string[], target?: string) {
-  const heads = all(one(root, 'table.el-table__header', '表头'), 'th').map(compact)
+  // 隐藏的展示列仍占用实际列号，不能把右边的单元格错当作库存。
+  const header = one(root, 'table.el-table__header', '表头')
+  const heads = Array.from(header.querySelectorAll('th'), (cell) => visible(cell) ? compact(cell) : '')
   const positions = names.map((n) =>
     unique(
       heads.flatMap((x, i) => (x === n ? [i] : [])),
@@ -428,7 +430,7 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
     choices: opts.map((x) => x.input.value)
   }
 }
-export function price(cell: HTMLElement) {
+export function price(cell: HTMLElement, original = false) {
   const prices = all(cell, '.price-slot .price')
   if (prices.length !== 1 || getComputedStyle(prices[0]).textDecorationLine.includes('line-through'))
     return null
@@ -440,8 +442,24 @@ export function price(cell: HTMLElement) {
     getComputedStyle(e).textDecorationLine.includes('line-through')
   )
   if (lines.length !== 1 + struck.length || struck.some((s, i) => txt(s) !== lines[i + 1])) return null
-  const match = /^[￥¥](\d+(?:\.\d{1,2})?)\/时$/.exec(lines[0])
+  if (original && struck.length !== 1) return null
+  const match = /^[￥¥](\d+(?:\.\d{1,2})?)\/时$/.exec(lines[original ? 1 : 0])
   return match ? money(match[1]) : null
+}
+// 只认可当前明细入口关联的唯一可见浮层。原价、最终价、零券和零磁盘费用都要对应。
+export function memberRate(trigger: HTMLElement, original: number, hour: number) {
+  const id = trigger.getAttribute('aria-describedby')
+  if (!id) return
+  const tips = all(document, '[role=tooltip]').filter(t => t.id === id)
+  if (tips.length !== 1) return
+  const line = compact(tips[0]).replaceAll('¥', '￥')
+  const prefix = /^我的会员折扣：([1-9])(?:\.(\d))?折/.exec(line)
+  if (!prefix) return
+  const perHour = (cents: number) => '￥' + (cents / 100).toFixed(2) + '/时'
+  const gross = perHour(original)
+  const expected = prefix[0] + '*价格计算公式：（原价-优惠券优惠金额）×会员折扣计费项原价优惠金额最终价格实例' +
+    gross + '￥-0.00/时' + perHour(hour) + gross + '付费数据盘￥0.00/日￥-0.00/日￥0.00/日￥0.00/日'
+  if (line === expected) return Number(prefix[1]) * 10 + Number(prefix[2] ?? 0)
 }
 export function tableMatches(models: string[]) {
   const { rows, cells } = table(one(document, '.machine-table', '主机表'), ['算力型号/显存'])
@@ -465,9 +483,14 @@ export function hostRows(
   { probe, target, diagnostics }: HostRead = {}
 ) {
   const root = one(document, '.machine-table', '主机表')
-  const { rows, positions, cells } = table(root, [
-    '主机ID', '算力型号/显存', '空闲GPU', '每GPU分配', 'CPU型号', '硬盘', '驱动/CUDA', '价格(单卡)'
-  ], target)
+  const watch = probe?.mode === 'watch'
+  const needDisk = !watch || !!probe.plan.minExpand
+  const needVersions = !watch || !!(probe.plan.driver || probe.plan.cuda)
+  const columns = ['主机ID', '算力型号/显存', '空闲GPU']
+  if (needDisk) columns.push('硬盘')
+  if (needVersions) columns.push('驱动/CUDA')
+  if (!watch) columns.push('每GPU分配', 'CPU型号', '价格(单卡)')
+  const { rows, positions, cells } = table(root, columns, target)
   const [idColumn, gpuColumn, stockColumn] = positions
   const minFree = probe?.plan.count ?? 0
   const result: { host: Host; label: HTMLElement }[] = []
@@ -512,16 +535,19 @@ export function hostRows(
     if (i < start) continue
     const quantity = stock(row)
     if (winner || quantity.free < minFree) continue
-    const [alloc, cpuModel, disk, versions, cost] = cells(row, 3)
+    const details = cells(row, 3)
+    const disk = needDisk && details[0]
+    const versions = needVersions && details[Number(needDisk)]
+    const [, , alloc, cpuModel, cost] = details
     const label = unique([...row.querySelectorAll<HTMLElement>('label[role=radio]')], '主机单选框')
     const radio = unique([...label.querySelectorAll<HTMLInputElement>('input[type=radio]')], '主机控件')
     check(radio.checked === (label.getAttribute('aria-checked') === 'true'), '主机选中状态尚未同步', '加载')
-    const ram = newline < 0 ? '' : spec.slice(newline + 1).trim()
+    const ram = watch || newline < 0 ? '' : spec.slice(newline + 1).trim()
     check(validModel(model) && !ram.includes('\n'), '主机编号或型号结构变化')
-    const vram = /^(\d+(?:\.\d+)?)GB$/.exec(ram)
-    const hardware = /^CPU：\s*(\d+)\s*核\s*内存：\s*(\d+)\s*GB$/.exec(txt(alloc))
-    const capacity = /^数据盘：\s*(\d+)\s*GB(?:\s*SSD)?\s*可扩容：\s*(\d+)\s*GB$/.exec(txt(disk))
-    const capabilities = /^驱动：\s*(\S*)\s*CUDA：\s*(\S*)$/.exec(txt(versions))
+    const vram = ram ? /^(\d+(?:\.\d+)?)GB$/.exec(ram) : null
+    const hardware = !watch && /^CPU：\s*(\d+)\s*核\s*内存：\s*(\d+)\s*GB$/.exec(txt(alloc))
+    const capacity = disk && /^(?:数据盘：\s*(\d+)\s*GB(?:\s*SSD)?\s*)?可扩容：\s*(\d+)\s*GB$/.exec(txt(disk))
+    const capabilities = versions ? /^(?:驱动：\s*(\S*?)\s*)?(?:CUDA：\s*(\S*))?$/.exec(txt(versions)) : null
     const host: Host = {
       id, gpu: model, vram: vram && Number(vram[1]) > 0 ? Number(vram[1]) : null,
       ...quantity,
@@ -530,10 +556,11 @@ export function hostRows(
       region: c.region, billing: c.billing,
       cpu: hardware ? Number(hardware[1]) : null,
       memory: hardware ? Number(hardware[2]) : null,
-      cpuModel: txt(cpuModel).replace(/\s+/g, ' '),
-      disk: capacity ? Number(capacity[1]) : null,
+      cpuModel: watch ? '' : txt(cpuModel).replace(/\s+/g, ' '),
+      disk: !watch && capacity && capacity[1] ? Number(capacity[1]) : null,
       expand: capacity ? Number(capacity[2]) : null,
-      driver: capabilities?.[1] ?? '', cuda: capabilities?.[2] ?? '',
+      driver: (!watch || probe.plan.driver) ? capabilities?.[1] ?? '' : '',
+      cuda: (!watch || probe.plan.cuda) ? capabilities?.[2] ?? '' : '',
       cents: null, at
     }
     const entry = { host, label }
@@ -555,7 +582,7 @@ export function readClone(account: string, g?: Guard, options: HostRead = {}): C
   const { rows, scanned } = hostRows(c, options)
   return { ...c, hosts: rows.map((x) => x.host), ...(options.probe && { scanned }), at: Date.now() }
 }
-export function summary() {
+export function summary(sum = one(document, '.pay-wrap .sum', '费用摘要')) {
   const details = one(document, '.desc-right', '实例规格')
   const items = all(details, '.item').map((el) => ({ el, labels: all(el, '.ins-label').map(txt) }))
   const get = (s: string) =>
@@ -569,7 +596,6 @@ export function summary() {
         s + '字段'
       )
     )
-  const sum = one(document, '.pay-wrap .sum', '费用摘要')
   check(
     ['.pay-mode', '.num', '.rmb', '.unit'].every((selector) => all(sum, selector).length === 2) &&
       txt(sum).match(/[￥¥元]/g)?.length === 2,

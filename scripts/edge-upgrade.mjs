@@ -205,8 +205,8 @@ async function run(folder, setup) {
   const manifest = JSON.parse(read('manifest.json'))
   assert.equal(manifest.name, 'AutoDL Watch')
   if (setup) {
-    assert.equal(manifest.version, '1.8.4')
-    const sha = '50093ef8f758083e19d9b1830bc835aa8af41178412c945ae6cbdaa8da45abe6'
+    assert.equal(manifest.version, '1.9.0')
+    const sha = '5129fa88ddd37ad289f3a2f49330ebb35ab1b3b3ae4e3a901fb62f5300c37664'
     assert.equal(createHash('sha256').update(read('worker.js')).digest('hex'), sha)
   } else assert.equal(manifest.version, JSON.parse(readFileSync('manifest.json', 'utf8')).version)
   const result = Promise.withResolvers()

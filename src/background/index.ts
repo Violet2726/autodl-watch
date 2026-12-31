@@ -27,7 +27,6 @@ import {
   acceptDocument,
   ask,
   cancel,
-  foreground,
   limit,
   openList,
   reload,
@@ -263,7 +262,6 @@ function ports(s: State, token: number, previousDocument?: string, documentId?: 
       previousDocument = undefined
     },
     cancelled,
-    activeClone: async (id) => !!(await foreground(id)),
     async readJob(verify) {
       // 即使存档格式合法，只有与本次提交相符的盘上记录才能交还写入权。
       unreadable = true
@@ -419,7 +417,7 @@ async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefine
     }
     const detail = s.bind?.tab === id && s.bind.page.kind === 'clone' && s.bind.page.hosts.length
     page = await ask(id, refresh ? { op: 'scan' } : {
-      op: 'scanReady', summary: summary && !detail && !sameTab && path === CLONE ? true : undefined
+      op: 'scanReady', summary: summary && !detail && !sameTab?.started && path === CLONE ? true : undefined
     })
     const latest = await activeTab()
     check(id === latest?.id && latest.url === tab.url, '页面发生切换，请等待读取新页面', '加载')

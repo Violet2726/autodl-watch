@@ -27,8 +27,8 @@ export class Fault extends Error {
 }
 // 仅由后台消息投递失败产生，网页返回的业务错误不能伪造这一类型。
 export class ReaderDisconnected extends Fault {}
-// 仅用于本次确认指令执行到点击之前就发现缺货。普通库存报错不能解除提交保护。
-export class StockLossBeforeClick extends Fault {}
+// 只由当前执行栈构造。尚未发送，或同任务同文档明确证实点击前掉卡。
+export class BeforeClick extends Fault {}
 export function check(ok: unknown, message: string, kind: Issue = '网页'): asserts ok {
   if (!ok) throw new Fault(kind, message)
 }
@@ -60,6 +60,7 @@ export interface Host {
   driver: string
   cuda: string
   cents: number | null
+  discount?: [originalCents: number, percent: number]
   at: number
 }
 export type Mode = 'simulate' | 'watch' | 'once'
@@ -154,7 +155,7 @@ export type Command =
   | ({ op: 'enter' } & Guard)
   | ({ op: 'configure' } & Probe)
   | ({ op: 'inspect' } & Probe)
-  | ({ op: 'reloadCheck'; refresh?: true; documentKey?: string } & Probe)
+  | ({ op: 'reloadCheck'; refresh?: 'due' | 'expired'; documentKey?: string } & Probe)
   | ({ op: 'recheck'; expected: Host; documentKey: string } & Guard)
   | ({ op: 'select'; expected: Host; taskId?: string; documentKey: string } & Guard)
   | ({

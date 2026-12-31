@@ -94,6 +94,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Edge replaced bill with delayed charge failed' }
     node.exe --import tsx scripts/edge-mini.mjs (Join-Path $stage 'edge')
     if ($LASTEXITCODE -ne 0) { throw 'Edge mini window test failed' }
+    node.exe --import tsx scripts/edge-order.mjs (Join-Path $stage 'edge') --restore
+    if ($LASTEXITCODE -ne 0) { throw 'Edge recovery or dispatch boundary failed' }
     node.exe --import tsx scripts/edge-order.mjs (Join-Path $stage 'edge') --alerts
     if ($LASTEXITCODE -ne 0) { throw 'Edge simulation and stock alert test failed' }
     node.exe --import tsx scripts/edge-order.mjs (Join-Path $stage 'edge')

@@ -44,8 +44,18 @@ export function money(raw: string): number | null {
   const cents = Number(m[1] + (m[2] ?? '').padEnd(2, '0'))
   return Number.isSafeInteger(cents) ? cents : null
 }
-export function hourly(h: Host, count: number) {
+export function hourly(h: Pick<Host, 'cents' | 'discount'>, count: number) {
   if (h.cents === null || !Number.isSafeInteger(h.cents) || h.cents <= 0) return null
+  // 会员价可能由整机原价一次打折。百分之一分只用于精确运算，最终金额按分比较。
+  if (h.discount) {
+    const [original, percent] = h.discount
+    const unit = original * percent
+    if (!Number.isSafeInteger(original) || original <= h.cents ||
+        !Number.isInteger(percent) || percent < 1 || percent >= 100 ||
+        !Number.isSafeInteger(unit * count + 50) || Math.floor((unit + 50) / 100) !== h.cents)
+      return null
+    return Math.floor((unit * count + 50) / 100)
+  }
   const total = h.cents * count
   return Number.isSafeInteger(total) && total > 0 ? total : null
 }
@@ -168,7 +178,8 @@ export function sameMachine(a: Host, b: Host) {
 }
 // 已锁定的记录和弹窗仍须与当时看到的完整报价相同。
 export const sameOffer = (a: Host, b: Host) =>
-  sameMachine(a, b) && a.cents === b.cents && a.vram === b.vram && a.cpuModel === b.cpuModel &&
+  sameMachine(a, b) && a.cents === b.cents &&
+  a.discount?.[0] === b.discount?.[0] && a.discount?.[1] === b.discount?.[1] && a.vram === b.vram && a.cpuModel === b.cpuModel &&
   a.expand === b.expand && a.driver === b.driver && a.cuda === b.cuda
 // 仅用于展示去重，不参与时效、库存或交易核实。
 export const sameRow = (a: Host, b: Host) =>

@@ -4,7 +4,7 @@
 
 **[下载正式版扩展](https://github.com/Violet2726/autodl-watch/releases/latest/download/AutoDL-Watch-edge.zip)**　[正式版源码](https://github.com/Violet2726/autodl-watch/releases/latest/download/AutoDL-Watch-source.zip)　[发布说明](https://github.com/Violet2726/autodl-watch/releases/latest)　[使用指南](docs/user-guide.md)　[测试报告](docs/test-report.md)
 
-v1.9.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
+v1.9.1 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 
 **打开侧栏就会自动读取。** 需要更新官网数据时，点一次「读取当前页」。若网页正在加载，扩展会等待新页面并接着读取，无需重复刷新。安装或更新前已经打开的旧网页可能需要点一次该按钮。
 
@@ -84,7 +84,7 @@ v1.9.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 > [!WARNING]
 > **单次抢卡按开机时平台价计费至关机。** 报价可能变化，扩展不能锁价。停止监控、关闭浏览器和达到时限都不会关机。用完请到官网关机并核对[计费规则](https://autodl.com/docs/price/)。
 
-- 按网页顺序选机。创建前核实单卡现价乘卡数与整机配置费完全一致，日费为零。变价会重新核对。请让选机页保持前台。
+- 按网页顺序选机。创建前精确核对整机配置费和零日费。若多卡会员折扣按整机取整，须从官网「费用明细」复算原价、折扣和最终价。变价会重新核对。请让选机页保持前台。
 - 复制数据盘时按启动时「查看详情」中的配置容量筛选，只选免费数据盘够大的目标，不操作付费扩容。等卡期间的源盘变化不会被发现。开始新任务前核对来源，数据盘复制进度请到官网确认。
 - 仅自动通过一次[已识别的 GPU 兼容提示](docs/research.md#创建确认与结果)。费用弹窗和未知提示请在官网核对。点击创建本身就可能产生费用。
 - 创建前明确掉卡，持续任务按原间隔继续等卡，不计入异常。锁已写入时，只有原文档明确证实本次尚未点击且已缺货，才可以继续等卡。点击创建后即使提示库存不足，也可能已有订单。本安装保留提交记录并阻止再次付费。请先[核对官网订单和新实例](docs/user-guide.md#核对结果)。创建、可用和复制完成需分别确认。重要数据请独立备份。

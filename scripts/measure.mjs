@@ -17,6 +17,7 @@ assert.ok(Number.isInteger(+repeats) && +repeats >= 1 && +repeats <= 1000)
 assert.ok(
   [
     'normal',
+    'slowWindow',
     'simulate',
     'simulateWait',
     'watch',
@@ -291,13 +292,16 @@ function contentProbe(light, profileObservers) {
     if (m.op === 'measure') reply({ times, counts, reads, queries, prices: globalThis.pricesRead })
   })
 }
-function workerProbe() {
+function workerProbe(windowDelay) {
   globalThis.probeTime = () => performance.timeOrigin + performance.now()
   let messages = []
   const api = []
   globalThis.measureApi = async (name, method, ...args) => {
     const t = probeTime()
     const result = await chrome[name][method](...args)
+    // 只在对照组中给每次活动窗口查询的回执注入相同等待，分别核算调用次数与真实等待。
+    if (windowDelay && name === 'windows' && method === 'get')
+      await new Promise((done) => setTimeout(done, windowDelay))
     api.push([name + '.' + method, t, probeTime()])
     return result
   }
@@ -703,6 +707,7 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
             finalRead: last ? ms(last.end - last.t) : 0,
             finalChecks: counts.recheckStart ?? 0,
             bytes: messages.reduce((b, m) => b + m.bytes, 0),
+            windowCalls: api.filter(([name])=>name==='windows.get').length,
             wire: messages.map((m) => [m.op, ms(m.t - start), m.end ? ms(m.end - m.t) : null, m.bytes]),
             queries,
             prices,
@@ -949,7 +954,7 @@ const { output } = await runEdgeTrial(dist, {
         worker.includes('lockTime=') &&
         worker.includes('candidateTime=')
     )
-    write('worker.js', '(' + workerProbe + ')();\n' + worker)
+    write('worker.js', '(' + workerProbe + ')(' + (scenario === 'slowWindow' ? 90 : 0) + ');\n' + worker)
     // 此夹具手动绑定每份文档，禁用额外的侧栏跟随，保留真实面板状态更新。
     const panel = read('panel.js')
       .replace('chrome.tabs?.onActivated', 'false')

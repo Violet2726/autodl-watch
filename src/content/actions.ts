@@ -1,7 +1,7 @@
 import {
   check,
   Fault,
-  StockLossBeforeClick,
+  BeforeClick,
   CLONE,
   LIST,
   CREATE_PROMPT,
@@ -22,6 +22,8 @@ import {
   inventoryAt,
   loadingSelector,
   markInventory,
+  memberRate,
+  price,
   enabled,
   exact,
   gpuLabelsReady,
@@ -30,7 +32,6 @@ import {
   inspectSafety,
   one,
   options,
-  price,
   readClone,
   readList,
   listReady,
@@ -148,6 +149,10 @@ function safeClick(
   active(signal)
   node.click()
 }
+function hover(element: HTMLElement, show: boolean) {
+  for (const type of show ? ['mouseenter', 'mouseover'] : ['mouseout', 'mouseleave'])
+    element.dispatchEvent(new MouseEvent(type, { view: window, bubbles: type === 'mouseover' || type === 'mouseout' }))
+}
 async function scanList(key: string, diskFor: string, signal: AbortSignal) {
   const rows = sourceRows()
   const initial = rows.find(({ source }) => source.id === diskFor)
@@ -157,8 +162,7 @@ async function scanList(key: string, diskFor: string, signal: AbortSignal) {
   const owner = accountLabel()
   let diskGB: number | undefined
   try {
-    for (const type of ['mouseenter', 'mouseover'])
-      button.dispatchEvent(new MouseEvent(type, { view: window, bubbles: type === 'mouseover' }))
+    hover(button, true)
     await until(
       () => {
         inspectSafety(false, true)
@@ -189,8 +193,7 @@ async function scanList(key: string, diskFor: string, signal: AbortSignal) {
     current.source.diskGB = diskGB
     return readList(key, checked)
   } finally {
-    for (const type of ['mouseout', 'mouseleave'])
-      button.dispatchEvent(new MouseEvent(type, { view: window, bubbles: type === 'mouseout' }))
+    hover(button, false)
   }
 }
 async function enter(g: Guard, signal: AbortSignal) {
@@ -515,6 +518,18 @@ function selectedRow(id: string) {
   if (row && txt(one(row, '.machineId', '已选主机编号')) === id) return row
 }
 const QUOTE_QUIET = 120
+// 报价可能分批重绘。只忽略刷新按钮及其他行，替换目标行或整份账单都要重新计时。
+function quoteDelay(row: Element | null) {
+  return (records?: MutationRecord[]) => {
+    if (row?.isConnected && records?.every(({ target }) => {
+      const el = target.nodeType === 1 ? (target as Element) : target.parentElement
+      if (el?.closest('.filter-item > button.refresh-inventory')) return true
+      const other = el?.closest('.machine-table tbody tr')
+      return other?.isConnected && other !== row
+    })) return
+    return QUOTE_QUIET
+  }
+}
 type Selection = Extract<Command, { op: 'select' | 'recheck' | 'confirmOnce' }>
 async function selectHost(g: Selection, h: Host, signal: AbortSignal) {
   const c = assertCriteria(g)
@@ -545,20 +560,7 @@ async function selectHost(g: Selection, h: Host, signal: AbortSignal) {
     },
     signal,
     10000,
-    (records) => {
-      // 其他行的变化与当前报价无关。换表、当前行或费用区有变化时仍重新计时。
-      if (
-        row?.isConnected &&
-        records?.every(({ target }) => {
-          const el = target.nodeType === 1 ? (target as Element) : target.parentElement
-          if (el?.closest('.filter-item > button.refresh-inventory')) return true
-          const other = el?.closest('.machine-table tbody tr')
-          return other?.isConnected && other !== row
-        })
-      )
-        return
-      return QUOTE_QUIET
-    },
+    quoteDelay(row),
     scope,
     '主机选中'
   )
@@ -692,7 +694,7 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
     if (Date.now() < inventoryAt() + FRESH || !button || !cmd.refresh) {
       const probe = readClone(key, cmd, { probe: cmd })
       if (probe.hosts.length || cmd.refresh) assertCriteria(cmd, probe)
-      if (!cmd.refresh || !button || (probe.hosts.length && Date.now() < inventoryAt() + FRESH)) return probe
+      if (!button || !cmd.refresh || ((cmd.refresh === 'expired' || probe.hosts.length) && Date.now() < inventoryAt() + FRESH)) return probe
     } else if (cmd.documentKey) {
       // 仅启动指令带有绑定文档键，日常监控绝不重设用户改动的条件。
       await configure({ ...cmd, op: 'configure' }, signal)
@@ -753,6 +755,7 @@ type ConfirmCommand = Extract<Command, { op: 'confirmOnce' }>
 // 选机与创建之间允许平台正常变价。只复读同一行及费用摘要，不重复点击。
 async function checkedSelection(g: Selection, expected: Host, signal: AbortSignal, modal?: HTMLElement) {
   const owner = accountLabel()
+  let detail: HTMLElement | undefined
   function read() {
     active(signal)
     inspectSafety(modal)
@@ -766,47 +769,74 @@ async function checkedSelection(g: Selection, expected: Host, signal: AbortSigna
     check(sameMachine(expected, selected), '选中主机或规格已变化', '配置')
     const mismatch = reasons(expected, g.plan, now)[0]
     if (mismatch) throw new Fault('配置', '库存复核未通过，' + mismatch)
+    const bills = all(document, '.pay-wrap .sum')
+    const quote = bills.length ? summary(unique(bills, '费用摘要')) : undefined
+    if (quote && quote.day !== null) check(quote.day === 0, '日费非零，请核对磁盘及其他费用', '费用')
+    const count = g.plan.count
+    // 舍入范围只决定是否值得查明细。没有原价和完整公式证明，不接受任何金额误差。
+    if (count > 1 && selected.cents && quote?.hour && quote.hour !== selected.cents * count &&
+        Math.abs(quote.hour - selected.cents * count) * 2 <= count) {
+      const row = selectedRow(selected.id)
+      const original = row && price(row, true)
+      if (original && original > selected.cents) {
+        if (g.op === 'select') {
+          const [trigger] = all(bills[0], 'span.price-tooltip')
+          if (trigger && !detail) {
+            detail = trigger
+            hover(trigger, true)
+          }
+          const percent = trigger && trigger === detail && memberRate(trigger, original * count, quote.hour)
+          if (percent) selected.discount = [original, percent]
+        } else if (expected.discount?.[0] === original && expected.cents === selected.cents) {
+          // 本次点选已核准折扣。终检重新读取同机原价、单价、整机价和零日费。
+          selected.discount = expected.discount
+        }
+      }
+    }
     if (modal) check(sameOffer(expected, selected), '点击创建后报价变化，请本人核对，不再自动继续', '费用')
-    return { page, selected, quote: summary() }
+    return { page, selected, quote }
   }
-  let current = read()
-  const total = hourly(current.selected, g.plan.count)
-  if (g.op === 'select' && total === null && current.quote.day === 0)
-    throw new Fault('费用', '已点选主机，平台尚未提供有效单价')
-  if (
-    !modal &&
-    total !== null &&
-    current.quote.hour !== null &&
-    current.quote.day === 0 &&
-    (total !== current.quote.hour || (g.op !== 'select' && !sameOffer(expected, current.selected)))
-  ) {
-    // 选机已等过一次。仅在仍未对齐或后续复核重新变价时，再等账单稳定。
-    let seen = current.selected.cents
-    await until(
-      () => {
-        inspectSafety()
-        check(owner === accountLabel(), '核价时账号已变化', '身份')
-        const row = selectedRow(expected.id)
-        check(row, '选中主机已变化，请重新核对', '网页')
-        const cents = price(row),
-          quote = summary()
-        check(quote.day === 0 && cents && quote.hour !== null, '日费或价格无法核实，请核对官网', '费用')
-        const stable = seen === cents && cents * g.plan.count === quote.hour
-        seen = cents
-        return stable
-      },
-      signal,
-      1600,
-      QUOTE_QUIET,
-      one(document, '.pay-wrap', '费用区域'),
-      '网页报价同步'
-    )
-    current = read()
-    check(current.selected.cents === seen, '网页报价仍在变化，请重新核价', '费用')
+  try {
+    let current = read()
+    const aligned = () => {
+      const total = hourly(current.selected, g.plan.count)
+      return total !== null && current.quote?.hour === total && current.quote.day === 0
+    }
+    if (!modal && (!aligned() || (g.op !== 'select' && !sameOffer(expected, current.selected)))) {
+      // 已选中但单价、整单或两者还没同步。只在变化后复读，首个窗口也覆盖终检时的变价。
+      const quiet = quoteDelay(selectedRow(expected.id) ?? null)
+      // 点选已经通过稳定窗口。仅浮层在选机区外出现，不必重复等待整单。
+      let stable = g.op === 'select' ? detail?.closest('.create-wrap') : undefined
+      let first = true
+      await until(
+        () => {
+          first = false
+          current = read()
+          return aligned()
+        },
+        signal,
+        1600,
+        (records) => {
+          if (!records) return first ? QUOTE_QUIET : undefined
+          if (!quiet(records)) return
+          if (stable?.isConnected && detail?.isConnected && records.every(r => !stable!.contains(r.target))) return 0
+          stable = undefined
+          return QUOTE_QUIET
+        },
+        document.documentElement,
+        new Fault('费用', '报价未同步或折扣明细不符，请核对官网费用')
+      )
+      const seen = current.selected
+      current = read()
+      check(sameOffer(current.selected, seen), '网页报价仍在变化，请重新核价', '费用')
+    }
+    active(signal)
+    check(current.quote, '缺少费用摘要，请在官网核对', '费用')
+    verifyQuote(current.selected, g.plan, Date.now(), current.quote)
+    return current
+  } finally {
+    if (detail) hover(detail, false)
   }
-  active(signal)
-  verifyQuote(current.selected, g.plan, Date.now(), current.quote)
-  return current
 }
 async function checkAndSubmit(cmd: ConfirmCommand | Extract<Command, { op: 'recheck' }>, signal: AbortSignal) {
   const owner = accountLabel()
@@ -820,7 +850,7 @@ async function checkAndSubmit(cmd: ConfirmCommand | Extract<Command, { op: 'rech
     if (cmd.op === 'confirmOnce' && error instanceof Fault && error.kind === '库存' &&
         !signal.aborted && !used.has(document) && accountLabel() === owner &&
         document.visibilityState === 'visible' && document.readyState === 'complete')
-      throw new StockLossBeforeClick('库存', error.message)
+      throw new BeforeClick('库存', error.message)
     throw error
   })
   check(

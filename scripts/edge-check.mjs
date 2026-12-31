@@ -1137,17 +1137,12 @@ if (replay) {
       assert.equal(r.attempted, false)
       assert.equal(round, rounds)
       const attempts = events.filter((e) => e.key === 'selected')
-      if (version === '1.8.4') {
-        assert.equal(attempts.length, 1)
-        assert.ok(!r.match && r.phase === 'BACKOFF' && r.errors === 1)
-      } else {
-        assert.equal(attempts.length, 2)
-        assert.equal(r.phase, 'READY')
-        assert.equal(r.errors, 0)
-        assert.equal(r.match, 'Z2机')
-        assert.equal(r.checks, rounds + 2)
-        assert.ok(Number(attempts[1].time) >= Number(events.find((e) => e.key === 'returned').time))
-      }
+      assert.equal(attempts.length, 2)
+      assert.equal(r.phase, 'READY')
+      assert.equal(r.errors, 0)
+      assert.equal(r.match, 'Z2机')
+      assert.equal(r.checks, rounds + 2)
+      assert.ok(Number(attempts[1].time) >= Number(events.find((e) => e.key === 'returned').time))
     } else {
       assert.equal(r.phase, 'READY')
       assert.equal(r.errors, 0)

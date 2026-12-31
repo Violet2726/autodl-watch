@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AutoDL Watch",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "description": "为已关机的 AutoDL 容器匹配同地区 GPU 主机。默认模拟检查，可选择监控提醒或授权单次付费克隆。非官方扩展。",
   "permissions": ["storage", "alarms", "sidePanel", "notifications", "offscreen"],
   "host_permissions": ["https://www.autodl.com/*"],

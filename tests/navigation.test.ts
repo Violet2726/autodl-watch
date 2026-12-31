@@ -296,7 +296,7 @@ async function refreshFixture() {
   mask.getBoundingClientRect = () => new w.DOMRect(0, 0, 100, 50)
   const ctrl = new AbortController()
   const cmd = { op: 'reloadCheck' as const, account: await account(), sourceId: source.id, plan,
-    until: Date.now() + 60000, refresh: true as const }
+    until: Date.now() + 60000, refresh: 'due' as const }
   const run = () => execute(cmd, ctrl.signal)
   const start = () => {
     button.disabled = true
@@ -494,4 +494,32 @@ test('接管过期且型号不符的克隆页只在启动时同步筛选，不�
   const page = await execute({ ...cmd, documentKey: 'initial' }, signal)
   assert.ok(page.kind === 'clone' && page.refreshed && page.hosts[0].free === 2)
   assert.deepEqual(order, ['filter','refresh'])
+})
+
+test('单轮继续有时效才复用现表，过期也必须等官网冷却后原地刷新', async (t) => {
+  const { w, button, mask, stock, cmd, ctrl, start } = await refreshFixture()
+  t.after(() => w.close())
+  const run = () => execute({ ...cmd, refresh: 'expired' }, ctrl.signal)
+  let clicks = 0
+  button.onclick = () => {
+    clicks++
+    start()
+    setTimeout(() => {
+      stock.textContent = '2 / 4'
+      mask.remove()
+    }, 25)
+  }
+  await run()
+  assert.equal(clicks, 0)
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 30000 })
+  button.disabled = true
+  button.setAttribute('aria-busy','true')
+  const active = run()
+  await new Promise(r => setTimeout(r, 45))
+  assert.equal(clicks, 0)
+  button.disabled = false
+  button.setAttribute('aria-busy','false')
+  const page = await active
+  assert.ok(page.kind === 'clone' && page.refreshed && page.hosts[0].free === 2)
+  assert.equal(clicks, 1)
 })

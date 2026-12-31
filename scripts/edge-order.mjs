@@ -8,7 +8,8 @@ import { adaMarkup, listMarkup, paidCard, source } from '../tests/fixture.ts'
 const dir = process.argv[2] || 'dist'
 const alerts = process.argv[3] === '--alerts'
 const delayed = process.argv[3] === '--source'
-assert.ok(alerts || delayed || !process.argv[3])
+const restore = process.argv[3] === '--restore'
+assert.ok(alerts || delayed || restore || !process.argv[3])
 const card = paidCard()
 const plan = { ...card.plan, interval: 1 }
 const auth = scope(createHash('sha256').update('fixture').digest('hex'), source.id, plan, true)
@@ -116,6 +117,9 @@ function clonePage(prompt, stage) {
       mark('available')
       // 官网可能自行预选。即使有已选行，也不该由提醒任务点选或核价。
       if (stage === 'clone') {
+        // 监控只依赖库存列，移除非必要表头和单元格。
+        for (const tr of [document.querySelector('thead tr'), row])
+          while (tr.cells.length > 4) tr.deleteCell(-1)
         radio.checked = true
         label.setAttribute('aria-checked','true')
       }
@@ -125,10 +129,35 @@ function clonePage(prompt, stage) {
       refresh.disabled = false
     }, 1100)
   }
+  if (stage === 'before') {
+    const detail = hour.querySelector('.price-tooltip')
+    detail.onmouseenter = () => {
+      const tip = document.createElement('div')
+      tip.id = 'rate'
+      tip.setAttribute('role','tooltip')
+      detail.setAttribute('aria-describedby',tip.id)
+      tip.textContent = '我的会员折扣：9.5折 * 价格计算公式：（原价 - 优惠券优惠金额）× 会员折扣' +
+        '计费项 原价 优惠金额 最终价格 实例 ￥7.00/时 ￥- 0.00/时 ￥6.65/时 ￥7.00/时' +
+        '付费数据盘 ￥0.00/日 ￥- 0.00/日 ￥0.00/日 ￥0.00/日'
+      document.body.append(tip)
+    }
+    detail.onmouseleave = () => document.getElementById('rate')?.remove()
+  }
   radio.onchange = () => {
     mark('selected')
     label.setAttribute('aria-checked','true')
-    price.textContent = '￥3.20'
+    if (stage === 'continue') {
+      hour.querySelector('.num').textContent = '-'
+      setTimeout(() => { price.textContent = '￥3.20'; mark('unit') }, 280)
+      setTimeout(() => {
+        hour.querySelector('.num').textContent = '6.40'
+        sum.replaceWith(sum.cloneNode(true))
+        mark('bill')
+      }, 480)
+    } else if (stage === 'before') {
+      price.textContent = '￥3.33'
+      hour.querySelector('.num').textContent = '6.65'
+    } else price.textContent = '￥3.20'
   }
   function shortage() {
     mark('shortage')
@@ -236,9 +265,30 @@ async function panel(site, id, plan, scope, entry, mode) {
       authorization: { issued: Date.now(), scope, platformAllowed: true, acceptPlatformRate: true } }
     const request = (op, revision, job) =>
       chrome.runtime.sendMessage({ channel: 'watch-panel', op, revision, job, input })
+    const single = entry === 'resume'
+    if (single || entry === 'backoff') {
+      delete input.authorization
+      input.mode = 'simulate'
+      input.permission = !single
+    }
     if (!(await request('start', s.revision)).ok) throw Error('启动失败')
+    if (input.mode === 'simulate') {
+      const stale = await wait(s => s.job.phase === (single ? 'PAUSED' : 'BACKOFF'))
+      if (stale.job.checks || stale.job.attempted) throw Error('预期首次加载失败')
+      const begin = single ? Date.now() : stale.job.next
+      if (single && !(await request('resume', stale.revision, stale.job.id)).ok) throw Error('继续失败')
+      const {job} = await wait(s => s.job.phase === 'READY')
+      if (job.authorization || job.attempted || !job.picked || job.checks !== 1) throw Error('恢复后状态异常')
+      return out({ phase:job.phase, start:begin })
+    }
+    if (entry === 'focus') {
+      const {job} = await wait(s => ['PAUSED','VERIFYING'].includes(s.job.phase))
+      return out({phase:job.phase, locked:!!job.attempted})
+    }
     const done = await wait((s) => s?.job?.phase === 'VERIFYING' && s.job.lastError)
     const { job, revision } = done
+    if (entry === 'before' && (job.picked?.cents !== 333 || job.picked.discount?.join() !== '350,95'))
+      throw Error('整机折扣证明未随订单保存')
     for (const op of ['start','resume','forget']) {
       if ((await request(op, revision, job.id)).ok) throw Error('未阻止 ' + op)
     }
@@ -249,18 +299,30 @@ async function panel(site, id, plan, scope, entry, mode) {
   } catch (e) { out({ error: String(e) }) }
 }
 
-const cases = delayed ? [['source', 'simulate']] : alerts
+const cases = restore ? [['backoff'], ['resume'], ['focus']] : delayed ? [['source', 'simulate']] : alerts
   ? [['list','simulate'],['clone','simulate'],['list','watch'],['clone','watch']]
   : [['before'],['create'],['continue']]
 for (const [stage, mode] of cases) {
   const trace = {}
-  let lists = 0
+  let lists = 0, clones = 0
   const result = await runEdgeTrial(dir, {
     timeout: 36000,
     prepare({site, read, write}) {
       for (const name of ['content.js','worker.js']) {
         let code = read(name).replaceAll('https://www.autodl.com', site)
           .replaceAll('www.autodl.com','本地站点')
+        if (restore && name === 'content.js') {
+          // 仅回环副本。首轮同步筛选时注入一次加载失败，令原文档年龄超过 25 秒。
+          code = code.replace('async function execute(cmd,signal){',
+            '$&if(cmd.op==="configure" && document.getElementById("interrupt")){document.documentElement.dataset.stale="1";throw new Fault("加载","模拟加载超时")}')
+            .replace('documentAt=()=>Math.floor(window.performance.timeOrigin)',
+              '$&-(document.documentElement.dataset.stale?30000:0)')
+          assert.ok(code.includes('dataset.stale?30000'))
+          code = 'chrome.runtime.onMessage.addListener(m=>{if(m.op==="confirmOnce")new Image().src="/event?key=sent&t="+Date.now()});\n'+code
+        }
+        if (stage === 'focus' && name === 'worker.js') {
+          code = 'const getWin=chrome.windows.get;chrome.windows.get=async id=>{const w=await getWin(id);return (await chrome.storage.local.get("state")).state.job?.phase==="CONFIRMING"?{...w,focused:false}:w};\n'+code
+        }
         if (stage === 'before' && name === 'content.js')
           code = 'chrome.runtime.onMessage.addListener(m=>{if(m.op==="confirmOnce")document.dispatchEvent(new Event("lose-stock"))});\n' + code
         if (!mode) code = code.replace(/async function notify\([^)]*\)\s*\{/, '$& return [];')
@@ -288,14 +350,37 @@ for (const [stage, mode] of cases) {
             '<script>(' + delayedSource + ')(' + JSON.stringify(listMarkup) + ')</script>')
         }
         return res.end(shell+listMarkup+'<script>('+sourcePage+')('+JSON.stringify(source.id)+','+(stage==='list')+','+(mode==='watch')+')</script>')
-      } else if (url.pathname === '/cloneInstance')
-        return res.end(shell+(mode === 'simulate' ? card.html : card.html.replace('2 / 4','0 / 4'))+'<script>('+clonePage+')('+
+      } else if (url.pathname === '/cloneInstance') {
+        clones++
+        const interrupted = restore && stage !== 'focus' && clones === 1
+        const full = mode === 'simulate' || (restore && !interrupted)
+        return res.end(shell+(interrupted ? '<i id="interrupt"></i>' : '')+
+          (full ? card.html : card.html.replace('2 / 4','0 / 4'))+'<script>('+clonePage+')('+
           JSON.stringify(adaMarkup)+','+JSON.stringify(stage)+')</script>')
+      }
       res.end()
     }
   })
   const data = JSON.parse(result.output)
   assert.equal(trace.power, undefined)
+  if (restore) {
+    const prior = result.version === '1.9.0'
+    assert.ok(!data.error, data.error)
+    assert.equal(trace.sent, undefined)
+    assert.equal(trace.create, undefined)
+    assert.equal(trace.continue, undefined)
+    assert.equal(trace.selected.length, 1)
+    if (stage === 'focus') {
+      assert.deepEqual(data, {phase:prior ? 'VERIFYING' : 'PAUSED', locked:prior})
+    } else {
+      assert.equal(data.phase, 'READY')
+      assert.equal(clones, prior ? 2 : 1)
+      assert.equal(trace.refresh?.length ?? 0, prior ? 0 : 1)
+      assert.ok(trace.selected[0] >= data.start)
+    }
+    console.log(JSON.stringify({version:result.version,stage,clones,...data,trace}))
+    continue
+  }
   if (mode) {
     const hit = mode === 'watch'
     assert.deepEqual(data, {mode, checks:hit ? 2 : 1, phase:'READY', ...(hit ? {} : {disk:20,cents:320}),
@@ -320,5 +405,9 @@ for (const [stage, mode] of cases) {
   for (const key of ['refresh','available','selected','create','shortage'])
     assert.equal(trace[key]?.length, before && key === 'selected' ? 2 : 1, key)
   assert.equal(trace.continue?.length ?? 0, stage === 'create' ? 0 : 1)
+  if (stage === 'continue') {
+    assert.ok(trace.unit[0] > trace.selected[0] && trace.bill[0] > trace.unit[0])
+    assert.ok(trace.create[0] - trace.bill[0] >= 115)
+  }
   console.log(JSON.stringify({ version:result.version, stage, ...data, trace }))
 }

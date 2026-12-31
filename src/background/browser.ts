@@ -1,4 +1,4 @@
-import { check, Fault, ReaderDisconnected, StockLossBeforeClick, SITE, CLONE, LIST, type Command, type Page } from '../domain'
+import { check, Fault, ReaderDisconnected, BeforeClick, SITE, CLONE, LIST, type Command, type Page } from '../domain'
 import { reply } from '../protocol'
 import { FRESH } from '../filters'
 export async function limit<T>(work: Promise<T>, ms: number, error: string): Promise<T> {
@@ -33,7 +33,7 @@ export async function tabInfo(id: number, allowSleeping = false) {
   )
   return { path, tab }
 }
-export async function foreground(id: number) {
+async function foreground(id: number) {
   const info = await tabInfo(id)
   const { tab, path } = info
   if (path !== CLONE || !tab.active || tab.pendingUrl || tab.status !== 'complete') return
@@ -47,8 +47,15 @@ export async function ask(
   cancelled?: () => boolean,
   rechecking = false
 ): Promise<Page> {
-  const context = command.op === 'confirmOnce' || command.op === 'recheck' ? await foreground(tab) : await tabInfo(tab)
-  check(context, '选机页已切换，未发送创建，请核对官网', '任务')
+  // 只有调用 sendMessage 之前的本地失败可证明尚未派发。调用本身报错也不能据此解锁。
+  const final = command.op === 'confirmOnce' || command.op === 'recheck'
+  const context = final ? await foreground(tab).catch(() => undefined) : await tabInfo(tab)
+  if (!context) throw new BeforeClick('任务', '无法确认选机页在前台，未发送创建。请回到原选机页后继续')
+  if (final) {
+    if (cancelled?.()) throw new BeforeClick('任务', '已在发送创建前取消，未下单')
+    if (Date.now() >= Math.min(command.until, command.expected.at + FRESH))
+      throw new BeforeClick('任务', '前台核实已超过提交时限，未派发创建，请重新检查')
+  }
   const { path, tab: info } = context
   if (command.op === 'reloadCheck' && path === LIST)
     throw new Fault('网页', '此标签仍在实例列表。请在此页从同一来源进入克隆页，核对复制选项后继续')
@@ -57,14 +64,8 @@ export async function ask(
       info.status === 'complete' && !info.discarded && !info.pendingUrl,
       '实例列表正在加载或跳转，请核对页面后继续'
     )
-  check(!cancelled?.(), '操作已取消', '任务')
+  if (!final) check(!cancelled?.(), '操作已取消', '任务')
   check(path === LIST || path === CLONE, '请打开容器实例列表或克隆选机页')
-  if (command.op === 'confirmOnce')
-    check(
-      Date.now() < Math.min(command.until, command.expected.at + FRESH),
-      '前台核实已超过提交时限，未派发创建，请核对官网',
-      '任务'
-    )
   const scanning = command.op === 'scan' || command.op === 'scanReady'
   let replaced = false,
     moved = false
@@ -134,7 +135,7 @@ export async function ask(
   if (!result.ok) {
     if (command.op === 'confirmOnce' && result.notClicked?.[0] === command.taskId &&
         result.notClicked[1] === command.documentKey && !cancelled?.())
-      throw new StockLossBeforeClick('库存', result.message)
+      throw new BeforeClick('库存', result.message)
     throw new Fault(result.kind, result.message)
   }
   return result.page

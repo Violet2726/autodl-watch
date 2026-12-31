@@ -9,6 +9,7 @@ function mock() {
   const env = {
     now: 10000,
     document: 'clone',
+    documentAt: 10000,
     job: null as Job | null,
     calls: [] as string[],
     notes: [] as string[],
@@ -23,7 +24,6 @@ function mock() {
     save: async (job) => {
       env.job = structuredClone(job)
     },
-    activeClone: async () => env.fault !== 'background',
     readJob: async (verify) =>
       env.fault === 'noRecord' || !env.job || !verify(env.job) ? undefined : structuredClone(env.job),
     ask: async (tab: number, c: Command): Promise<Page> => {
@@ -39,6 +39,7 @@ function mock() {
       if (tab === 1 || c.op === 'enter')
         return { ...structuredClone(env.list), documentKey: 'list', documentAt: env.now }
       const p = structuredClone(env.clone)
+      if (c.op === 'reloadCheck' && env.fault === 'lateProbe') env.now += 10
       if (c.op === 'configure' && env.fault === 'slow') env.now += 25001
       if (c.op === 'configure' && env.fault === 'rollback') env.now -= 10
       if (c.op === 'configure' && env.fault === 'delayed') env.now += 400
@@ -63,7 +64,7 @@ function mock() {
         if ((c.op === 'select' || c.op === 'recheck') && env.fault === 'price') h.cents = 501
       }
       p.at = env.fault === 'stale' ? env.now - 26000 : env.now
-      return { ...p, documentKey: env.document, documentAt: env.now }
+      return { ...p, documentKey: env.document, documentAt: env.documentAt }
     },
     notify: async (t) => {
       env.notes.push(t)
@@ -72,6 +73,7 @@ function mock() {
     waitTab: async () => {},
     openList: async () => 2,
     reload: async () => {
+      env.documentAt = env.now
       env.document += 'x'
       env.calls.push('reload')
     }
@@ -444,8 +446,8 @@ test('时钟差过大、系统时间回拨、读取超过 25 秒均不可发出�
     assert.ok(!env.calls.includes('confirmOnce'))
   }
 })
-test('前台、选机页来源、主机规格、卡数任一不符均不发出创建', async () => {
-  for (const fault of ['background', 'spec', 'count', 'sourceId']) {
+test('选机页来源、主机规格、卡数任一不符均不发出创建', async () => {
+  for (const fault of ['spec', 'count', 'sourceId']) {
     const { env, start } = mock()
     env.fault = fault
     await start('once', false, true)
@@ -498,6 +500,36 @@ test('启动后用户自行管理来源与其他订单，锁内的核对基线�
   const another={...target,id:'othertestx-00000006'}
   assert.equal(reviewEvidence(env.job!,{...page,sources:[...page.sources,another]}).target,undefined)
   assert.equal(env.calls.filter(op=>op==='confirmOnce').length,1)
+})
+
+test('已返回的候选在传回途中才过期，不能当作缺少刷新控件而强制整页导航', async () => {
+  const { env, start, resume } = mock()
+  env.clone.hosts[0].free = 0
+  await start()
+  env.now += 24995
+  env.clone.hosts[0].free = 2
+  env.fault = 'lateProbe'
+  await resume()
+  assert.equal(env.job!.phase, 'BACKOFF')
+  assert.ok(!env.calls.includes('reload') && !env.calls.includes('select'))
+  assert.equal(env.notes.length, 0)
+})
+
+test('上次检查虽已过期，暂停时用户打开的新文档已有匹配库存，不再覆盖新表', async () => {
+  const { env, start, resume } = mock()
+  env.clone.hosts[0].free = 0
+  await start('watch')
+  const j = env.job!
+  j.phase = 'PAUSED'
+  env.now += 31000
+  env.document = 'manually-refreshed'
+  env.documentAt = env.now
+  env.clone.hosts[0].free = 2
+  const i = env.calls.length
+  await resume('resume')
+  assert.equal(env.job!.phase, 'READY')
+  assert.deepEqual(env.calls.slice(i), ['reloadCheck'])
+  assert.equal(env.notes.length, 1)
 })
 
 test('长间隔任务暂停超过快照期限，继续不能把旧页中的行重新标为刚到货', async () => {

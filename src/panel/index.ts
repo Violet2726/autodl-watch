@@ -732,11 +732,17 @@ function renderRows() {
           h.total +
           (stockOnly ? '' : '　' + formatMoney(h.cents) + '/卡/时' +
             (plan && plan.count > 1 ? ' · 整机 ' + formatMoney(hourly(h, plan.count)) + '/时' : ''))
-      ),
-      element(
-        'div',
-        '每卡 ' + (h.cpu ?? '—') + ' 核 · ' + (h.memory ?? '—') + ' GB　显存 ' + (h.vram ?? '—') + ' GB'
-      ),
+      )
+    )
+    if (stockOnly && useJob) {
+      const limits = [
+        plan?.minExpand && '可扩容 ' + (h.expand ?? '—') + ' GB',
+        plan?.driver && '驱动 ' + (h.driver || '—'),
+        plan?.cuda && 'CUDA ' + (h.cuda || '—')
+      ].filter(Boolean)
+      if (limits.length) div.append(element('div', limits.join(' · ')))
+    } else div.append(
+      element('div', '每卡 ' + (h.cpu ?? '—') + ' 核 · ' + (h.memory ?? '—') + ' GB　显存 ' + (h.vram ?? '—') + ' GB'),
       element('div', '数据盘 ' + (h.disk ?? '—') + ' GB · 可扩容 ' + (h.expand ?? '—') + ' GB'),
       element('p', h.cpuModel + ' · 驱动 ' + (h.driver || '—') + ' · CUDA ' + (h.cuda || '—'))
     )
