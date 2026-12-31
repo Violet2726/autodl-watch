@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto'
 import {
   EMAIL_ORIGIN,
   savedState,
+  migrateStored,
   updateDue,
   updateSettings,
   releaseVersion,
@@ -29,6 +30,7 @@ type Msg = {
   input?: unknown
   item?: unknown
   diskFor?: string
+  summary?: boolean
   taskId?: string
   documentKey?: string
   due?: number
@@ -58,6 +60,9 @@ const target = { ...source, id: 'testtarget-87654321', machine: host.id, status:
 const code = readFileSync('dist/worker.js', 'utf8')
 
 function worker(initial = code) {
+  // 只给真实旧版工作进程提供当时的网页回复格式。
+  const previous = initial !== code
+  const priorRow = { cpu:8, memory:32, vram:16, disk:20, cpuModel:'X', cents:320, billing:plan.billing }
   let receive!: Listener
   const alarms = new Map<string, { scheduledTime: number }>()
   let onAlarm!: (info: { name: string }) => void
@@ -132,6 +137,7 @@ function worker(initial = code) {
     keepDocument: false,
     timeoutFirstRead: false,
     optOutDisk: false,
+    otherAccount: false,
     listKey: 'list-one',
     replaceAtSelect: false,
     failStop: false,
@@ -176,6 +182,7 @@ function worker(initial = code) {
     frozenList: false,
     frozenClone: false,
     emptyTable: false,
+    summary: false,
     documentId: undefined as string | undefined
   }
   const sourceTab = (id: number) =>
@@ -185,7 +192,7 @@ function worker(initial = code) {
     presets: [],
     logs: [],
     revision: 1,
-    bind: { tab: 2, at: 100, page: { ...clone, documentKey: env.documentKey } }
+    bind: { tab: 2, at: 100, page: { ...clone, ...(previous && {hosts:[{ ...host,...priorRow }]}), documentKey: env.documentKey } }
   }
   const ignore = async () => {}
   const stub = { addListener: () => {} }
@@ -305,7 +312,7 @@ function worker(initial = code) {
           if (state.job?.phase === 'CONFIRMING') {
             env.lockEvents.push('read')
             if (env.failReadBack) throw Error('storage unavailable')
-            if (env.corruptReadBack) state.job.picked!.cents = 1
+            if (env.corruptReadBack) state.job.picked!.free = 1
           }
           return { state: structuredClone(state) }
         },
@@ -525,6 +532,8 @@ function worker(initial = code) {
           return { ok: false, kind: '加载', message: '读取主机超时' }
         }
         if (env.optOutDisk) p.copy = false
+        if (env.otherAccount) p.account = "b".repeat(64)
+        if (previous) Object.assign(p.hosts[0], priorRow)
         p.hosts[0].free = env.free
         p.hosts[0].at = p.at = Date.now() + env.pageOffset
         if (env.loading && m.op === 'configure') {
@@ -532,6 +541,10 @@ function worker(initial = code) {
           p.loading = true
         }
         if (env.emptyTable) p.hosts = []
+        if (m.op === 'scanReady' && m.summary) {
+          p.scanned = p.hosts.length
+          p.hosts = []
+        }
         if (m.op === 'select' && env.replaceAtSelect) env.documentKey = 'replaced'
         if (id === 2 && env.nativeRefresh && m.op === 'reloadCheck' && 'refresh' in m &&
             (m.refresh === 'due' || (m.refresh === 'expired' && env.cloneAge >= 25000)))
@@ -608,6 +621,7 @@ function worker(initial = code) {
         op,
         input,
         item: op === 'catalog' ? input : undefined,
+        ...(op === 'autoScan' && env.summary && { summary: true }),
         job,
         turn,
         key,
@@ -636,7 +650,7 @@ function worker(initial = code) {
       issued: Date.now(),
       platformAllowed: true,
       acceptPlatformRate: true,
-      scope: scope(list.account, source.id, plan, true)
+      scope: previous ? scope(list.account, source.id, plan, true).replace('按官网实际计费，不核价','开机时平台价') : scope(list.account, source.id, plan, true)
     }
     return {
       tab: 2,
@@ -1413,6 +1427,26 @@ test('自动读页遇到表头和空表体先返回型号，补读到真实行�
   assert.deepEqual(w.actions, ['scanReady', 'scanReady', 'scanReady'])
 })
 
+test('主机表晚于文档出现时，手动刷新补读明细，自动预览仍只读行数', async () => {
+  for (const manual of [true, false]) {
+    const w = worker()
+    delete w.state.bind
+    w.env.summary = true
+    w.env.emptyTable = true
+    const first = await w.send(manual ? 'scan' : 'autoScan')
+    assert.equal(first.retry, true)
+    assert.equal(w.state.logs.length, 0)
+    w.env.emptyTable = false
+    assert.equal((await w.send('autoScan')).retry, false)
+    const page = (w.state.bind as State['bind'])?.page
+    assert.ok(page?.kind === 'clone')
+    assert.equal(page.hosts.length, manual ? 1 : 0)
+    assert.equal(page.scanned, manual ? undefined : 1)
+    assert.deepEqual(w.state.logs.map(l => l.message), manual ? ['已读取 1 行主机'] : [])
+    assert.equal(w.actions.filter(a => a === 'reload').length, Number(manual))
+  }
+})
+
 test('启动读表期间切换活动页不创建任务，不改动网页选择', async () => {
   const w = worker()
   w.env.free = 2
@@ -1721,7 +1755,6 @@ test('等卡期间原清单被关闭、卸载、替换、跳转、改动，模�
       if(event==='navigating') w.env.movingList='pending'
       if(event==='broken') w.env.missingReaders=[1]
       if(event==='edited') {
-        w.env.list.sources[0].diskGB=60
         w.env.list.sources[0].status='运行中'
         w.env.list.sources.push(target)
       }
@@ -1736,7 +1769,7 @@ test('等卡期间原清单被关闭、卸载、替换、跳转、改动，模�
       assert.equal(w.paid(),Number(mode==='once'))
       assert.ok(w.targets.slice(pos).every(([op,id])=>id===2 && op!=='scan'))
       assert.ok(!w.actions.some(op=>op==='reloadList'||op==='openList'))
-      assert.equal(w.env.hovers,1)
+      assert.equal(w.env.hovers, 0)
       assert.deepEqual(w.state.job!.baseline, mode === 'once' ? [source.id] : [])
     }
   }
@@ -1756,7 +1789,7 @@ test('过期选机页只重载目标，不重复请求已经完成启动检查�
   assert.equal(w.actions.filter(x=>x==='reload').length,1)
   w.env.free=2
   await w.send('changed',null,2)
-  assert.equal(w.env.hovers,1)
+  assert.equal(w.env.hovers, 0)
   assert.ok(!w.actions.includes('openList') && !w.actions.includes('reloadList'))
   assert.equal(w.state.job?.phase,'VERIFYING')
   assert.equal(w.paid(),1)
@@ -1820,8 +1853,8 @@ test('锁回读失败或内容损坏后不发指令，不用内存副本覆盖�
     assert.deepEqual(w.state, record)
     w.env[fault] = false
     if (fault === 'corruptReadBack') {
-      assert.equal(w.state.job!.picked!.cents, 1)
-      w.state.job!.picked!.cents = host.cents
+      assert.equal(w.state.job!.picked!.free, 1)
+      w.state.job!.picked!.free = host.free
     }
     w.restart()
     await w.send('autoScan')
@@ -1904,7 +1937,7 @@ test('损坏的交易组合不能启动、覆盖或解除原始本地保护', as
     { phase: 'READY', ended: Date.now() },
     { phase: 'REJECTED' },
     { phase: 'RECORDED', ended: Date.now(), result: { id: source.id, status: '运行中' } },
-    { picked: { ...locked.picked, cents: 100 } },
+    { picked: { ...locked.picked, id: 'Other机' } },
     { picked: { ...locked.picked, enabled: false } },
     { authorization: { ...locked.authorization, task: 'other' } },
     { attempted: locked.started - 1 },
@@ -2026,28 +2059,19 @@ test('恢复仍返回同一份过期文档或过期期间收到取消时，均�
     assert.ok(!w.actions.includes('select'))
   }
 })
-test('迁盘容量由启动详情确定，免费盘不足或缺证据均不创建', async () => {
-  for (const issue of ['tooSmall', 'unknown', 'noCopy']) {
+test('复制数据盘和仅系统盘均不读源盘容量，授权只适用于本次复制选项', async () => {
+  for (const copy of [true, false]) {
     const w = worker()
     w.env.free = 2
     const req = w.request()
-    if (issue === 'tooSmall') w.env.list.sources[0].diskGB = host.disk! + 1
-    if (issue === 'unknown' || issue === 'noCopy') delete w.env.list.sources[0].diskGB
-    if (issue === 'noCopy') {
-      w.env.optOutDisk = true
-      const bound = w.state.bind!.page
-      if (bound.kind === 'clone') bound.copy = false
-      req.plan = { ...plan, copy: false }
-      req.authorization.scope = scope(list.account, source.id, req.plan, true)
-    }
-    const result = await w.send('start', req)
-    if (issue === 'unknown') assert.equal(result.ok, false)
-    if (issue === 'tooSmall') {
-      assert.equal(w.state.job!.phase, 'MONITORING')
-      assert.ok(!w.actions.includes('select'))
-      await w.send('stop')
-    }
-    assert.equal(w.paid(), issue === 'noCopy' ? 1 : 0)
+    w.env.optOutDisk = !copy
+    const bound = w.state.bind!.page
+    if (bound.kind === 'clone') bound.copy = copy
+    req.plan = { ...plan, copy }
+    req.authorization.scope = scope(list.account, source.id, req.plan, true)
+    assert.ok((await w.send('start', req)).ok)
+    assert.equal(w.paid(), 1)
+    assert.equal(w.env.hovers, 0)
   }
 })
 
@@ -2081,13 +2105,12 @@ test('结束时闹钟清理暂时失败，下次唤醒只做清理，不重新�
   assert.equal(w.state.job?.phase, 'STOPPED')
 })
 
-test('模拟与抢卡必须核实启动时的来源身份、关机状态和复制容量', async()=>{
-  for(const mode of ['simulate','once']) for(const problem of ['account','status','region','disk','duplicate']) {
+test('模拟与抢卡必须核实启动时的来源身份及关机状态', async()=>{
+  for(const mode of ['simulate','once']) for(const problem of ['account','status','region','duplicate']) {
     const w=worker(),s=w.env.list.sources[0]
     if(problem==='account')w.env.list.account='a'.repeat(64)
     if(problem==='status')s.status='运行中'
     if(problem==='region')s.region='不同区'
-    if(problem==='disk')delete s.diskGB
     if(problem==='duplicate') w.env.list.sources.push({...s})
     w.env.free=2
     const r=await w.send('start',mode==='once'?w.request():w.nonPaid(mode))
@@ -2102,7 +2125,6 @@ test('提醒命中不读过期的清单或源盘，不点选，不产生报价�
   const w = worker()
   w.env.free = 2
   w.env.listAge = 31000
-  w.env.list.sources[0].diskGB = 20
   await w.send('start', w.nonPaid('watch'))
   assert.ok(!w.actions.some((op) => ['openList','select','recheck','confirmOnce'].includes(op)))
   assert.equal(w.env.hovers,0)
@@ -2207,6 +2229,31 @@ test('手动读取在同一活动标签刷新一次，等完整加载再读取�
   assert.equal(w.paid(), 0)
 })
 
+test('点击刷新后读表途中再次收到加载事件，丢弃旧回复并自动补全，同一标签只刷新一次', async () => {
+  for (const tab of [1, 2]) {
+    const w = worker()
+    w.env.tab = tab
+    w.env.rotateOnRead = true
+    w.env.summary = true
+    const request = await w.send('scan')
+    assert.equal(request.ok, true)
+    assert.equal(request.waiting?.tab, tab)
+    assert.ok(request.waiting?.started)
+    assert.equal(w.state.bind, undefined)
+    assert.equal(w.state.logs.length, 0)
+    w.env.free = 2
+    w.env.list.sources[0].name = '更新后'
+    assert.equal((await w.send('autoScan', request.waiting)).ok, true)
+    const page = (w.state.bind as State['bind'])?.page
+    assert.ok(page)
+    if (tab === 1) assert.ok(page.kind === 'list' && page.sources[0].name === '更新后')
+    else assert.ok(page.kind === 'clone' && page.hosts[0].free === 2 && page.documentKey === 'another')
+    assert.deepEqual(w.actions, [tab === 1 ? 'reloadList' : 'reload', 'scan', 'scanReady'])
+    assert.equal(w.state.logs.length, 1)
+    assert.equal(w.paid(), 0)
+  }
+})
+
 test('未连接旧脚本时从实例列表直接刷新，读取新文档，空表只要求补读', async () => {
   const w = worker()
   w.env.tab = 1
@@ -2305,7 +2352,7 @@ test('连续试选掉卡超过故障上限，仍按原间隔等卡，下一次�
     }
     assert.equal(w.paid(), Number(mode === 'once'))
     assert.equal(w.state.job!.phase, mode === 'once' ? 'VERIFYING' : 'READY')
-    assert.equal(w.env.hovers,1)
+    assert.equal(w.env.hovers, 0)
   }
 })
 
@@ -2411,7 +2458,7 @@ test('只复制系统盘仍核实启动时的关机状态，不打开数据盘�
 })
 
 test('锁定后回读到合法但不同的等待方式、修订号或目标记录，只核对盘上证据', async () => {
-  for (const change of ['wait', 'revision', 'quote', 'discount']) {
+  for (const change of ['wait', 'revision', 'host']) {
     const w = worker()
     w.env.free = 2
     w.env.holdLock = true
@@ -2420,9 +2467,7 @@ test('锁定后回读到合法但不同的等待方式、修订号或目标记�
     const j = w.state.job!
     if (change === 'wait') j.waitForStock = !j.waitForStock
     if (change === 'revision') w.state.revision++
-    if (change === 'quote') j.picked!.cents = j.hosts[0].cents = 445
-    // 3.56 元九折仍显示 3.20 元/卡，按两卡原价打折却应为 6.41 元。不能只核对单卡。
-    if (change === 'discount') j.picked!.discount = j.hosts[0].discount = [356, 90]
+    if (change === 'host') j.picked!.id = j.hosts[0].id = 'Other机'
     const stored = structuredClone(w.state)
     w.unblock()
     await started
@@ -2461,9 +2506,9 @@ if (priorDist)
   test('升级存档保留订单证据、设置与预设，更新时不继续提交', async () => {
     const prior = readFileSync(join(priorDist, 'worker.js'), 'utf8')
     const version = JSON.parse(readFileSync(join(priorDist, 'manifest.json'), 'utf8')).version as string
-    assert.equal(version, '1.9.0')
+    assert.equal(version, '1.9.1')
     assert.equal(createHash('sha256').update(prior).digest('hex'),
-      '5129fa88ddd37ad289f3a2f49330ebb35ab1b3b3ae4e3a901fb62f5300c37664')
+      '8f0a2df649c214f16a9b71cf040259103d9cbc71cf567263652397ca541b7306')
     const results = []
     const expected = {
       waiting: 'PAUSED',
@@ -2478,6 +2523,7 @@ if (priorDist)
     }
     for (const [scenario, phase] of Object.entries(expected)) {
       const w = worker(prior)
+      Object.assign(w.env.list.sources[0],{diskGB:20})
       await w.send('settings', { minutes: 50, interval: 1.2, failures: 6 })
       await w.send('presets', [{ name: '同区', plan }])
       if (!['waiting', 'paused'].includes(scenario)) w.env.free = 2
@@ -2498,6 +2544,7 @@ if (priorDist)
       }
       if (scenario === 'multi') w.state.job!.hosts.push({ ...host, id: 'Old机', selected: false })
       const before = structuredClone(w.state)
+      migrateStored(before)
       savedState(before)
       const sent = w.paid()
       w.env.failVerify = w.env.offline = w.env.session = false
@@ -2913,7 +2960,7 @@ test('邮箱只在首次持久化登录失效、异常、标签关闭及重启�
     if (issue === 'login') w.mail.login = true
     await w.send('start', w.nonPaid(issue === 'single' ? 'simulate' : 'watch'))
     if (issue === 'identity') {
-      w.env.optOutDisk = true
+      w.env.otherAccount = true
       await w.send('changed', undefined, 2)
     }
     if (issue === 'closed') w.closeTab(2)
@@ -4054,7 +4101,7 @@ test('模拟与抢卡共用试选。相同输入下到提交准备为止的指�
       await w.selecting
       await flush()
       assert.equal(w.actions.includes('openList'),false)
-      assert.equal(w.env.hovers,1)
+      assert.equal(w.env.hovers, 0)
       assert.equal(w.paid(),0)
       w.unblock()
       await work
@@ -4100,7 +4147,7 @@ test('手动暂停超过 25 秒再继续，官网刷新按钮可用时只更新�
   assert.equal(w.state.job?.checks, 2)
   assert.equal(w.env.inventoryAt, Date.now())
   assert.deepEqual(w.actions.slice(start), ['reloadCheck', 'listen'])
-  assert.equal(w.env.hovers, 1)
+  assert.equal(w.env.hovers, 0)
 })
 
 test('官网有刷新控件时，退避到期和单轮过期继续都不重载整页', async (t) => {
@@ -4125,7 +4172,7 @@ test('官网有刷新控件时，退避到期和单轮过期继续都不重载�
     assert.equal(w.state.job!.phase, wait ? 'MONITORING' : 'READY')
     assert.equal(w.state.job!.errors, 0)
     assert.equal(w.env.inventoryAt, Date.now())
-    assert.equal(w.env.hovers, 1)
+    assert.equal(w.env.hovers, 0)
     assert.equal(w.paid(), 0)
   }
 })

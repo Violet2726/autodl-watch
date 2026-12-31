@@ -17,7 +17,7 @@ import {
   type Source,
   type Catalog
 } from './domain'
-import { hourly, matches, presets, reasons, runSettings, sameOffer, validModel, validate } from './filters'
+import { matches, presets, reasons, runSettings, sameRow, validModel, validate } from './filters'
 import type { Start } from './workflow'
 
 export function object(v: unknown): v is Record<string, unknown> {
@@ -39,7 +39,6 @@ function source(v: unknown): v is Source {
     text(v.name, 256) &&
     nonempty(v.status) &&
     machine(v.machine) &&
-    (v.diskGB === undefined || int(v.diskGB, 1)) &&
     validModel(v.gpu) &&
     int(v.count, 1, 64) &&
     nonempty(v.region, 32)
@@ -51,7 +50,6 @@ function host(v: unknown): v is Host {
     machine(v.id) &&
     validModel(v.gpu) &&
     nonempty(v.region, 32) &&
-    nonempty(v.billing) &&
     typeof v.enabled === 'boolean' &&
     typeof v.selected === 'boolean' &&
     int(v.at, 1) &&
@@ -60,12 +58,7 @@ function host(v: unknown): v is Host {
     v.free <= v.total &&
     text(v.driver) &&
     text(v.cuda) &&
-    text(v.cpuModel) &&
-    (v.vram === null || (typeof v.vram === 'number' && Number.isFinite(v.vram) && v.vram > 0)) &&
-    [v.cpu, v.memory, v.disk, v.expand, v.cents].every((n) => n === null || int(n)) &&
-    (v.discount === undefined || (v.selected && Array.isArray(v.discount) && v.discount.length === 2 &&
-      int(v.cents, 1) && int(v.discount[0], 1) && int(v.discount[1], 1, 99) &&
-      hourly({ cents: v.cents, discount: [v.discount[0], v.discount[1]] }, 1) !== null))
+    (v.expand === null || int(v.expand))
   )
 }
 function rows<T extends { id: string }>(v: unknown, isRow: (r: unknown) => r is T): v is T[] {
@@ -75,67 +68,23 @@ function rows<T extends { id: string }>(v: unknown, isRow: (r: unknown) => r is 
 }
 // 网页回复保留每行的完整证据。单行及订单锁使用具名字段。
 function tuple(h: Host) {
-  return [
-    h.id,
-    h.gpu,
-    h.vram,
-    h.free,
-    h.total,
-    h.enabled,
-    h.selected,
-    h.region,
-    h.billing,
-    h.cpu,
-    h.memory,
-    h.cpuModel,
-    h.disk,
-    h.expand,
-    h.driver,
-    h.cuda,
-    h.cents,
-    h.at
-  ]
+  return [h.id, h.gpu, h.free, h.total, h.enabled, h.selected, h.region, h.expand, h.driver, h.cuda, h.at]
 }
 export function batch<T extends { hosts: Host[] }>(value: T) {
   return value.hosts.length < 2 ? value : { ...value, hosts: value.hosts.map(tuple) }
 }
-
-// 保存前已通过 savedState 验证整表与任务的地区、计费方式相同。
-// 只给多行诊断使用单个 JSON 值，避免浏览器存储逐个转换成千上万个字段。
-const regionIndex = 7
 export function jobSnapshot(j: Job) {
   if (j.hosts.length < 2 || j.attempted !== undefined) return j
-  const rows = j.hosts.map(tuple)
-  for (const row of rows) row.splice(regionIndex, 2)
-  return { ...j, hosts: JSON.stringify([j.plan.region, j.plan.billing, rows]) }
+  return { ...j, hosts: JSON.stringify(j.hosts.map(tuple)) }
 }
-function hostList(value: unknown, shared?: Pick<Host, 'region' | 'billing'>): value is Host[] {
+function hostList(value: unknown): value is Host[] {
   if (!Array.isArray(value) || value.length > 2000) return false
-  if (shared || Array.isArray(value[0])) {
+  if (Array.isArray(value[0])) {
     for (let i = 0; i < value.length; i++) {
-      const row: unknown = value[i]
-      if (!Array.isArray(row) || row.length !== (shared ? 16 : 18)) return false
-      let field = 0
-      value[i] = {
-        id: row[field++],
-        gpu: row[field++],
-        vram: row[field++],
-        free: row[field++],
-        total: row[field++],
-        enabled: row[field++],
-        selected: row[field++],
-        region: shared ? shared.region : row[field++],
-        billing: shared ? shared.billing : row[field++],
-        cpu: row[field++],
-        memory: row[field++],
-        cpuModel: row[field++],
-        disk: row[field++],
-        expand: row[field++],
-        driver: row[field++],
-        cuda: row[field++],
-        cents: row[field++],
-        at: row[field]
-      } satisfies Host
+      const row = value[i]
+      if (!Array.isArray(row) || row.length !== 11) return false
+      const [id, gpu, free, total, enabled, selected, region, expand, driver, cuda, at] = row
+      value[i] = { id, gpu, free, total, enabled, selected, region, expand, driver, cuda, at } satisfies Host
     }
   }
   return rows(value, host)
@@ -168,7 +117,7 @@ export function page(v: unknown): v is Page {
     (v.refreshed === undefined || (v.refreshed === true && !v.loading && v.inventoryAt !== undefined)) &&
     id(v.sourceId) &&
     text(v.name, 256) &&
-    typeof v.copy === 'boolean' &&
+    (v.copy === null || typeof v.copy === 'boolean') &&
     nonempty(v.billing) &&
     int(v.count, 1, 64) &&
     (v.counts === undefined ||
@@ -179,7 +128,7 @@ export function page(v: unknown): v is Page {
     v.models.every((x) => v.choices.includes(x)) &&
     hostList(v.hosts) &&
     (v.scanned === undefined || int(v.scanned, v.hosts.length, 2000)) &&
-    v.hosts.every((h) => h.billing === v.billing && h.region === v.region && h.at <= v.at) &&
+    v.hosts.every((h) => h.region === v.region && h.at <= v.at) &&
     v.hosts.filter((h) => h.selected).length <= 1
   )
 }
@@ -187,14 +136,11 @@ export function page(v: unknown): v is Page {
 function jobFields(v: unknown): v is Job {
   if (!object(v) || !int(v.started, 1) || !int(v.until, v.started + 1) || !Array.isArray(v.baseline))
     return false
-  let shared: Pick<Host, 'region' | 'billing'> | undefined
   if (typeof v.hosts === 'string') {
+    if (v.attempted !== undefined) return false
     const group: unknown = JSON.parse(v.hosts)
-    if (v.attempted !== undefined || !Array.isArray(group) || group.length !== 3) return false
-    const [region, billing, rows] = group
-    if (!Array.isArray(rows) || rows.length < 2 || rows.length > 2000) return false
-    shared = { region, billing }
-    v.hosts = rows
+    if (!Array.isArray(group) || group.length < 2 || group.length > 2000) return false
+    v.hosts = group
   }
   const a = v.authorization,
     result = v.result
@@ -225,7 +171,7 @@ function jobFields(v: unknown): v is Job {
       v.baseline.every(id) &&
       new Set(v.baseline).size === v.baseline.length,
     baselineComplete: typeof v.baselineComplete === 'boolean',
-    hosts: hostList(v.hosts, shared),
+    hosts: hostList(v.hosts),
     picked: v.picked === undefined || host(v.picked),
     attempted: v.attempted === undefined || int(v.attempted, v.started, v.until - 1),
     result:
@@ -274,13 +220,13 @@ function storedJob(j: unknown): j is Job {
         j.started - authorization.issued > 30000)) ||
     j.hosts.filter((x) => x.selected).length > 1 ||
     !j.hosts.every(
-      (h) => h.billing === plan.billing && h.region === plan.region && plan.models.includes(h.gpu)
+      (h) => h.region === plan.region && plan.models.includes(h.gpu)
     )
   )
     return false
   // 存档是核对证据。可执行授权仅由工作流在启动、恢复与提交时核实。
   if (mode === 'watch' && phase === 'READY' && !picked)
-    return j.hosts.length === 1 && matches(j.hosts[0], plan, j.last, undefined, mode)
+    return j.hosts.length === 1 && matches(j.hosts[0], plan, j.last)
   if (picked) {
     const row = j.hosts.find((h) => h.selected)
     if (
@@ -288,17 +234,11 @@ function storedJob(j: unknown): j is Job {
       !source ||
       !picked.selected ||
       !row ||
-      !sameOffer(row, picked) ||
-      row.free !== picked.free ||
-      row.enabled !== picked.enabled ||
+      !sameRow(row, picked) ||
       !j.checks
     )
       return false
-    if (
-      hourly(picked, plan.count) === null ||
-      reasons(picked, plan, attempted ?? picked.at, source.diskGB).length
-    )
-      return false
+    if (reasons(picked, plan, attempted ?? picked.at).length) return false
   }
   return !attempted || attempted >= j.last
 }
@@ -345,6 +285,46 @@ function validState(s: unknown) {
         (s.bind.reviewFor === undefined || nonempty(s.bind.reviewFor))))
   )
 }
+// 只在工作进程启动或面板首次打开时转换旧存档。订单、授权、实例基线及核对状态原样保留。
+export function migrateStored(s: unknown) {
+  if (!object(s)) return false
+  let changed = false
+  function row(h: unknown) {
+    if (!object(h) || !('cents' in h)) return
+    for (const k of ['cents','discount','billing','vram','cpu','memory','cpuModel','disk']) delete h[k]
+    changed = true
+  }
+  const binding = object(s.bind) ? s.bind.page : undefined
+  for (const item of [s.job, s.pendingOrder, binding]) {
+    if (!object(item)) continue
+    if (object(item.source) && 'diskGB' in item.source) {
+      delete item.source.diskGB
+      changed = true
+    }
+    row(item.picked)
+    if (typeof item.hosts === 'string' && item.hosts.startsWith('["')) {
+      const group: unknown = JSON.parse(item.hosts)
+      check(Array.isArray(group) && group.length === 3 && object(item.plan) &&
+        group[0] === item.plan.region && group[1] === item.plan.billing &&
+        Array.isArray(group[2]) && group[2].length >= 2 && group[2].length <= 2000 &&
+        item.attempted === undefined, '无法转换本机任务，请保留记录并核对官网', '任务')
+      item.hosts = group[2].map((a: unknown) => {
+        check(Array.isArray(a) && a.length === 16, '本地库存记录不完整', '任务')
+        return [a[0], a[1], a[3], a[4], a[5], a[6], group[0], a[11], a[12], a[13], a[15]]
+      })
+      changed = true
+    }
+    if (Array.isArray(item.hosts)) {
+      for (const h of item.hosts) {
+        if (Array.isArray(h) && h.length === 18 && item === binding) {
+          h.splice(0, 18, h[0], h[1], h[3], h[4], h[5], h[6], h[7], h[13], h[14], h[15], h[17])
+          changed = true
+        } else row(h)
+      }
+    }
+  }
+  return changed
+}
 // 只接受完整的任务与订单组合。读取失败不会用空状态覆盖现有记录。
 export function savedState(s: unknown): asserts s is State {
   try {
@@ -369,8 +349,7 @@ export function command(v: unknown): asserts v is Command {
   check(object(v), error)
   if (v.op === 'scan') {
     check(
-      (v.diskFor === undefined || id(v.diskFor)) &&
-        (v.contextOnly === undefined || (v.contextOnly === true && v.diskFor === undefined)),
+      v.contextOnly === undefined || v.contextOnly === true,
       error
     )
     return
@@ -382,12 +361,12 @@ export function command(v: unknown): asserts v is Command {
   check(account(v.account) && id(v.sourceId) && int(v.until, 1) && v.plan, error)
   validate(v.plan)
   if (v.op === 'configure' || v.op === 'inspect' || v.op === 'reloadCheck') {
-    check(v.diskGB === undefined || int(v.diskGB, 1), error)
     check(v.mode === undefined || v.mode === 'watch' || v.mode === 'once' || v.mode === 'simulate', error)
     check(v.refresh === undefined || (v.op === 'reloadCheck' && (v.refresh === 'due' || v.refresh === 'expired')), error)
     check(v.documentKey === undefined || (v.op === 'reloadCheck' && nonempty(v.documentKey, 64)), error)
     return
   }
+  check(v.mode === undefined, error)
   if (v.op === 'enter') return
   check(
     nonempty(v.documentKey, 64) &&

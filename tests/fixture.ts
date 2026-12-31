@@ -8,28 +8,20 @@ export const source: Source = {
   machine: 'T0机',
   status: '已关机',
   gpu: 'TEST GPU',
-  diskGB: 20,
   count: 2
 }
 export const list: InstancePage = { kind: 'list', account: 'f'.repeat(64), complete: true, sources: [source] }
 export const host: Host = {
   id: 'T1机',
   gpu: 'TEST GPU',
-  vram: 16,
   free: 2,
   total: 4,
   enabled: true,
   selected: true,
   region: plan.region,
-  billing: '按量计费',
-  cpu: 8,
-  memory: 32,
-  cpuModel: 'X',
-  disk: 20,
   expand: 80,
   driver: '600.23.1',
   cuda: '13.2',
-  cents: 320,
   at: 10000
 }
 export const clone: ClonePage = {
@@ -149,7 +141,7 @@ export const markup =
 export function paidCard(gpu = 'RTX 4090', vram = 24) {
   return {
     html: markup.replaceAll(host.gpu, gpu).replace('16GB', vram + 'GB'),
-    expected: { ...host, gpu, vram, at: Date.now() },
+    expected: { ...host, gpu, at: Date.now() },
     plan: { ...plan, models: [gpu, plan.models[1]] },
     documentKey: 'fixture'
   }

@@ -6,13 +6,13 @@ import {
   SITE,
   instancePattern,
   type ClonePage,
-  type Guard,
+  type Plan,
   type Probe,
   type Host,
   type InstancePage,
   type Source
 } from '../domain'
-import { hourly, matches, money, validModel } from '../filters'
+import { matches, validModel } from '../filters'
 
 // 文档导航起点是保守的本地时限，重复读取、选中或重绘都不能延长它。
 export const documentAt = () => Math.floor(window.performance.timeOrigin)
@@ -160,7 +160,7 @@ function table(root: Element, names: string[], target?: string) {
   check(rows.length <= 2000, '表格行数超过可核实范围')
   const checked: HTMLTableRowElement[] = []
   if (target) {
-    // 已有目标后只查整表编号是否唯一。不能跨异步操作保留旧行、索引或报价。
+    // 已有目标后只查整表编号是否唯一。不能跨异步操作保留旧行或索引。
     const ids = body.querySelectorAll('.machineId')
     check(ids.length === rows.length, '主机编号列结构变化')
     const seen = new Set<string>()
@@ -187,7 +187,7 @@ function table(root: Element, names: string[], target?: string) {
     }
     return values
   }
-  return { rows: checked, positions, cells }
+  return { rows: checked, heads, positions, cells }
 }
 function sourceStatus(state: HTMLElement, actions: HTMLElement) {
   const text = txt(state).replace(/\s+/g, ' ')
@@ -241,7 +241,7 @@ export function sourceRows() {
       gpu: gpu[1],
       count: Number(gpu[2])
     }
-    return { source, actions, spec }
+    return { source, actions }
   })
   check(new Set(result.map((x) => x.source.id)).size === rows.length, '实例 ID 重复')
   return result
@@ -278,32 +278,6 @@ export function readList(account: string, rows = sourceRows()): InstancePage {
   )
   const complete = count === sources.length && unfiltered && !filtered.length
   return { kind: 'list', account, sources, complete }
-}
-// 官网的详情按钮关联自己的浮层。百分比、列表顺序和其他实例的详情都不能证明来源容量。
-export function sourceDisk(button: HTMLElement) {
-  const id = button.getAttribute('ariadescribedby')
-  if (!id || !/^el-popper-[\w-]+$/.test(id)) return
-  // 官网不同组件可能重用 el-popper 编号。只在实例详情中判断唯一性，包含隐藏的同类面板。
-  const matches = document.querySelectorAll('.el-popover[role=tooltip]#' + id)
-  check(matches.length <= 1, '源实例详情标识重复，请重新读取', '身份')
-  const popover = matches[0]
-  if (!popover || !visible(popover)) return
-  const owners = document.querySelectorAll('button[ariadescribedby="' + id + '"]')
-  check(
-    owners.length === 1 && owners[0] === button,
-    '源盘详情浮层被多个按钮共用，请重新读取',
-    '身份'
-  )
-  const label = exact(popover, '.config .harDisk > div > span.label', '数据盘:')
-  const value = one(label.parentElement!, ':scope > span:not(.label)', '源数据盘容量')
-  const text = txt(value)
-  if (!text) return
-  // 同一行可带 SSD 标记，官网首次悬停时也可能先渲染免费和付费均为零的占位。
-  const sizes = /^免费:\s*(\d+)\s*GB(?:\s*SSD)?\s*付费:\s*(\d+)\s*GB(?:\s*SSD)?$/.exec(text)
-  check(sizes, '无法核实源数据盘的免费与付费容量，请核对「查看详情」', '配置')
-  const diskGB = Number(sizes[1]) + Number(sizes[2])
-  check(Number.isSafeInteger(diskGB), '源数据盘容量无效', '配置')
-  return diskGB || undefined
 }
 function filterGroups() {
   const wrap = one(document, '.create-wrap .select-server', '选机区')
@@ -349,7 +323,7 @@ export function gpuOptions(filters = filterGroups()) {
   check(new Set(items.map((x) => x.input.value)).size === items.length, '型号重复')
   return items
 }
-export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | 'at'> {
+export function context(account: string, g?: Probe): Omit<ClonePage, 'hosts' | 'at'> {
   check(location.pathname === CLONE, '需要进入克隆选机页面')
   const params = new URL(location.href).searchParams
   const labels = all(document, '.create-wrap .card > .label')
@@ -365,41 +339,37 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
     '页面源实例身份不一致',
     '身份'
   )
-  const image = txt(labeledCard('镜像:'))
-  check(
-    image.includes('以实例：' + sourceId + '的系统创建新实例') &&
-      image.match(/[a-z0-9]{10}-[a-z0-9]{8}/g)?.length === 1,
-    '未核实唯一的系统盘模板',
-    '身份'
-  )
+  // 预览和库存提醒不操作克隆配置。只有选机和提交要求完整的克隆参数。
   const disk = params.getAll('copy_data_disk')
-  check(disk.length === 1 && ['1', ''].includes(disk[0]), '无法核实复制数据盘选项', '配置')
-  const copy = disk[0] === '1'
-  check(
-    params.getAll('ft_sparse').length === 1 && params.get('ft_sparse') === '',
-    '稀疏文件拷贝选项未核实。请从实例列表重新进入，保持优化开关关闭',
-    '配置'
-  )
-  check(
-    params.getAll('expand_size').length === 1 && params.get('expand_size') === '0',
-    '当前克隆页含扩容或参数不明，请从实例列表按零扩容重新进入',
-    '费用'
-  )
-  const billingCard = labeledCard('计费方式:')
-  const billingOption = one(billingCard, 'label[role=radio][aria-checked=true]', '计费方式')
-  const billingInputs = billingCard.querySelectorAll('input[type=radio]:checked')
-  check(
-    billingInputs.length === 1 && billingOption.contains(billingInputs[0]),
-    '计费方式与网页选中状态不符',
-    '费用'
-  )
-  const billing = txt(billingOption)
+  const copy = disk.length === 1 && (disk[0] === '1' || disk[0] === '') ? disk[0] === '1' : null
+  const purchase = g && g.mode !== 'watch'
+  if (purchase) {
+    const image = txt(labeledCard('镜像:'))
+    check(
+      image.includes('以实例：' + sourceId + '的系统创建新实例') &&
+        image.match(/[a-z0-9]{10}-[a-z0-9]{8}/g)?.length === 1,
+      '未核实唯一的系统盘模板',
+      '身份'
+    )
+    check(copy !== null, '无法核实复制数据盘选项', '配置')
+    check(params.getAll('ft_sparse').length === 1 && params.get('ft_sparse') === '',
+      '请从实例列表重新进入，保持稀疏文件拷贝优化关闭', '配置')
+    check(params.getAll('expand_size').length === 1 && params.get('expand_size') === '0',
+      '当前克隆页含扩容或参数不明，请从实例列表按零扩容重新进入', '配置')
+  }
+  const cards = labels.filter(l => txt(l) === '计费方式:')
+  const billingCard = cards.length === 1 && cards[0].parentElement
+  const optionsOn = billingCard ? all(billingCard, 'label[role=radio][aria-checked=true]') : []
+  const checked = billingCard && billingCard.querySelectorAll('input[type=radio]:checked')
+  const billing = checked && checked.length === 1 && optionsOn.length === 1 && optionsOn[0].contains(checked[0])
+    ? txt(optionsOn[0]) : '未核实'
   const filters = filterGroups()
   const region = selected('选择地区', options('选择地区:', false, filters))
   const amounts = options('GPU数量:', false, filters)
   const quantities = amounts.map(({ label, input }) => {
     const n = txt(label)
-    check(input.type === 'radio' && /^[1-9]\d?$/.test(n) && Number(n) <= 64, 'GPU 卡数无法识别，请核对官网')
+    check(input.type === 'radio' && /^[1-9]\d?$/.test(n) && Number(n) <= 64 &&
+      (!/^\d+$/.test(input.value) || input.value === n), 'GPU 卡数无法识别，请核对官网')
     return Number(n)
   })
   check(new Set(quantities).size === amounts.length, 'GPU 卡数重复，请核对官网')
@@ -413,7 +383,7 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
       '账号、源实例或地区变化',
       '身份'
     )
-    check(copy === g.plan.copy && billing === g.plan.billing, '磁盘或计费选项与方案不同', '配置')
+    if (purchase) check(copy === g.plan.copy && billing === g.plan.billing, '磁盘或计费选项与方案不同', '配置')
     check(Date.now() < g.until, '已超过操作时限', '任务')
   }
   return {
@@ -430,37 +400,6 @@ export function context(account: string, g?: Guard): Omit<ClonePage, 'hosts' | '
     choices: opts.map((x) => x.input.value)
   }
 }
-export function price(cell: HTMLElement, original = false) {
-  const prices = all(cell, '.price-slot .price')
-  if (prices.length !== 1 || getComputedStyle(prices[0]).textDecorationLine.includes('line-through'))
-    return null
-  const lines = txt(prices[0])
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean)
-  const struck = all(prices[0], 'span').filter((e) =>
-    getComputedStyle(e).textDecorationLine.includes('line-through')
-  )
-  if (lines.length !== 1 + struck.length || struck.some((s, i) => txt(s) !== lines[i + 1])) return null
-  if (original && struck.length !== 1) return null
-  const match = /^[￥¥](\d+(?:\.\d{1,2})?)\/时$/.exec(lines[original ? 1 : 0])
-  return match ? money(match[1]) : null
-}
-// 只认可当前明细入口关联的唯一可见浮层。原价、最终价、零券和零磁盘费用都要对应。
-export function memberRate(trigger: HTMLElement, original: number, hour: number) {
-  const id = trigger.getAttribute('aria-describedby')
-  if (!id) return
-  const tips = all(document, '[role=tooltip]').filter(t => t.id === id)
-  if (tips.length !== 1) return
-  const line = compact(tips[0]).replaceAll('¥', '￥')
-  const prefix = /^我的会员折扣：([1-9])(?:\.(\d))?折/.exec(line)
-  if (!prefix) return
-  const perHour = (cents: number) => '￥' + (cents / 100).toFixed(2) + '/时'
-  const gross = perHour(original)
-  const expected = prefix[0] + '*价格计算公式：（原价-优惠券优惠金额）×会员折扣计费项原价优惠金额最终价格实例' +
-    gross + '￥-0.00/时' + perHour(hour) + gross + '付费数据盘￥0.00/日￥-0.00/日￥0.00/日￥0.00/日'
-  if (line === expected) return Number(prefix[1]) * 10 + Number(prefix[2] ?? 0)
-}
 export function tableMatches(models: string[]) {
   const { rows, cells } = table(one(document, '.machine-table', '主机表'), ['算力型号/显存'])
   return rows.length > 0 && rows.every((row) => models.includes(txt(cells(row)[0]).split('\n')[0].trim()))
@@ -475,22 +414,24 @@ function stockOf(cell: HTMLElement) {
 }
 type HostRead = {
   target?: string
-  probe?: Pick<Probe, 'plan' | 'diskGB' | 'mode'>
+  plan?: Plan
+  probe?: Pick<Probe, 'plan' | 'mode'>
   diagnostics?: boolean
 }
 export function hostRows(
-  c: Pick<ClonePage, 'billing' | 'region' | 'models'>,
-  { probe, target, diagnostics }: HostRead = {}
+  c: Pick<ClonePage, 'region' | 'models'>,
+  { probe, target, diagnostics, plan }: HostRead = {}
 ) {
+  const p = probe?.plan ?? plan
   const root = one(document, '.machine-table', '主机表')
-  const watch = probe?.mode === 'watch'
-  const needDisk = !watch || !!probe.plan.minExpand
-  const needVersions = !watch || !!(probe.plan.driver || probe.plan.cuda)
-  const columns = ['主机ID', '算力型号/显存', '空闲GPU']
-  if (needDisk) columns.push('硬盘')
-  if (needVersions) columns.push('驱动/CUDA')
-  if (!watch) columns.push('每GPU分配', 'CPU型号', '价格(单卡)')
-  const { rows, positions, cells } = table(root, columns, target)
+  const { rows, positions, heads } = table(root, ['主机ID', '算力型号/显存', '空闲GPU'], target)
+  const optional = (name: string, needed: boolean) => {
+    if (!needed) return -1
+    const index = heads.indexOf(name)
+    return index === heads.lastIndexOf(name) ? index : -1
+  }
+  const diskColumn = optional('硬盘', !p || !!p.minExpand)
+  const versionColumn = optional('驱动/CUDA', !p || !!(p.driver || p.cuda))
   const [idColumn, gpuColumn, stockColumn] = positions
   const minFree = probe?.plan.count ?? 0
   const result: { host: Host; label: HTMLElement }[] = []
@@ -513,8 +454,7 @@ export function hostRows(
   const ids = new Set<string>()
   const numbers = target ? undefined : root.querySelectorAll('tbody .machineId')
   check(!numbers || numbers.length === scanned, '主机编号列结构变化')
-  let pending: (typeof result)[number] | undefined
-  let winner: typeof pending
+  let winner: (typeof result)[number] | undefined
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]
     const identity = row.children[idColumn], gpu = row.children[gpuColumn]
@@ -535,145 +475,80 @@ export function hostRows(
     if (i < start) continue
     const quantity = stock(row)
     if (winner || quantity.free < minFree) continue
-    const details = cells(row, 3)
-    const disk = needDisk && details[0]
-    const versions = needVersions && details[Number(needDisk)]
-    const [, , alloc, cpuModel, cost] = details
     const label = unique([...row.querySelectorAll<HTMLElement>('label[role=radio]')], '主机单选框')
     const radio = unique([...label.querySelectorAll<HTMLInputElement>('input[type=radio]')], '主机控件')
     check(radio.checked === (label.getAttribute('aria-checked') === 'true'), '主机选中状态尚未同步', '加载')
-    const ram = watch || newline < 0 ? '' : spec.slice(newline + 1).trim()
-    check(validModel(model) && !ram.includes('\n'), '主机编号或型号结构变化')
-    const vram = ram ? /^(\d+(?:\.\d+)?)GB$/.exec(ram) : null
-    const hardware = !watch && /^CPU：\s*(\d+)\s*核\s*内存：\s*(\d+)\s*GB$/.exec(txt(alloc))
-    const capacity = disk && /^(?:数据盘：\s*(\d+)\s*GB(?:\s*SSD)?\s*)?可扩容：\s*(\d+)\s*GB$/.exec(txt(disk))
-    const capabilities = versions ? /^(?:驱动：\s*(\S*?)\s*)?(?:CUDA：\s*(\S*))?$/.exec(txt(versions)) : null
+    check(validModel(model), '主机型号结构变化')
+    const disk = row.children[diskColumn], versions = row.children[versionColumn]
+    const capacity = diskColumn >= 0 && visibleCell(disk) &&
+      /^(?:数据盘：\s*\d+\s*GB(?:\s*SSD)?\s*)?可扩容：\s*(\d+)\s*GB$/.exec(txt(disk))
+    const versionsText = versionColumn >= 0 && visibleCell(versions) ? txt(versions) : ''
+    const capabilities = versionsText ? /^(?:驱动：\s*(\S*?)\s*)?(?:CUDA：\s*(\S*))?$/.exec(versionsText) : null
     const host: Host = {
-      id, gpu: model, vram: vram && Number(vram[1]) > 0 ? Number(vram[1]) : null,
-      ...quantity,
+      id, gpu: model, ...quantity, region: c.region,
       enabled: visible(label) && enabled(label) && enabled(radio) && getComputedStyle(label).pointerEvents !== 'none',
       selected: radio.checked,
-      region: c.region, billing: c.billing,
-      cpu: hardware ? Number(hardware[1]) : null,
-      memory: hardware ? Number(hardware[2]) : null,
-      cpuModel: watch ? '' : txt(cpuModel).replace(/\s+/g, ' '),
-      disk: !watch && capacity && capacity[1] ? Number(capacity[1]) : null,
-      expand: capacity ? Number(capacity[2]) : null,
-      driver: (!watch || probe.plan.driver) ? capabilities?.[1] ?? '' : '',
-      cuda: (!watch || probe.plan.cuda) ? capabilities?.[2] ?? '' : '',
-      cents: null, at
+      expand: capacity ? Number(capacity[1]) : null,
+      driver: !p || p.driver ? capabilities?.[1] ?? '' : '',
+      cuda: !p || p.cuda ? capabilities?.[2] ?? '' : '',
+      at
     }
     const entry = { host, label }
-    if (!probe) {
-      if (!target || host.selected) host.cents = price(cost)
-      result.push(entry)
-    } else if (matches(host, probe.plan, now, probe.diskGB, probe.mode)) {
-      if (probe.mode !== 'watch') host.cents = price(cost)
-      if (probe.mode === 'watch' || hourly(host, probe.plan.count) !== null) winner = entry
-      else pending ??= entry
-    } else if (diagnostics) result.push(entry)
+    if (!probe) result.push(entry)
+    else if (matches(host, probe.plan, now)) winner = entry
+    else if (diagnostics) result.push(entry)
   }
-  const first = winner ?? pending
-  return { rows: first ? [first] : result, scanned }
+  return { rows: winner ? [winner] : result, scanned }
 }
-export function readClone(account: string, g?: Guard, options: HostRead = {}): ClonePage {
+export function readClone(account: string, g?: Probe, options: HostRead = {}): ClonePage {
   const c = context(account, g)
-  check(c.billing === '按量计费', '当前仅支持按量计费，不会自动切换', '费用')
-  const { rows, scanned } = hostRows(c, options)
+  const { rows, scanned } = hostRows(c, { plan: g?.plan, ...options })
   return { ...c, hosts: rows.map((x) => x.host), ...(options.probe && { scanned }), at: Date.now() }
 }
-export function summary(sum = one(document, '.pay-wrap .sum', '费用摘要')) {
-  const details = one(document, '.desc-right', '实例规格')
-  const items = all(details, '.item').map((el) => ({ el, labels: all(el, '.ins-label').map(txt) }))
-  const get = (s: string) =>
-    txt(
-      one(
-        unique(
-          items.filter(({ labels }) => labels.includes(s)),
-          s
-        ).el,
-        '.ins-value',
-        s + '字段'
-      )
-    )
-  check(
-    ['.pay-mode', '.num', '.rmb', '.unit'].every((selector) => all(sum, selector).length === 2) &&
-      txt(sum).match(/[￥¥元]/g)?.length === 2,
-    '费用项目数量变化，请在官网核对',
-    '费用'
-  )
-  const fee = (name: string, unit: string) => {
-    const box = exact(sum, '.pay-mode', name).parentElement!
-    const currency = txt(one(box, '.rmb', '币种'))
-    const number = one(box, '.num', '价格')
-    const value = txt(number)
-    const unitNode = one(box, '.unit', '价格单位')
-    const next = unitNode.nextElementSibling
-    // 只接受官网小时费单位后独立的纯文本明细入口，不从金额中删任意后缀。
-    const suffix =
-      unit === '/时' &&
-      next?.matches('span.price-tooltip:last-child') &&
-      !next.childElementCount &&
-      visible(next) &&
-      next.textContent?.trim() === '费用明细'
-        ? '费用明细'
-        : ''
-    const line = compact(box)
-    check(
-      txt(unitNode) === unit &&
-        /^[元￥¥]$/.test(currency) &&
-      (line === name + currency + value + unit + suffix || line === name + value + currency + unit + suffix),
-      '费用项目或计费单位不明，请在官网核对',
-      '费用'
-    )
-    check(
-      !getComputedStyle(number).textDecorationLine.includes('line-through'),
-      '摘要价格已划线，请在官网核对',
-      '费用'
-    )
-    return { line, cents: money(value) }
+// 数量必须由官网最终规格直接给出。旧摘要、占位和按钮禁用都不代表已就绪。
+export function configurationReady(gpu: string, count: number) {
+  const details = all(document, '.desc-right')
+  if (!details.length) return false
+  const labels = all(unique(details, '实例规格'), '.item .ins-label')
+  const get = (key: string) => {
+    const matches = labels.filter(l => txt(l) === key)
+    if (!matches.length) return
+    const item = unique(matches, key).closest('.item')!
+    const values = all(item, '.ins-value')
+    return values.length ? txt(unique(values, key + '字段')) : undefined
   }
-  const hour = fee('配置费用：', '/时'),
-    day = fee('日常费用：', '/日')
-  const total = compact(sum)
-  check(
-    total === hour.line + day.line || total === day.line + hour.line,
-    '费用项目含未知说明，请在官网核对',
-    '费用'
-  )
+  const target = get('GPU型号')
+  if (target !== gpu + ' * ' + count + '卡') return false
+  const disk = get('数据盘')
+  if (!disk) return false
   const section = one(document, '.data-disk', '数据盘设置')
-  const inputs = all(section, 'input:not([type=hidden])') as HTMLInputElement[]
-  const toggle = unique(
-    inputs.filter((e) => e.type === 'checkbox' && e.closest('label.needExpand')),
-    '扩容开关'
-  )
-  const sizes = inputs.filter((e) => e.matches('input[role=spinbutton]') && e.closest('.disk-size'))
+  const inputs = [...section.querySelectorAll('input')]
+  const toggle = unique(inputs.filter(e => e.type === 'checkbox' && e.closest('label.needExpand')), '扩容开关')
+  const sizes = inputs.filter(e => e.matches('input[role=spinbutton]') && e.closest('.disk-size'))
   const field = sizes[0]
   const amount = field?.getAttribute('aria-valuenow')
-  // 官网页面即使没有扩容也可能默认勾选并留下空输入框，必须结合免费盘摘要、零日费与地址核实。
+  // 官网可能默认勾选并留下空框。只接受关闭或确切的零值及纯免费盘摘要。
   check(
     inputs.length === 1 + sizes.length &&
       ((!toggle.checked && !sizes.length) ||
-        (sizes.length === 1 &&
-          field.getAttribute('aria-valuemin') === '0' &&
-          (amount === 'undefined' || amount === '0') &&
-          (field.value === '' || field.value === '0'))),
-    '无法确认零扩容，请核对数据盘设置',
-    '费用'
+        (sizes.length === 1 && field.getAttribute('aria-valuemin') === '0' &&
+          (amount === 'undefined' || amount === '0') && (field.value === '' || field.value === '0'))),
+    '无法确认零扩容，请核对数据盘设置', '配置'
   )
-  const free = txt(section).match(/免费\s*(\d+)\s*GB/g)
-  const disk = get('数据盘')
-  check(
-    free?.length === 1 && free[0].replace(/\s/g, '') === disk.replace(/ SSD$/, ''),
-    '免费盘容量与配置摘要不符，请核对官网',
-    '费用'
+  const free = txt(section).match(/免费\s*\d+\s*GB/g)
+  check(free?.length === 1 && /^免费[1-9]\d*GB(?: SSD)?$/.test(disk) &&
+    free[0].replace(/\s/g, '') === disk.replace(/ SSD$/, ''),
+    '数据盘配置不明确，请确认未扩容', '配置')
+  const selected = document.querySelectorAll(
+    '.create-wrap input:checked,.create-wrap [role=switch][aria-checked=true],.create-wrap [role=checkbox][aria-checked=true]'
   )
-  return {
-    hour: hour.cents,
-    day: day.cents,
-    gpu: get('GPU型号'),
-    cpu: get('CPU'),
-    memory: get('内存'),
-    disk
+  for (const item of selected) {
+    if (item === toggle || (item.matches('label.needExpand') && item.contains(toggle))) continue
+    if (item.matches('input[type=radio]') && (item.closest('.machine-table tbody') ||
+        item.closest('.card')?.querySelector(':scope > .label')?.textContent?.trim() === '计费方式:')) continue
+    const label = item.closest('.select-server .filter-item')?.querySelector('.filter-label')?.textContent?.trim()
+    check(label === 'GPU型号:' || label === 'GPU数量:' || label === '选择地区:',
+      '发现未授权的附加选项，请在官网核对', '配置')
   }
+  return true
 }

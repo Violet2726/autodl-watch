@@ -438,20 +438,29 @@ test('首批已有可用型号，稍后才挂载目标型号时不误判为不�
   assert.equal(clicks, 0)
 })
 
-test('自动绑定只取主机行数，用户打开主机时才读详细报价，手动刷新仍返回完整行', async (t) => {
+test('自动绑定只取主机行数，用户打开主机时才读完整库存，手动刷新仍返回完整行', async (t) => {
   const w = install()
   t.after(() => w.close())
   const price = document.querySelector('.price')!
   let reads = 0
   Object.defineProperty(price, 'innerText', { get() { reads++; return this.textContent } })
   const signal = new AbortController().signal
+  const table = document.querySelector('.machine-table')!
+  const parent = table.parentElement!
+  table.remove()
+  for (const summary of [true, undefined] as const) {
+    const pending = await execute({ op: 'scanReady', summary }, signal)
+    assert.ok(pending.kind === 'clone' && pending.loading)
+    assert.equal(pending.scanned, summary ? 0 : undefined)
+  }
+  parent.append(table)
   const compact = await execute({ op: 'scanReady', summary: true }, signal)
   assert.ok(compact.kind === 'clone' && compact.scanned === 1 && !compact.hosts.length)
   assert.deepEqual(compact.models, plan.models)
   assert.equal(reads, 0)
   for (const op of ['scanReady', 'scan'] as const) {
     const details = await execute({ op }, signal)
-    assert.ok(details.kind === 'clone' && details.hosts[0].cents === 320 && !details.scanned)
+    assert.ok(details.kind === 'clone' && details.hosts[0].free === 2 && !details.scanned)
   }
-  assert.equal(reads, 2)
+  assert.equal(reads, 0)
 })

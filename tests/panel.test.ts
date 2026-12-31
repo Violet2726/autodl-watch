@@ -84,7 +84,7 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
     assert.ok(node('consent').hidden && !node('waitChoice').hidden)
     assert.ok(!node('authorization').hidden)
     assert.equal(node('payConsent').disabled, false)
-    assert.match(node('authorization').textContent!, /按开机时平台价计费至关机/)
+    assert.match(node('authorization').textContent!, /按官网实际计费，扩展不核价/)
     assert.match(node('authorization').textContent!, /兼容提示/)
     assert.ok(node('untilStock').checked)
     assert.match(node('scope').textContent!, /持续等卡，最长 120 分钟/)
@@ -146,7 +146,7 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
             bind: {
               tab: 3,
               at: 11000,
-              page: { ...clone, hosts: [{ ...clone.hosts[0], cpuModel: '<script>no</script>' }] }
+              page: { ...clone, hosts: [{ ...clone.hosts[0], driver: '<script>no</script>' }] }
             }
           }
         }
@@ -444,7 +444,8 @@ test('运行参数和核对结果独立显示，重新绑定和结束任务不�
     node('acknowledge').click()
     assert.equal(node('phase').textContent, '待人工核对')
     assert.ok(node('report').hasAttribute('open'))
-    assert.match(node('pick').textContent!, /¥6.40/)
+    assert.doesNotMatch(node('pick').textContent!, /¥|报价|日费/)
+    assert.match(node('pick').textContent!, /TEST GPU × 2/)
     assert.ok(!node('confirmedFailure').hidden && node('record').hidden)
     const target = { ...source, id: 'testtarget-87654321', machine: host.id }
     const unrelated = { ...source, id: 'unrelatedx-00000001' }
@@ -689,7 +690,7 @@ test('模拟和提醒结果折叠展示，下一次配置可直接编辑，切�
     checks: 1,
     next: 0,
     errors: 0,
-    hosts: [{ ...host, at: now, selected:false, cents:null }],
+    hosts: [{ ...host, at: now, selected:false, }],
     reason: '仅库存匹配',
     waitForStock: false,
     lastError: ''
@@ -866,7 +867,7 @@ test('数据盘默认随系统盘复制。主动取消、页面接管、保存�
   assert.ok(node('copy').checked)
 })
 
-test('当前克隆页仅展示库存匹配，单行变化不重建其他卡片；筛选后顺序、历史状态与报价一致', async (t) => {
+test('当前克隆页仅展示库存匹配，单行变化不重建其他卡片；筛选后顺序与历史状态一致', async (t) => {
   const w = new JSDOM(readFileSync('dist/panel.html', 'utf8'), {
     runScripts: 'outside-only',
     pretendToBeVisual: true
@@ -879,7 +880,7 @@ test('当前克隆页仅展示库存匹配，单行变化不重建其他卡片�
     at: now,
     hosts: [
       { ...host, at: now },
-      { ...host, id: 'T2机', at: now, selected: false, cents: null },
+      { ...host, id: 'T2机', at: now, selected: false },
       { ...host, id: 'T3机', at: now, selected: false }
     ]
   }
@@ -900,8 +901,8 @@ test('当前克隆页仅展示库存匹配，单行变化不重建其他卡片�
   w.document.querySelector<HTMLButtonElement>('[data-view=hosts]')!.click()
   const rows = w.document.getElementById('rows')!
   const [a, b, c] = Array.from(rows.children)
-  assert.match(a.textContent!, /待核源盘/)
-  assert.match(b.textContent!, /单卡报价待核实/)
+  assert.match(a.textContent!, /库存匹配/)
+  assert.doesNotMatch(b.textContent!, /报价|核价|¥|元\/时/)
   page.hosts[1].free = 0
   emit()
   assert.equal(rows.children[0], a)

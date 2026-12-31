@@ -11,8 +11,7 @@ function guard() {
     account: createHash('sha256').update('fixture').digest('hex'),
     sourceId: source.id,
     plan,
-    diskGB: 20,
-    until: Date.now() + 60000
+      until: Date.now() + 60000
   }
 }
 function noStock() {

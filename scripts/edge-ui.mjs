@@ -54,8 +54,7 @@ function setup({ source, plan, host, list, scope, cards }) {
     gpu: models[0],
     name: '图像训练环境',
     machine: 'T08机',
-    count: 1,
-    diskGB: 50
+    count: 1
   })
   Object.assign(list, { sources: [source] })
   Object.assign(plan, { region, models, count: 1, cuda: '12.8', minutes: 90, interval: 2 })
@@ -63,11 +62,7 @@ function setup({ source, plan, host, list, scope, cards }) {
     region,
     gpu: models[0],
     id: 'T16机',
-    disk: 60,
-    cpuModel: 'Intel Xeon Gold',
-    at: now - 1000,
-    cents: 298,
-    vram: 32
+    at: now - 1000
   })
   const choices = [
     ...models,
@@ -131,7 +126,7 @@ function setup({ source, plan, host, list, scope, cards }) {
         updates: {
           auto: false,
           at: Date.now(),
-          version: '1.10.0',
+          version: chrome.runtime.getManifest().version.replace(/\d+$/, n => String(Number(n) + 1)),
           notes: '调整选择型号时的提示。\n改善窄侧栏中的文字排版。'
         }
       })

@@ -55,7 +55,7 @@ $include = [ordered]@{
     'src\panel' = 'index.ts panel.css panel.html sync.ts'
     'tests' = 'catalog.test.ts confirmation.test.ts fixture.ts navigation.test.ts panel.test.ts safety.test.ts watch.test.ts worker.test.ts workflow.test.ts'
     'scripts' = 'build.mjs edge-check.mjs edge-email.mjs edge-mini.mjs edge-order.mjs edge-ui.mjs edge-upgrade.mjs edge-updates.mjs edge-lab.mjs edge-smoke.mjs measure.mjs release.ps1 report.mjs sample.py trace.py verify.mjs'
-    'docs' = 'architecture.md audit.md maintenance.md metrics.md preview.png preview-dark.png preview-order.png preview-narrow.png preview-update.png preview-mini.png preview-folded.png research.md samples.json.gz test-report.md user-guide.md'
+    'docs' = 'architecture.md audit.md maintenance.md metrics.md preview.png preview-dark.png preview-order.png preview-narrow.png preview-update.png preview-mini.png preview-folded.png research.md samples-initial.json.gz samples.json.gz test-report.md user-guide.md'
 }
 foreach ($dir in $include.Keys) {
     $expected = $include[$dir].Split(' ')
@@ -86,12 +86,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Edge stock loss test failed' }
     node.exe --import tsx scripts/edge-check.mjs (Join-Path $stage 'edge') 4 --lifecycle 50 --discard-now
     if ($LASTEXITCODE -ne 0) { throw 'Edge discarded list recovery failed' }
-    foreach ($scenario in @('latefee','latehour')) {
-        node.exe --import tsx scripts/measure.mjs (Join-Path $stage 'edge') 10 1 $scenario
-        if ($LASTEXITCODE -ne 0) { throw "Edge $scenario test failed" }
-    }
-    node.exe --import tsx scripts/measure.mjs (Join-Path $stage 'edge') 10 1 latehour --bill
-    if ($LASTEXITCODE -ne 0) { throw 'Edge replaced bill with delayed charge failed' }
+    node.exe --import tsx scripts/edge-order.mjs (Join-Path $stage 'edge') --guards
+    if ($LASTEXITCODE -ne 0) { throw 'Edge selection or payment boundary failed' }
+    node.exe --import tsx scripts/measure.mjs (Join-Path $stage 'edge') 10 1 quantity
+    if ($LASTEXITCODE -ne 0) { throw 'Edge quantity synchronization failed' }
     node.exe --import tsx scripts/edge-mini.mjs (Join-Path $stage 'edge')
     if ($LASTEXITCODE -ne 0) { throw 'Edge mini window test failed' }
     node.exe --import tsx scripts/edge-order.mjs (Join-Path $stage 'edge') --restore

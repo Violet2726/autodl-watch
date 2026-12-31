@@ -21,7 +21,7 @@ import {
   type Issue,
   type Authorization
 } from './domain'
-import { hourly, matches, quotable, validate, sameMachine, sameOffer, FRESH } from './filters'
+import { matches, validate, sameMachine, sameRow, FRESH } from './filters'
 import { assertAuthorized, checkGrant, scope } from './authorization'
 
 type Trigger = 'start' | 'alarm' | 'resume' | 'change' | 'page'
@@ -112,8 +112,7 @@ function verifyPage(page: Page, j: Job) {
       page.account === j.account &&
       page.sourceId === j.sourceId &&
       page.region === j.plan.region &&
-      page.copy === j.plan.copy &&
-      page.billing === j.plan.billing,
+      (j.mode === 'watch' || (page.copy === j.plan.copy && page.billing === j.plan.billing)),
     '选机页账号、源实例、地区、磁盘或计费方式已变化',
     '身份'
   )
@@ -182,7 +181,7 @@ export class Workflow {
       '任务'
     )
     check(received - page.at <= FRESH, '主机快照已超过 25 秒，未使用本轮数据', '加载')
-    // 页面和后台分属不同进程。只对轻微超前的时间取更早的请求起点，绝不延长报价期限。
+    // 轻微超前时使用更早的请求起点，不能延长库存时限。
     for (const h of page.hosts) {
       const age = received - h.at
       check(Number.isSafeInteger(h.at) && age >= -1000, '网页与后台时间不一致，请刷新选机页后继续', '任务')
@@ -235,7 +234,6 @@ export class Workflow {
         saved.tab === j.tab &&
         saved.listTab === j.listTab &&
         !!saved.source &&
-        saved.source.diskGB === source.diskGB &&
         saved.source.machine === source.machine &&
         saved.source.gpu === source.gpu &&
         saved.source.count === source.count &&
@@ -245,15 +243,14 @@ export class Workflow {
         sameList(saved.baseline, j.baseline) &&
         saved.picked?.selected === true &&
         saved.picked.at === h.at &&
-        saved.picked.free === h.free &&
-        sameOffer(saved.picked, h)
+        sameRow(saved.picked, h)
       )
     }
     const saved = await io.readJob(verify)
     check(saved, '无法核实本次提交记录', '任务')
     const dispatch = io.now()
     if (io.cancelled() || dispatch < now || dispatch >= Math.min(j.until, h.at + FRESH))
-      throw new BeforeClick('任务', '时限或报价已失效，未发送创建，请重新核对')
+      throw new BeforeClick('任务', '任务或库存已过期，未发送创建，请重新核对')
     const submitted = verifyPage(
       await io.ask(j.tab, {
         op: 'confirmOnce',
@@ -275,7 +272,7 @@ export class Workflow {
         sameList(submitted.models, j.plan.models) &&
         receipt &&
         sameMachine(h, receipt) &&
-        quotable(receipt, j.plan, receipt.at, source.diskGB),
+        matches(receipt, j.plan, receipt.at),
       '创建回执不符，结果未确认',
       '任务'
     )
@@ -307,7 +304,7 @@ export class Workflow {
       checkGrant(input.authorization, scope(bound.page.account, input.sourceId, plan, wait), at)
     this.alive()
     const watch = input.mode === 'watch'
-    const scan: Command = { op: 'scan', diskFor: !watch && plan.copy ? input.sourceId : undefined }
+    const scan: Command = { op: 'scan' }
     const live = await this.io.ask(
       bound.tab,
       bound.page.kind === 'list' ? scan : { op: 'scan', contextOnly: true }
@@ -322,12 +319,10 @@ export class Workflow {
       check(
         bound.page.kind === 'clone' &&
           bound.page.sourceId === live.sourceId &&
-          bound.page.copy === live.copy &&
           bound.page.region === live.region &&
           live.sourceId === input.sourceId &&
-          live.copy === plan.copy &&
           live.region === plan.region &&
-          live.billing === plan.billing,
+          (watch || (bound.page.copy === live.copy && live.copy === plan.copy && live.billing === plan.billing)),
         '克隆页源、地区、数据盘或计费与方案不符',
         '配置'
       )
@@ -365,8 +360,6 @@ export class Workflow {
     if (list.kind === 'list') {
       check(list.account === live.account, '未找到同账号的实例列表', '身份')
       source = getSource(list, input.sourceId, plan)
-      if (!watch && plan.copy)
-        check(source.diskGB, '未取得源数据盘容量，请回到原实例列表查看详情后重试', '配置')
       if (!watch && bound.page.kind === 'list') {
         const prior = getSource(bound.page, input.sourceId, plan)
         check(
@@ -417,7 +410,7 @@ export class Workflow {
   private async readRound(j: Job, g: Guard, why: Trigger, refreshAt: number, initial?: Page) {
     const io = this.io
     const routine = why === 'alarm' && listening(j)
-    const probe = { ...g, diskGB: j.source?.diskGB, mode: j.mode }
+    const probe = { ...g, mode: j.mode }
     const checking = why === 'resume' || why === 'alarm'
     j.next = 0
     delete j.picked
@@ -448,7 +441,7 @@ export class Workflow {
       check(!routine || live.configured, '网页筛选条件已变化，请恢复原条件后继续', '配置')
       // 暂停期间可能已换成新文档。以本表的证据起点判断，不拿上次检查时间代替表龄。
       if (!live.expired && live.configured && (refresh !== 'due' ||
-          live.hosts.some((h) => matches(h, j.plan, live.received, probe.diskGB, j.mode)))) return live
+          live.hosts.some((h) => matches(h, j.plan, live.received)))) return live
       if (!refresh && live.expired) return
       if (refresh === 'due' || live.expired) replaced = live.documentKey
     }
@@ -487,15 +480,7 @@ export class Workflow {
       j.checks++
       j.last = page.received
       j.hosts = page.hosts
-      const diskGB = j.source?.diskGB
-      // 监控取首个库存匹配。试选和抢卡都优先可报价行，只剩待报价行时也能点选。
-      let unpriced: (typeof page.hosts)[number] | undefined
-      const first = page.hosts.find((h) => {
-        if (!matches(h, j.plan, j.last, diskGB, j.mode)) return false
-        if (j.mode === 'watch' || hourly(h, j.plan.count) !== null) return true
-        unpriced ??= h
-        return false
-      }) ?? unpriced
+      const first = page.hosts.find((h) => matches(h, j.plan, j.last))
       if (!first) {
         j.errors = 0
         const reason = !page.scanned
@@ -511,16 +496,16 @@ export class Workflow {
             : j.last + j.plan.interval * 1000
         return await this.phase(j, 'MONITORING', reason + '。继续等卡')
       }
-      // 提醒直接使用本轮主机行。既不选机，也不等待来源、磁盘或报价。
+      // 提醒直接使用本轮主机行。不进入选机与提交。
       if (j.mode === 'watch') {
         j.hosts = [first]
         j.errors = 0
-        await this.phase(j, 'READY', '库存匹配，扩展未点选、未核实迁移和费用。官网可能预选主机，请自行确认。')
+        await this.phase(j, 'READY', '库存匹配，扩展未点选或创建。请在官网确认库存与配置。')
         return this.notify('stock', '发现匹配库存', first.id + ' · ' + first.gpu + ' × ' + j.plan.count + '，扩展未点选或创建')
       }
       // 模拟和抢卡从当前选机页准备提交。来源与实例清单只在启动时读取。
       j.hosts = [first]
-      // 先派发无付费副作用的点选。中断恢复记录与官网报价并行，二者均成功后才能写锁。
+      // 先派发无付费副作用的点选。中断恢复记录与网页选中并行，二者均成功后才能写锁。
       const documentKey = page.documentKey
       const [read, checkpoint] = await Promise.allSettled([
         this.inventory(j, {
@@ -537,9 +522,8 @@ export class Workflow {
       const ready = io.now()
       if (selected && (!selected.enabled || selected.free < j.plan.count)) throw new Fault('库存', '选机时空闲不足')
       check(selected && sameMachine(first, selected) && !selection.expired &&
-        ready < first.at + FRESH && matches(selected, j.plan, ready, diskGB),
+        ready < first.at + FRESH && matches(selected, j.plan, ready),
         '选机时规格、时间或配置已变化', '配置')
-      check(hourly(selected, j.plan.count) !== null, '未核实单卡价及整机报价，请在官网核对', '费用')
       j.hosts = [selected]
       j.picked = { ...selected, at: first.at }
       if (j.mode === 'once')
@@ -551,7 +535,7 @@ export class Workflow {
       const at = io.now()
       if (current && (!current.enabled || current.free < j.plan.count)) throw new Fault('库存', '选机后空闲不足')
       check(at < first.at + FRESH && !checked.expired && current && sameMachine(selected, current) &&
-        quotable(current, j.plan, at, diskGB), '选机后配置、时间或报价已变化', '配置')
+        matches(current, j.plan, at), '选机后配置或库存已变化', '配置')
       j.hosts = [current]
       j.picked = { ...current, at: first.at }
       j.errors = 0

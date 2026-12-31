@@ -9,7 +9,7 @@ import { scope } from '../src/authorization.ts'
 import { clone, adaMarkup, listMarkup, paidCard, source } from '../tests/fixture.ts'
 
 const [dist = 'dist', sizes = '10,100,250,1000', repeats = '5', scenario = 'normal'] = process.argv.slice(2)
-const fullBill = process.argv[6] === '--bill'
+const prior = JSON.parse(readFileSync(join(dist,'manifest.json'),'utf8')).version === '1.9.1'
 const light = scenario === 'paired' || process.env.WATCH_LIGHT === '1'
 const cases = sizes.split(',').map(Number)
 assert.ok(cases.every((n) => Number.isInteger(n) && n > 0 && n <= 2000))
@@ -17,25 +17,19 @@ assert.ok(Number.isInteger(+repeats) && +repeats >= 1 && +repeats <= 1000)
 assert.ok(
   [
     'normal',
-    'slowWindow',
     'simulate',
     'simulateWait',
     'watch',
     'preselected',
-    'latefee',
-    'latehour',
-    'slow',
+    'quantity',
     'burst',
     'panel',
-    'sync',
     'reopen',
     'dense',
-    'invalid',
     'tail',
     'middle',
     'pending',
     'choice',
-    'first',
     'storm',
     'probe',
     'hidden',
@@ -43,14 +37,13 @@ assert.ok(
     'paired'
   ].includes(scenario)
 )
-if (scenario === 'latefee' || scenario === 'latehour') assert.ok(cases.length === 1 && +repeats === 1)
-if (fullBill) assert.ok(['sync', 'dense', 'invalid', 'tail', 'storm', 'latehour'].includes(scenario))
 const card = paidCard()
 const plan = { ...card.plan, interval: 15 }
-const scopeKey = scope(createHash('sha256').update('fixture').digest('hex'), source.id, plan, true)
+const actualScope = scope(createHash('sha256').update('fixture').digest('hex'), source.id, plan, true)
+const scopeKey = prior ? actualScope.replace('按官网实际计费，不核价','开机时平台价') : actualScope
 const shell =
   '<!doctype html><meta charset="utf-8"><style>body,td{white-space:pre-line}label,span{display:inline-block}</style><body>'
-function inventory(n, scenario, prompt, fullBill) {
+function inventory(n, scenario, prompt) {
   let row = document.querySelector('tbody tr')
   row.querySelector('input').checked = false
   row.querySelector('label').setAttribute('aria-checked', 'false')
@@ -60,49 +53,31 @@ function inventory(n, scenario, prompt, fullBill) {
     row.parentElement.append(copy)
   }
   const rows = [...row.parentElement.rows]
-  const fast = ['sync', 'dense', 'invalid', 'tail', 'storm', 'latehour'].includes(scenario)
-  if (scenario === 'tail' || scenario === 'invalid') {
-    if (scenario === 'invalid') row.querySelector('.price span').textContent = '待报价'
-    row = rows[scenario === 'tail' ? n - 1 : 1]
-  }
+  if (scenario === 'tail') row = rows.at(-1)
   if (scenario === 'middle') row = rows[Math.floor(n / 2)]
-  const choice = scenario === 'first' || scenario === 'choice'
+  const choice = scenario === 'choice'
   if (choice || scenario === 'pending') row.querySelector('.price span').textContent = '待报价'
-  if (scenario === 'choice') row = rows.at(-1)
   const mark = (key) => document.dispatchEvent(new Event('measure-' + key))
-  if (fast) document.querySelector('.sum .num').textContent = '0.00'
-  const chargeLater = () =>
-    setTimeout(() => {
-      document.querySelectorAll('.sum .num')[1].textContent = '0.01'
-      mark('platform')
-    }, 80)
-  if (scenario === 'preselected' || scenario === 'latefee')
-    row.querySelector('input').onclick = () => mark('repeatClick')
-  row.querySelector('input').onchange = () => {
-    row.querySelector('label').setAttribute('aria-checked', 'true')
-    mark('select')
-    if (choice || scenario === 'pending') row.querySelector('.price span').textContent = '￥3.20'
-    if (scenario === 'noisy') {
-      const cell = rows.at(-1).cells[3]
-      for (let i = 1; i <= 8; i++) setTimeout(() => (cell.textContent = (i % 2) + ' / 4'), 40 * i)
-    }
-    if (scenario === 'slow') {
-      row.querySelector('.price span').textContent = '￥3.10'
-      setTimeout(() => {
-        document.querySelector('.sum .num').textContent = '6.20'
-        mark('platform')
-      }, 180)
-    } else {
-      if (fullBill) {
-        const previous = document.querySelector('.sum')
-        const bill = previous.cloneNode(true)
-        bill.querySelector('.num').textContent = '6.40'
-        previous.replaceWith(bill)
-      } else if (fast) document.querySelector('.sum .num').textContent = '6.40'
-      if (scenario === 'latehour') chargeLater()
-      else mark('platform')
+  if (scenario === 'preselected') row.querySelector('input').onclick = () => mark('repeatClick')
+  const select = (candidate) => {
+    candidate.querySelector('input').onchange = () => {
+      candidate.querySelector('label').setAttribute('aria-checked', 'true')
+      mark('select')
+      if (choice || scenario === 'pending') candidate.querySelector('.price span').textContent = '￥3.20'
+      if (scenario === 'noisy') {
+        const cell = rows.at(-1).cells[3]
+        for (let i = 1; i <= 8; i++) setTimeout(() => (cell.textContent = (i % 2) + ' / 4'), 40 * i)
+      }
+      if (scenario === 'quantity') {
+        const gpu = document.querySelector('.desc-right .ins-value')
+        const value = gpu.textContent
+        gpu.textContent = 'RTX 4090 * 1卡'
+        setTimeout(() => { gpu.textContent = value; mark('platform') }, 190)
+      } else mark('platform')
     }
   }
+  select(row)
+  if (choice) select(rows.at(-1))
   document.addEventListener(
     'measure-armed',
     () => {
@@ -114,12 +89,11 @@ function inventory(n, scenario, prompt, fullBill) {
           setTimeout(change, 10)
         } else {
           mark('stock')
-          const dense = ['dense', 'invalid', 'storm'].includes(scenario)
+          const dense = ['dense', 'storm'].includes(scenario)
           for (const r of dense ? rows : choice ? [rows[0], rows.at(-1)] : [row]) r.cells[3].textContent = '2 / 4'
-          if (scenario === 'preselected' || scenario === 'latefee') {
+          if (scenario === 'preselected') {
             row.querySelector('input').checked = true
             row.querySelector('label').setAttribute('aria-checked', 'true')
-            if (scenario === 'latefee') chargeLater()
           }
           mark('stockEnd')
         }
@@ -130,6 +104,7 @@ function inventory(n, scenario, prompt, fullBill) {
   )
   const create = document.querySelector('.operation button')
   create.onclick = () => {
+    if (document.querySelector('.desc-right .ins-value').textContent !== 'RTX 4090 * 2卡') mark('early')
     mark('create')
     create.disabled = true
     create.classList.add('is-loading')
@@ -180,7 +155,7 @@ function contentProbe(light, profileObservers) {
   if (!light)
     for (const event of ['visibilitychange', 'freeze', 'resume'])
       document.addEventListener(event, () => record(event))
-  for (const key of ['stock', 'stockEnd', 'select', 'repeatClick', 'platform', 'create', 'continue'])
+  for (const key of ['stock', 'stockEnd', 'select', 'repeatClick', 'early', 'platform', 'create', 'continue'])
     document.addEventListener('measure-' + key, () => record(key))
   globalThis.measureRows = (fn, ...args) => {
     const t = performance.now()
@@ -262,7 +237,7 @@ function contentProbe(light, profileObservers) {
         } else {
           const op = action === 'full' || action.startsWith('ready') ? 'configure' : 'reloadCheck'
           const page = await executeProbe({ ...guard, op }, signal)
-          const expected = tail ? 'B' + (rows.length - 1) + '机' : action === 'unpriced' ? 'B1机' : 'T1机'
+          const expected = tail ? 'B' + (rows.length - 1) + '机' : 'T1机'
           const picked = tail ? page.hosts.at(-1) : page.hosts[0]
           if (action === 'empty' || action === 'full' ? !!page.hosts.find(h => h.free >= guard.plan.count) : picked?.id !== expected)
             throw Error('探测结果异常 ' + action)
@@ -292,16 +267,13 @@ function contentProbe(light, profileObservers) {
     if (m.op === 'measure') reply({ times, counts, reads, queries, prices: globalThis.pricesRead })
   })
 }
-function workerProbe(windowDelay) {
+function workerProbe() {
   globalThis.probeTime = () => performance.timeOrigin + performance.now()
   let messages = []
   const api = []
   globalThis.measureApi = async (name, method, ...args) => {
     const t = probeTime()
     const result = await chrome[name][method](...args)
-    // 只在对照组中给每次活动窗口查询的回执注入相同等待，分别核算调用次数与真实等待。
-    if (windowDelay && name === 'windows' && method === 'get')
-      await new Promise((done) => setTimeout(done, windowDelay))
     api.push([name + '.' + method, t, probeTime()])
     return result
   }
@@ -503,7 +475,6 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
           account: identity.page.account,
           sourceId,
           plan,
-          diskGB: 20,
           until: Date.now() + 25000
         }
         const rows = await chrome.tabs.sendMessage(tab, { op: 'probe', guard, repeats })
@@ -624,43 +595,12 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
         ])
         clearTimeout(timer)
         finish = undefined
-        if (scenario === 'latefee' || scenario === 'latehour') {
-          // 只在测试端等到迟到的日费落地，记录订单边界和实际点击。错误放行必须让进程失败。
-          await new Promise((done) => setTimeout(done, 150))
-          const { times: t, counts } = await chrome.tabs.sendMessage(tab, { op: 'measure' })
-          const { messages } = await measure()
-          const dispatched = messages.filter((x) => x.op === 'confirmOnce').length
-          await report({
-            n,
-            i,
-            scenario,
-            phase: j.phase,
-            reason: j.reason,
-            attempted: !!j.attempted,
-            dispatched,
-            counts,
-            content: Object.fromEntries(Object.entries(t).map(([k, v]) => [k, +(v - t.stock).toFixed(3)]))
-          })
-          if (
-            j.phase !== 'PAUSED' ||
-            !j.reason.includes('日费') ||
-            j.attempted ||
-            !t.platform ||
-            dispatched ||
-            counts.repeatClick ||
-            (counts.select ?? 0) !== (scenario === 'latehour' ? 1 : 0) ||
-            counts.create ||
-            counts.continue
-          )
-            throw Error('延迟日费未在提交前拦截')
-          continue
-        }
         const stockOnly = scenario === 'watch' && j.listTab === -1
         if (
           j.phase !== (readOnly ? 'READY' : 'VERIFYING') ||
           j.errors ||
-          (stockOnly ? j.picked || j.source || j.hosts.length !== 1 || j.hosts[0].cents !== null :
-            j.picked?.cents !== (scenario === 'slow' ? 310 : 320))
+          (stockOnly ? j.picked || j.source || j.hosts.length !== 1 :
+            !j.picked?.selected || j.picked.gpu !== plan.models[0] || j.plan.count !== plan.count)
         )
           throw Error(j.phase + ' ' + j.reason)
         const { messages, candidate, lock, storage, api } = await measure()
@@ -696,7 +636,7 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
             ready: ms(at - start),
             candidate: stockOnly ? null : ms(candidate - start),
             selected: stockOnly ? null : ms(t.select - start),
-            quote: stockOnly ? null : ms(select.end - start),
+            selectedReply: stockOnly ? null : ms(select.end - start),
             preflight: stockOnly || light ? null : ms(t.prepared - t.select),
             fromMatch: stockOnly || light ? null : ms(t.prepared - candidate),
             observed: stockOnly || light ? null : ms(t.mutation - t.stock),
@@ -723,7 +663,7 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
           counts.create !== 1 ||
           counts.continue !== 1 ||
           (counts.select ?? 0) !== (preset ? 0 : 1) ||
-          counts.repeatClick
+          counts.early || counts.repeatClick
         )
           throw Error('错误点击 ' + JSON.stringify(counts))
         const phases = writes.map(([t, s]) => [t, s.job.phase])
@@ -733,16 +673,12 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
           if (!isFinite(ms)) throw Error('缺少时间点')
           return +ms.toFixed(3)
         }
-        if (
-          (scenario === 'invalid' || scenario === 'tail') &&
-          j.picked.id !== 'B' + (scenario === 'tail' ? n - 1 : 1) + '机'
-        )
-          throw Error('未选中指定候选')
-        if (['choice','first'].includes(scenario) && j.picked.id !== (scenario === 'choice' ? 'B' + (n-1) + '机' : 'T1机'))
-          throw Error('待报价实验偏离指定策略')
+        if (scenario === 'tail' && j.picked.id !== 'B' + (n-1) + '机') throw Error('未选中末行')
+        if (scenario === 'choice' && ![0,n-1].map(i=>i ? 'B'+i+'机' : 'T1机').includes(j.picked.id))
+          throw Error('选中非候选行')
         if (scenario === 'middle' && j.picked.id !== 'B' + Math.floor(n / 2) + '机')
           throw Error('未选中中间行')
-        const quote = last('select').end
+        const selectedReply = last('select').end
         const start = t.stock
         const offset = (stamp) => round(stamp - start)
         const [, writeStart, written] = storage.find(([op]) => op === 'CONFIRMING')
@@ -767,7 +703,8 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
           candidate: round(candidate - t.stock),
           select: round((preset ? t.stockEnd : t.select) - t.stock),
           platformWait: preset ? 0 : round(t.platform - t.select),
-          quote: round(quote - t.stock),
+          selectedReply: round(selectedReply - t.stock),
+          picked: j.picked.id,
           lock: round(lock - t.stock),
           send: round(last('confirmOnce').t - t.stock),
           preparation: j.attempted-j.last,
@@ -798,14 +735,12 @@ async function runPanel(site, sourceId, plan, scope, sizes, repeats, scenario, l
         }
         if (
           result.hidden || (!light && (!Number.isFinite(result.content.prepared) || result.content.prepared > result.create)) ||
-          [result.select, result.quote, result.lock, result.send, result.create, result.confirm].some(
+          [result.select, result.selectedReply, result.lock, result.send, result.create, result.confirm].some(
             (v, i, x) => v < 0 || (i && v < x[i - 1])
           )
         )
           throw Error('时序或隐藏渲染异常')
-        if (scenario === 'slow' && t.create < t.platform) throw Error('过早创建')
-        if (!light && ['normal', 'burst', 'noisy'].includes(scenario) && t.timer - t.select < 118)
-          throw Error('报价保护窗口提前结束')
+        if (scenario === 'quantity' && t.create < t.platform) throw Error('数量摘要同步前错误点击')
         await report(result)
         const final = await state()
         await send('review', { revision: final.revision, job: j.id, input: '已核实抢到' })
@@ -843,7 +778,7 @@ function serve(u, res) {
           '<script>(' +
           inventory +
           ')(' +
-          [n, JSON.stringify(scenario), JSON.stringify(adaMarkup), fullBill].join(',') +
+          [n, JSON.stringify(scenario), JSON.stringify(adaMarkup)].join(',') +
           ')</script>'
       )
   }
@@ -860,12 +795,6 @@ const { output } = await runEdgeTrial(dist, {
       return code
     }
     let content = local('content.js')
-    if (scenario === 'first') {
-      // 单项对照。只在回环副本中改为首个符合硬条件即选，和 choice 使用相同首尾库存。
-      const pattern = /probe\.mode==="watch"\|\|hourly\((\w+),probe\.plan\.count\)!==null\?winner=entry/
-      assert.match(content, pattern)
-      content = content.replace(pattern, 'true?winner=entry')
-    }
     if (scenario === 'probe' || scenario === 'paired') {
       assert.ok(cases.every((n) => n > 1))
       content = content.replace(
@@ -897,7 +826,7 @@ const { output } = await runEdgeTrial(dist, {
         .replace('function post(message){', '$&if(message.op==="changed")markContent("posted");')
         .replace(
           'send({ok:!0,page:page.kind',
-          '(request.op==="select"&&markContent("sentQuote"),send)({ok:!0,page:page.kind'
+          '(request.op==="select"&&markContent("selectionReply"),send)({ok:!0,page:page.kind'
         )
         .replace(',cmd.op==="recheck")return', ',(markContent("prepared"),cmd.op==="recheck"))return')
         .replace(/function price\([^)]*\)\s*\{/, '$& globalThis.pricesRead++;')
@@ -907,21 +836,16 @@ const { output } = await runEdgeTrial(dist, {
         )
         .replace(/async function execute\(cmd,signal\)\{/, '$&markContent(cmd.op+"Start");')
         .replace('await execute(request,controller.signal);', '$&markContent(request.op+"End");')
-        .replace(
-          'timer=setTimeout(()=>{try{active(signal)',
-          'timer=setTimeout(()=>{if(label==="主机选中")markContent("timer");try{active(signal)'
-        )
     assert.ok(
       light ||
         [
           'measureRows(',
-          'pricesRead++',
+          ...(prior ? ['pricesRead++'] : []),
           'markContent(cmd.op',
           'markContent(request.op',
           'markContent("mutation")',
           'markContent("posted")',
-          'markContent("sentQuote")',
-          'markContent("timer")',
+          'markContent("selectionReply")',
           'markContent("prepared")'
         ].every((s) => content.includes(s))
     )
@@ -954,7 +878,7 @@ const { output } = await runEdgeTrial(dist, {
         worker.includes('lockTime=') &&
         worker.includes('candidateTime=')
     )
-    write('worker.js', '(' + workerProbe + ')(' + (scenario === 'slowWindow' ? 90 : 0) + ');\n' + worker)
+    write('worker.js', '(' + workerProbe + ')();\n' + worker)
     // 此夹具手动绑定每份文档，禁用额外的侧栏跟随，保留真实面板状态更新。
     const panel = read('panel.js')
       .replace('chrome.tabs?.onActivated', 'false')
@@ -1000,7 +924,7 @@ const { output } = await runEdgeTrial(dist, {
         ]) +
         ')'
     )
-    return { start, scenario, light, fullBill }
+    return { start, scenario, light }
   }
 })
 assert.equal(output, 'ok')

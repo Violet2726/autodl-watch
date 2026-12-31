@@ -53,19 +53,18 @@ function website(round, last, prompt, rowCount, stall, tail, race, replay, nativ
     row.querySelector('label').setAttribute('aria-checked', 'true')
     mark('selected')
     if (race) {
+      // 在选中时同步掉卡，不依赖选中后的额外等待。
       race = false
+      row.cells[3].textContent = '0 / 4'
+      row.querySelector('input').checked = false
+      row.querySelector('label').setAttribute('aria-checked', 'false')
+      mark('lost')
       setTimeout(() => {
-        row.cells[3].textContent = '0 / 4'
-        row.querySelector('input').checked = false
-        row.querySelector('label').setAttribute('aria-checked', 'false')
-        mark('lost')
-        setTimeout(() => {
-          row.cells[3].textContent = '2 / 4'
-          mark('returned')
-        }, 380)
-      }, 35)
+        row.cells[3].textContent = '2 / 4'
+        mark('returned')
+      }, 380)
     }
-    // 先变单卡价，整机费用稍后更新，核价期间不得点击创建。
+    // 账单可以晚于配置就绪。
     if (prompt) {
       row.querySelector('.price span').textContent = '￥3.10'
       setTimeout(() => (document.querySelector('.sum .num').textContent = '6.20'), 180)
@@ -78,12 +77,11 @@ function website(round, last, prompt, rowCount, stall, tail, race, replay, nativ
   }
   let unpriced
   if (tail && round === last && rowCount > 1) {
-    // 命中页第一行库存足够但缺少单价，模拟和实单都优先末行可核价候选。
-    const first = row.nextElementSibling
-    unpriced = first
-    first.querySelector('.price span').textContent = '待报价'
-    first.querySelector('input').onchange = () => mark('unexpected')
-    row.parentElement.append(row)
+    // 首行待报价、尾行已报价，必须选首行。
+    unpriced = row.nextElementSibling
+    row.querySelector('.price span').textContent = '待报价'
+    unpriced.querySelector('input').onchange = () => mark('unexpected')
+    row.parentElement.append(unpriced)
     mark('unpriced')
   }
   for (const input of controls)
@@ -182,7 +180,7 @@ function website(round, last, prompt, rowCount, stall, tail, race, replay, nativ
   )
   const create = document.querySelector('.operation button')
   create.onclick = () => {
-    if (!prompt || round !== last || document.querySelector('.sum .num').textContent !== '6.20')
+    if (!prompt || round !== last || document.querySelector('.ins-value').textContent !== 'RTX 4090 * 2卡' || !row.querySelector('input').checked)
       return mark('unexpected')
     mark('create')
     create.disabled = true
@@ -407,6 +405,9 @@ async function panel(
         )
         if (result.job || document.getElementById('scanLabel').textContent !== '读取当前页')
           throw Error('意外启动或按钮未恢复')
+        if (id === tab.id && (result.logs.filter(l => l.message === '已读取 ' + result.bind.page.hosts.length + ' 行主机').length !== 1 ||
+          result.logs.some(l => l.message === '已读取 0 行主机')))
+          throw Error('未按实际到达的主机明细记录一次读取结果')
         if (id === list.id) {
           totalMs = Math.round(performance.now() - began)
           if (result.logs.filter((l) => l.message === '已读取 1 个实例').length !== 1)
@@ -644,8 +645,8 @@ async function panel(
         listReplacements
       }
       if (orderPlan && j.phase === 'READY') {
-        if (j.picked?.cents !== 310 || j.source.diskGB !== 20 || !j.plan.copy)
-          throw Error('模拟命中未核实新报价或源数据盘')
+        if (j.picked?.id !== 'Z2机' || j.picked.gpu !== 'RTX 4090' || j.plan.count !== 2 || !j.plan.copy || 'cents' in j.picked)
+          throw Error('模拟命中的主机、型号、卡数或复制选项不符')
         // 只在回环测试副本中发送本地夹具的授权消息，不模拟真实用户勾选。
         let bound
         do {
@@ -685,7 +686,7 @@ async function panel(
         const launched = await send('start', request)
         if (!launched.ok) throw Error(launched.message)
         const lock = (await state()).job
-        if (lock.phase !== 'VERIFYING' || lock.picked?.cents !== 310 || !lock.plan.copy)
+        if (lock.phase !== 'VERIFYING' || lock.picked?.id !== j.picked.id || lock.plan.count !== 2 || !lock.plan.copy || 'cents' in lock.picked)
           throw Error(lock.phase + ' ' + lock.reason)
         if ((await send('start', request)).ok) throw Error('重复授权未被拒绝')
         await pause(300)
@@ -796,7 +797,7 @@ function serve(u, res, req) {
     events.push(Object.fromEntries(u.searchParams))
     return res.end()
   }
-  if (u.pathname === '/slow') return void setTimeout(() => res.end(), 1850)
+  if (u.pathname === '/slow') return void setTimeout(() => res.end(), refresh ? 3050 : 1850)
   res.setHeader('Content-Type', 'text/html; charset=utf-8')
   if (u.pathname === '/console/instance/list') {
     totalListLoads++
@@ -877,12 +878,13 @@ function serve(u, res, req) {
         ')</script>' +
         (refresh && round === 2
           ? `<script>
+          // 慢导航先交给侧栏，等新文档发布空表后再异步挂载真实行。
           const table=document.querySelector('.machine-table'), parent=table.parentElement
           table.remove()
           addEventListener('load',()=>setTimeout(()=>{
             table.querySelector('.machineId').textContent='R2机'
             parent.append(table)
-          },220))
+          },3050))
         </script>`
           : '') +
         (round > 1 && round % 2 === 0 ? '<img src="/slow">' : '')
@@ -894,8 +896,8 @@ function serve(u, res, req) {
 const timeout = recovery
   ? 210000
   : refresh
-    ? 30000
-    : rounds * (dormant ? 53000 : 4200) + (order ? 45000 : 14000)
+    ? 45000
+    : rounds * (dormant ? 53000 : 4200) + (order || race ? 45000 : 14000)
 const { output: raw, version } = await runEdgeTrial(dist, {
   serve,
   timeout: timeout + 15000,
@@ -918,6 +920,7 @@ const { output: raw, version } = await runEdgeTrial(dist, {
         .replaceAll('www.autodl.com', '本地站点')
       assert.ok(code.includes(site) && !code.includes('autodl.com'))
       if (name === 'content.js') {
+        const parsesPrices = code.includes('function price(')
         code =
           'let pricesRead=0;\n' +
           code
@@ -931,7 +934,7 @@ const { output: raw, version } = await runEdgeTrial(dist, {
               '$& if(["reloadCheck","select"].includes(request.op))chrome.runtime.sendMessage({profile:pricesRead});'
             )
         assert.ok(
-          code.includes('bench-armed') && code.includes('pricesRead++') && code.includes('profile:pricesRead')
+          code.includes('bench-armed') && (!parsesPrices || code.includes('pricesRead++')) && code.includes('profile:pricesRead')
         )
       } else if (recovery) {
         code = 'chrome.storage.session.set({boot:crypto.randomUUID()});\n' + code
@@ -1151,11 +1154,7 @@ if (replay) {
       assert.equal(r.match, 'Z2机')
       assert.equal(r.attempted, false)
       assert.equal(r.counts.length, rounds - Number(r.stockOnly))
-      // 空轮只在读取新表时解析价格。首次监听与到期检查均先查库存。
-      assert.ok(
-        r.counts.slice(1, -1).every((count) => count <= rowCount),
-        '无库存页面重复解析报价'
-      )
+      if (version !== '1.9.1') assert.ok(r.counts.every(count => count === 0), '库存与试选不应读取金额')
       assert.equal(r.times.length, rounds + 1)
       assert.equal(events.filter((e) => e.key === 'selected').length, r.stockOnly ? 0 : 1)
       if (r.stockOnly) {

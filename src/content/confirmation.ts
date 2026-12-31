@@ -1,23 +1,14 @@
 import { check, CLONE, Fault, type Command } from '../domain'
-import { hourly, versionOK } from '../filters'
 import { all, compact, enabled, exact, inspectSafety, one, stockNotice, visibleDialogs } from './dom'
 
 type Confirm = Extract<Command, { op: 'confirmOnce' }>
 const boxSelector = '.el-overlay.is-message-box > .el-message-box[aria-modal=true][aria-label=dialog]'
 
-// 仅匹配有样本依据的整条文案和型号。费用、条款和其他型号交由本人处理。
-function permitted(text: string, cmd: Confirm) {
-  const normalized = text.replaceAll('（', '(').replaceAll('）', ')').replaceAll('，', ',').replace(/。$/, '')
-  const { gpu, vram, cuda, driver } = cmd.expected
-  if (!versionOK(driver, '') || /^99(?:\.|$)/.test(cuda)) return false
-  if (normalized === '您当前选择的为Ada架构的GPU(40系列、H800等),该架构的GPU需使用CUDA11.3及以上版本的CUDA')
-    return ((gpu === 'RTX 4090' && vram === 24) || (gpu === 'vGPU-32GB' && vram === 32)) && versionOK(cuda, '11.3')
-  return (
-    normalized === '您当前选择的为Blackwell架构的GPU(如50系列等),该架构的GPU需使用CUDA12.8及以上版本的CUDA' &&
-    gpu === 'RTX 5090' &&
-    vram === 32 &&
-    versionOK(cuda, '12.8')
-  )
+// 只接受实测过的两条普通兼容提示全文。兼容性由用户判断，不推断硬件或驱动关系。
+function permitted(text: string) {
+  const body = text.replaceAll('（', '(').replaceAll('）', ')').replaceAll('，', ',').replace(/。$/, '')
+  return body === '您当前选择的为Ada架构的GPU(40系列、H800等),该架构的GPU需使用CUDA11.3及以上版本的CUDA' ||
+    body === '您当前选择的为Blackwell架构的GPU(如50系列等),该架构的GPU需使用CUDA12.8及以上版本的CUDA'
 }
 
 export function continueButton(box: HTMLElement, cmd: Confirm) {
@@ -45,8 +36,8 @@ export function continueButton(box: HTMLElement, cmd: Confirm) {
   )
   const h = cmd.expected
   check(
-    hourly(h, cmd.plan.count) !== null && cmd.plan.models.includes(h.gpu) && permitted(compact(message), cmd),
-    '型号、兼容提示或费用与授权范围不符，请在官网核对，未自动继续',
+    cmd.plan.models.includes(h.gpu) && permitted(compact(message)),
+    '型号或兼容提示与授权范围不符，请在官网核对，未自动继续',
     '权限'
   )
   return confirm

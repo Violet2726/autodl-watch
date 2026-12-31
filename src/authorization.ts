@@ -23,7 +23,7 @@ export function scope(account: string, sourceId: string, p: Plan, wait: boolean)
     p.failures,
     wait,
     1,
-    '开机时平台价',
+    '按官网实际计费，不核价',
     0
   ])
 }
@@ -55,7 +55,6 @@ export function assertAuthorized(job: Job, now: number) {
       job.source?.id === job.sourceId &&
       job.source.region === job.plan.region &&
       job.source.status === '已关机' &&
-      (!job.plan.copy || (job.source.diskGB !== undefined && job.source.diskGB > 0)) &&
       job.baselineComplete === true &&
       job.baseline.includes(job.sourceId) &&
       job.baseline.every((id) => instancePattern.test(id)) &&

@@ -1,5 +1,5 @@
 import { CLONE, Fault, BeforeClick, type Command, type Reply, type MiniView } from '../domain'
-import { FRESH, sameOffer } from '../filters'
+import { FRESH, sameRow } from '../filters'
 import { scope } from '../authorization'
 import { batch, command, object } from '../protocol'
 import { execute } from './actions'
@@ -130,7 +130,7 @@ chrome.runtime.onMessage.addListener(
             last.url !== location.href ||
             last.request.until !== request.until ||
             selectionKey(last.request) !== selectionKey(request) ||
-            !sameOffer(last.request.expected, request.expected) ||
+            !sameRow(last.request.expected, request.expected) ||
             last.request.expected.at !== request.expected.at)
         )
           throw new Fault('任务', '本次选机已失效或被接管，请核对官网')

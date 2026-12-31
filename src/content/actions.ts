@@ -11,7 +11,7 @@ import {
   type Host,
   type Page
 } from '../domain'
-import { FRESH, hourly, modelChanges, reasons, verifyQuote, sameOffer, sameMachine } from '../filters'
+import { FRESH, matches, modelChanges, sameMachine } from '../filters'
 import { continueButton, waitForPrompt } from './confirmation'
 import {
   account,
@@ -22,8 +22,7 @@ import {
   inventoryAt,
   loadingSelector,
   markInventory,
-  memberRate,
-  price,
+  configurationReady,
   enabled,
   exact,
   gpuLabelsReady,
@@ -37,8 +36,6 @@ import {
   listReady,
   tableMatches,
   sourceRows,
-  sourceDisk,
-  summary,
   txt,
   unique,
   visible,
@@ -121,7 +118,7 @@ export function until(
       childList: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ['aria-checked', 'disabled', 'aria-disabled', 'aria-busy', 'hidden', 'aria-hidden', 'class', 'style']
+      attributeFilter: ['aria-checked', 'aria-valuenow', 'checked', 'value', 'disabled', 'aria-disabled', 'aria-busy', 'hidden', 'aria-hidden', 'class', 'style']
     })
     signal.addEventListener('abort', cancel, { once: true })
     changed()
@@ -148,53 +145,6 @@ function safeClick(
   if (deadline !== undefined) check(Date.now() < deadline, '已过确认时限，未继续点击', '任务')
   active(signal)
   node.click()
-}
-function hover(element: HTMLElement, show: boolean) {
-  for (const type of show ? ['mouseenter', 'mouseover'] : ['mouseout', 'mouseleave'])
-    element.dispatchEvent(new MouseEvent(type, { view: window, bubbles: type === 'mouseover' || type === 'mouseout' }))
-}
-async function scanList(key: string, diskFor: string, signal: AbortSignal) {
-  const rows = sourceRows()
-  const initial = rows.find(({ source }) => source.id === diskFor)
-  if (!initial || initial.source.status !== '已关机') return readList(key, rows)
-  const button = exact(initial.spec, 'button[type=button]', '查看详情')
-  check(enabled(button), '源实例详情不可用，请在官网核对')
-  const owner = accountLabel()
-  let diskGB: number | undefined
-  try {
-    hover(button, true)
-    await until(
-      () => {
-        inspectSafety(false, true)
-        check(button.isConnected && accountLabel() === owner, '来源行或账号已切换，请重新读取', '身份')
-        if (loading()) return false
-        diskGB = sourceDisk(button)
-        return diskGB !== undefined
-      },
-      signal,
-      3500,
-      120,
-      document.body,
-      new Fault('加载', '源数据盘详情未返回有效容量，请悬停官网「查看详情」核对后重试')
-    )
-    active(signal)
-    const checked = sourceRows()
-    const current = checked.find((r) => r.source.id === diskFor)
-    check(
-      current &&
-        current.spec.contains(button) &&
-        current.source.status === '已关机' &&
-        accountLabel() === owner &&
-        diskGB &&
-        sourceDisk(button) === diskGB,
-      '无法确认数据盘属于当前来源，请重新读取',
-      '身份'
-    )
-    current.source.diskGB = diskGB
-    return readList(key, checked)
-  } finally {
-    hover(button, false)
-  }
 }
 async function enter(g: Guard, signal: AbortSignal) {
   const find = (rows = sourceRows()) => {
@@ -511,76 +461,57 @@ async function refreshInventory(g: Reload, button: HTMLElement, signal: AbortSig
   return true
 }
 
-function selectedRow(id: string) {
-  const labels = all(document, '.machine-table tbody label[role=radio][aria-checked=true]')
-  if (labels.length !== 1 || !labels[0].querySelector('input[type=radio]:checked')) return
-  const row = labels[0].closest('tr')
-  if (row && txt(one(row, '.machineId', '已选主机编号')) === id) return row
-}
-const QUOTE_QUIET = 120
-// 报价可能分批重绘。只忽略刷新按钮及其他行，替换目标行或整份账单都要重新计时。
-function quoteDelay(row: Element | null) {
-  return (records?: MutationRecord[]) => {
-    if (row?.isConnected && records?.every(({ target }) => {
-      const el = target.nodeType === 1 ? (target as Element) : target.parentElement
-      if (el?.closest('.filter-item > button.refresh-inventory')) return true
-      const other = el?.closest('.machine-table tbody tr')
-      return other?.isConnected && other !== row
-    })) return
-    return QUOTE_QUIET
-  }
-}
 type Selection = Extract<Command, { op: 'select' | 'recheck' | 'confirmOnce' }>
-async function selectHost(g: Selection, h: Host, signal: AbortSignal) {
-  const c = assertCriteria(g)
-  const [target] = hostRows(c, { target: h.id }).rows
-  check(target && target.host.enabled && target.host.free >= g.plan.count, '候选主机已不可选或空闲不足', '库存')
-  check(
-    sameMachine(h, target.host) &&
-      !reasons(h, g.plan, Date.now()).length &&
-      !reasons(target.host, g.plan, Date.now()).length,
-    '主机规格、时间或筛选条件发生变化',
-    '配置'
-  )
-  // 网页可能整块复制旧账单，稍后才更新日费。预选时只省去点击，核价规则保持一致。
-  const row = target.label.closest('tr')
-  const scope = one(document, '.create-wrap', '创建区域')
-  if (!target.host.selected) safeClick(target.label, signal, false, Math.min(g.until, h.at + FRESH))
-  else inspectSafety()
-  await until(
-    () => {
-      const busy = loading()
-      if (!busy && selectedRow(h.id)) return true
-      inspectSafety(false, true)
-      if (busy) return false
-      const [current] = hostRows(assertCriteria(g), { target: h.id }).rows
-      check(current && current.host.enabled && current.host.free >= g.plan.count,
-        '点选时主机已不可用或空闲不足', '库存')
-      return false
-    },
-    signal,
-    10000,
-    quoteDelay(row),
-    scope,
-    '主机选中'
-  )
-  check((await account()) === g.account, '账号显示发生变化', '身份')
-  return selectedPage(g, h, signal)
+
+// 试选、提交前和首次弹窗使用同一份判据。不保留跨命令的行或按钮引用。
+function checkedSelection(g: Selection, expected: Host, signal: AbortSignal, modal?: HTMLElement) {
+  active(signal)
+  inspectSafety(modal)
+  const page = readClone(g.account, g, { target: expected.id })
+  assertCriteria(g, page)
+  const [selected] = page.hosts
+  check(selected && selected.enabled && selected.free >= g.plan.count, '已选主机不可用或库存不足', '库存')
+  const now = Date.now()
+  check(sameMachine(expected, selected) && matches(selected, g.plan, now) &&
+    now < Math.min(expected.at + FRESH, g.until), '目标主机、库存时效或筛选条件已变化', '配置')
+  if (!selected.selected || !configurationReady(selected.gpu, g.plan.count)) return
+  const button = exact(document, '.pay-wrap .operation button', '创建并开机')
+  check(button.matches('button[type=button]') && !button.closest('form,a'), '提交按钮结构不明')
+  if (!modal && (!enabled(button) || getComputedStyle(button).pointerEvents === 'none')) return
+  return { page, selected, button }
 }
-async function selectedPage(g: Selection, h: Host, signal: AbortSignal) {
-  const { page: final } = await checkedSelection(g, h, signal)
-  const action = exact(document, '.pay-wrap .operation button', '创建并开机')
-  check(
-    action.matches('button[type=button]') && !action.closest('a,form') && enabled(action),
-    '网页当前不允许创建，请人工检查',
-    '网页'
-  )
-  return final
+async function selectHost(g: Selection, h: Host, signal: AbortSignal) {
+  const owner = accountLabel()
+  const c = assertCriteria(g)
+  const [target] = hostRows(c, { target: h.id, plan: g.plan }).rows
+  check(target && target.host.enabled && target.host.free >= g.plan.count, '候选主机已不可选或空闲不足', '库存')
+  const now = Date.now()
+  check(document.readyState === 'complete' && sameMachine(h, target.host) &&
+    matches(h, g.plan, now) && matches(target.host, g.plan, now),
+    '页面未就绪或主机与筛选条件已变化', '配置')
+  if (!target.host.selected) safeClick(target.label, signal, false, Math.min(g.until, h.at + FRESH))
+
+  // 同步选中可立即返回。仅在行、数量摘要或官网按钮还未就绪时监听变化。
+  let result: ReturnType<typeof checkedSelection>
+  await until(() => {
+    check(accountLabel() === owner, '账号显示已变化', '身份')
+    try {
+      result = checkedSelection(g, h, signal)
+      return !!result
+    } catch (error) {
+      // 框架可能分两次更新原生选中状态与 aria。只重读可恢复的加载状态。
+      if (error instanceof Fault && error.kind === '加载') return false
+      throw error
+    }
+  }, signal, 2500, 500, document.body, new Fault('配置', '未确认选中主机、GPU 型号和数量或创建按钮状态'), true)
+  active(signal)
+  check(result && accountLabel() === owner, '选机期间页面已变化', '身份')
+  return result.page
 }
 function preview(key: string, summary = false): Page {
   if (location.pathname === LIST) return readList(key)
   if (!all(document, '.machine-table table.el-table__body').length)
-    return { ...context(key), hosts: [], loading: true, at: Date.now() }
+    return { ...context(key), hosts: [], ...(summary && { scanned: 0 }), loading: true, at: Date.now() }
   // 自动绑定只给任务页准备来源、筛选和行数。详情在查看主机时读取，交易从不使用这份预览。
   if (summary) {
     const body = one(document, '.machine-table table.el-table__body tbody', '主机表')
@@ -671,10 +602,7 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
   active(signal)
   inspectSafety()
   if (cmd.op === 'scan' && cmd.contextOnly) return { ...context(key), hosts: [], at: Date.now() }
-  if (cmd.op === 'scan')
-    return cmd.diskFor && location.pathname === LIST
-      ? scanList(key, cmd.diskFor, signal)
-      : preview(key)
+  if (cmd.op === 'scan') return preview(key)
   check(key === cmd.account && Date.now() < cmd.until, '账号发生变化或已超时', '身份')
   if (cmd.op === 'enter') {
     check(location.pathname === LIST, '实例列表已切换')
@@ -752,92 +680,6 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
 // 后台校验本次启动授权并写入防重记录后才会发送此指令。
 const used = new WeakSet<Document>()
 type ConfirmCommand = Extract<Command, { op: 'confirmOnce' }>
-// 选机与创建之间允许平台正常变价。只复读同一行及费用摘要，不重复点击。
-async function checkedSelection(g: Selection, expected: Host, signal: AbortSignal, modal?: HTMLElement) {
-  const owner = accountLabel()
-  let detail: HTMLElement | undefined
-  function read() {
-    active(signal)
-    inspectSafety(modal)
-    check(owner === accountLabel(), '核价时账号已变化', '身份')
-    const page = readClone(g.account, g, { target: expected.id })
-    assertCriteria(g, page)
-    const [selected] = page.hosts
-    check(selected && selected.enabled && selected.free >= g.plan.count, '已选主机不可用或库存不足', '库存')
-    check(selected.selected, '选中主机已变化，请在官网核对', '网页')
-    const now = Date.now()
-    check(sameMachine(expected, selected), '选中主机或规格已变化', '配置')
-    const mismatch = reasons(expected, g.plan, now)[0]
-    if (mismatch) throw new Fault('配置', '库存复核未通过，' + mismatch)
-    const bills = all(document, '.pay-wrap .sum')
-    const quote = bills.length ? summary(unique(bills, '费用摘要')) : undefined
-    if (quote && quote.day !== null) check(quote.day === 0, '日费非零，请核对磁盘及其他费用', '费用')
-    const count = g.plan.count
-    // 舍入范围只决定是否值得查明细。没有原价和完整公式证明，不接受任何金额误差。
-    if (count > 1 && selected.cents && quote?.hour && quote.hour !== selected.cents * count &&
-        Math.abs(quote.hour - selected.cents * count) * 2 <= count) {
-      const row = selectedRow(selected.id)
-      const original = row && price(row, true)
-      if (original && original > selected.cents) {
-        if (g.op === 'select') {
-          const [trigger] = all(bills[0], 'span.price-tooltip')
-          if (trigger && !detail) {
-            detail = trigger
-            hover(trigger, true)
-          }
-          const percent = trigger && trigger === detail && memberRate(trigger, original * count, quote.hour)
-          if (percent) selected.discount = [original, percent]
-        } else if (expected.discount?.[0] === original && expected.cents === selected.cents) {
-          // 本次点选已核准折扣。终检重新读取同机原价、单价、整机价和零日费。
-          selected.discount = expected.discount
-        }
-      }
-    }
-    if (modal) check(sameOffer(expected, selected), '点击创建后报价变化，请本人核对，不再自动继续', '费用')
-    return { page, selected, quote }
-  }
-  try {
-    let current = read()
-    const aligned = () => {
-      const total = hourly(current.selected, g.plan.count)
-      return total !== null && current.quote?.hour === total && current.quote.day === 0
-    }
-    if (!modal && (!aligned() || (g.op !== 'select' && !sameOffer(expected, current.selected)))) {
-      // 已选中但单价、整单或两者还没同步。只在变化后复读，首个窗口也覆盖终检时的变价。
-      const quiet = quoteDelay(selectedRow(expected.id) ?? null)
-      // 点选已经通过稳定窗口。仅浮层在选机区外出现，不必重复等待整单。
-      let stable = g.op === 'select' ? detail?.closest('.create-wrap') : undefined
-      let first = true
-      await until(
-        () => {
-          first = false
-          current = read()
-          return aligned()
-        },
-        signal,
-        1600,
-        (records) => {
-          if (!records) return first ? QUOTE_QUIET : undefined
-          if (!quiet(records)) return
-          if (stable?.isConnected && detail?.isConnected && records.every(r => !stable!.contains(r.target))) return 0
-          stable = undefined
-          return QUOTE_QUIET
-        },
-        document.documentElement,
-        new Fault('费用', '报价未同步或折扣明细不符，请核对官网费用')
-      )
-      const seen = current.selected
-      current = read()
-      check(sameOffer(current.selected, seen), '网页报价仍在变化，请重新核价', '费用')
-    }
-    active(signal)
-    check(current.quote, '缺少费用摘要，请在官网核对', '费用')
-    verifyQuote(current.selected, g.plan, Date.now(), current.quote)
-    return current
-  } finally {
-    if (detail) hover(detail, false)
-  }
-}
 async function checkAndSubmit(cmd: ConfirmCommand | Extract<Command, { op: 'recheck' }>, signal: AbortSignal) {
   const owner = accountLabel()
   const key = await account()
@@ -845,26 +687,22 @@ async function checkAndSubmit(cmd: ConfirmCommand | Extract<Command, { op: 'rech
   check(!used.has(document), '本页已尝试提交，禁止重复操作', '任务')
   if (cmd.op === 'confirmOnce')
     check(cmd.expected.selected && cmd.prompt === CREATE_PROMPT && cmd.taskId, '未核实本次选机凭据', '任务')
-  const { selected, page: checked } = await checkedSelection(cmd, cmd.expected, signal).catch((error) => {
-    // 只有这里能证明本次没有走到创建按钮。点击过程、弹窗和迟到的报错一律没有这份回执。
+  let current: ReturnType<typeof checkedSelection>
+  try {
+    current = checkedSelection(cmd, cmd.expected, signal)
+  } catch (error) {
+    // 仅此处能证明本次创建尚未点击。点击、弹窗或迟到的报错均不能发出这份证明。
     if (cmd.op === 'confirmOnce' && error instanceof Fault && error.kind === '库存' &&
         !signal.aborted && !used.has(document) && accountLabel() === owner &&
         document.visibilityState === 'visible' && document.readyState === 'complete')
       throw new BeforeClick('库存', error.message)
     throw error
-  })
+  }
+  check(current, '选中主机、GPU 型号和数量或创建按钮状态已变化', '配置')
+  const { selected, page: checked, button } = current
   check(
     accountLabel() === owner && document.visibilityState === 'visible' && document.readyState === 'complete',
-    '选机页面已切换或未加载完成',
-    '任务'
-  )
-  const button = exact(document, '.pay-wrap .operation button', '创建并开机')
-  check(
-    button.matches('button[type=button]') &&
-      !button.closest('form,a') &&
-      enabled(button) && getComputedStyle(button).pointerEvents !== 'none' &&
-      Date.now() < cmd.until,
-    '提交按钮不可用或已过期'
+    '选机页面已切换或未加载完成', '任务'
   )
   // 模拟与实单共用点击前的最后一次读表，模拟在任何付费动作和标记之前返回。
   active(signal)
@@ -881,7 +719,8 @@ async function checkAndSubmit(cmd: ConfirmCommand | Extract<Command, { op: 'rech
   const here = location.href
   const box = await waitForPrompt(signal, deadline, () => safeClick(button, signal, false, deadline))
   check(accountLabel() === owner && location.href === here, '账号或页面发生变化，未自动继续', '身份')
-  const { page } = await checkedSelection(cmd, selected, signal, box)
+  const final = checkedSelection(cmd, selected, signal, box)
+  check(final && final.button === button, '确认前主机、GPU 型号、卡数或按钮已改变', '配置')
   const confirm = continueButton(box, { ...cmd, expected: selected })
   check(
     document.visibilityState === 'visible' &&
@@ -889,11 +728,10 @@ async function checkAndSubmit(cmd: ConfirmCommand | Extract<Command, { op: 'rech
       accountLabel() === owner &&
       location.href === here &&
       Date.now() < deadline &&
-      button === exact(document, '.pay-wrap .operation button', '创建并开机') &&
       button.matches('.is-loading:disabled'),
     '创建操作已变化，未自动确认',
     '任务'
   )
   safeClick(confirm, signal, box, deadline)
-  return { ...page, preparedAt }
+  return { ...final.page, preparedAt }
 }

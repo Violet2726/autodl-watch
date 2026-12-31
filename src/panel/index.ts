@@ -11,7 +11,6 @@ import {
   resultHost,
   unresolved,
   defaults,
-  formatMoney,
   formatTime,
   type Host,
   type RunSettings,
@@ -31,8 +30,7 @@ import {
   presets,
   validate,
   FRESH,
-  runSettings,
-  hourly
+  runSettings
 } from '../filters'
 import { scope } from '../authorization'
 import { reviewEvidence } from '../workflow'
@@ -46,6 +44,7 @@ import {
   type LastDraft,
   type PendingPage,
   publicKey,
+  migrateStored,
   savedState,
   compareVersion,
   updateSettings,
@@ -167,7 +166,7 @@ function fromForm() {
   const p: Plan = {
     ...defaults,
     models: split(val('models')),
-    copy: s.bind?.page.kind === 'clone' ? s.bind.page.copy : input('copy').checked,
+    copy: s.bind?.page.kind === 'clone' ? s.bind.page.copy ?? copyDraft : input('copy').checked,
     extraPage: input('extraPage').checked,
     region: val('region'),
     cuda: val('cuda'),
@@ -237,7 +236,7 @@ function restoreDraft() {
   if (page.kind === 'list' && !page.sources.some((x) => belongs(x, item))) return
   fill(item.plan)
   copyDraft = item.plan.copy
-  if (page.kind === 'clone') input('copy').checked = page.copy
+  if (page.kind === 'clone') input('copy').checked = page.copy ?? copyDraft
   modelEdits = countEdits = true
 }
 function rememberDraft() {
@@ -328,7 +327,7 @@ function updateSource(reset = false) {
   input('copy').checked = clone?.copy ?? copyDraft
   visible('copySwitch', hasSources)
   visible('diskHint', !!clone)
-  write('diskHint', clone ? (clone.copy ? '含数据盘' : '仅系统盘') + ' · 从实例列表重新进入可更改' : '')
+  write('diskHint', clone ? (clone.copy === null ? '复制选项未知' : clone.copy ? '含数据盘' : '仅系统盘') + ' · 从实例列表重新进入可更改' : '')
   if (reset && !val('presets') && (pick || clone)) {
     if (!modelEdits) input('models').value = clone ? clone.models.join(', ') : (pick?.gpu ?? '')
     if (!countEdits) input('count').value = String(clone?.count ?? pick?.count ?? 1)
@@ -449,7 +448,8 @@ function draft(): Plan | string {
   const p = s.bind?.page
   if (!p) return '请先打开已登录的实例列表或克隆页'
   if (p.kind === 'clone' && p.loading) return '型号已识别，正在等待主机表。若未更新，请点读取当前页'
-  if (p.kind === 'clone' && p.billing !== '按量计费') return '仅支持按量计费，请先在官网调整并重新读取'
+  if (mode !== 'watch' && p.kind === 'clone' && p.copy === null) return '克隆选项不明确，请从实例列表重新进入'
+  if (mode !== 'watch' && p.kind === 'clone' && p.billing !== '按量计费') return '仅支持按量计费，请先在官网调整并重新读取'
   if (p.kind === 'list') {
     if (!p.sources.length) return '当前列表没有实例，请核对账号和筛选后重新读取'
     const item = p.sources.find((x) => x.id === val('source'))
@@ -687,11 +687,8 @@ function renderRows() {
       : useJob && j.last
         ? '本轮没有足量候选。等卡时仅展示空闲卡数足够的主机。'
         : '读取克隆选机页后，这里会显示已加载的主机。'
-  const rule = useJob ? j.mode : mode
-  const stockOnly = rule === 'watch'
-  const diskGB = useJob ? j.source?.diskGB : undefined
   const only = input('only').checked
-  const key = JSON.stringify([plan, diskGB, stockOnly, historical, only, empty])
+  const key = JSON.stringify([plan, useJob, historical, only, empty])
   const next: typeof rendered = new Map()
   for (const h of rows) {
     const previous = displayedRows === key && rendered.get(h.id)
@@ -699,10 +696,8 @@ function renderRows() {
       next.set(h.id, previous)
       continue
     }
-    if (only && (!plan || !matches(h, plan, h.at, diskGB, rule))) continue
-    const r = only ? [] : plan ? reasons(h, plan, h.at, diskGB, rule) : ['未设置条件']
-    const diskUnknown = !stockOnly && plan?.copy && diskGB === undefined
-    const unpriced = !stockOnly && hourly(h, plan?.count ?? 1) === null
+    if (only && (!plan || !matches(h, plan, h.at))) continue
+    const r = only ? [] : plan ? reasons(h, plan, h.at) : ['未设置条件']
     const div = element('div', '', 'card'),
       head = element('div', '', 'row')
     head.append(
@@ -711,52 +706,18 @@ function renderRows() {
         'span',
         r.length
           ? '未匹配'
-          : historical
-            ? '当时匹配'
-            : diskUnknown
-              ? '待核源盘'
-              : unpriced
-                ? '待核价'
-                : '库存匹配',
-        'tag ' + (r.length || historical || unpriced || diskUnknown ? '' : 'ok')
+          : historical ? '当时匹配' : '库存匹配',
+        'tag ' + (r.length || historical ? '' : 'ok')
       )
     )
-    div.append(
-      head,
-      element(
-        'p',
-        h.region +
-          '　空闲 ' +
-          h.free +
-          ' / ' +
-          h.total +
-          (stockOnly ? '' : '　' + formatMoney(h.cents) + '/卡/时' +
-            (plan && plan.count > 1 ? ' · 整机 ' + formatMoney(hourly(h, plan.count)) + '/时' : ''))
-      )
-    )
-    if (stockOnly && useJob) {
-      const limits = [
-        plan?.minExpand && '可扩容 ' + (h.expand ?? '—') + ' GB',
-        plan?.driver && '驱动 ' + (h.driver || '—'),
-        plan?.cuda && 'CUDA ' + (h.cuda || '—')
-      ].filter(Boolean)
-      if (limits.length) div.append(element('div', limits.join(' · ')))
-    } else div.append(
-      element('div', '每卡 ' + (h.cpu ?? '—') + ' 核 · ' + (h.memory ?? '—') + ' GB　显存 ' + (h.vram ?? '—') + ' GB'),
-      element('div', '数据盘 ' + (h.disk ?? '—') + ' GB · 可扩容 ' + (h.expand ?? '—') + ' GB'),
-      element('p', h.cpuModel + ' · 驱动 ' + (h.driver || '—') + ' · CUDA ' + (h.cuda || '—'))
-    )
+    div.append(head, element('p', h.region + '　空闲 ' + h.free + ' / ' + h.total))
+    const limits = [
+      (!useJob || plan?.minExpand) && h.expand !== null && '可扩容 ' + h.expand + ' GB',
+      (!useJob || plan?.driver) && h.driver && '驱动 ' + h.driver,
+      (!useJob || plan?.cuda) && h.cuda && 'CUDA ' + h.cuda
+    ].filter(Boolean)
+    if (limits.length) div.append(element('div', limits.join(' · ')))
     if (r.length) div.append(element('div', r.join(' · '), 'bad'))
-    if (!r.length && (diskUnknown || unpriced))
-      div.append(
-        element(
-          'div',
-          [diskUnknown ? '尚未核实源盘容量' : '', unpriced ? '单卡报价待核实' : '']
-            .filter(Boolean)
-            .join(' · '),
-          'bad'
-        )
-      )
     next.set(h.id, { host: h, card: div })
   }
   // 仅主机顺序或显示条件变化时整批挂载；原位置只替换有变化的卡片。
@@ -832,7 +793,6 @@ function picked(j?: Job) {
     if (j === s.pendingOrder) $('report').after($('chosen'))
     else parent.append($('chosen'))
   }
-  const total = hourly(h, j.plan.count)
   write(
     'pick',
     (order ? j.sourceId + ' · ' + (j.plan.copy ? '含数据盘' : '仅系统盘') + '\n' : '') +
@@ -842,10 +802,7 @@ function picked(j?: Job) {
       ' × ' +
       j.plan.count +
       ' · ' +
-      j.plan.region +
-      (order ? '\n上次核实的整机报价 ' : '\n网页整机报价 ') +
-      formatMoney(total) +
-      '/时 · 无额外日费'
+      j.plan.region
   )
   if (j.result) write('outcome', j.result.id ? j.result.id + ' · ' + j.result.status : j.result.status)
   visible('outcome', !!j.result)
@@ -1042,13 +999,13 @@ function render(state: State) {
   const refreshing =
     j && continuous(j) && j.checks && j.phase === 'MONITORING' && !j.next
   let hits = 0
-  if (j && !unresolved(j)) for (const h of j.hosts) if (matches(h, j.plan, h.at, j.source?.diskGB, j.mode)) hits++
+  if (j && !unresolved(j)) for (const h of j.hosts) if (matches(h, j.plan, h.at)) hits++
   const h = resultHost(j)
   const title =
     j?.phase === 'READY'
       ? !h
         ? hits
-          ? '有库存，待核价'
+          ? '有库存，未完成选机'
           : '本轮未匹配'
         : j.mode === 'watch'
           ? '发现匹配库存'
@@ -1064,7 +1021,7 @@ function render(state: State) {
     j?.result?.id ??
     (h && j?.phase === 'READY'
       ? h.id + ' · ' + h.gpu + ' × ' + j.plan.count +
-        (j.picked ? ' · ' + formatMoney(hourly(h, j.plan.count)) + '/时' : ' · 扩展未点选')
+        (j.picked ? '' : ' · 扩展未点选')
       : j?.phase === 'READY'
         ? '仅查一轮，未提交'
         : '')
@@ -1084,14 +1041,14 @@ function render(state: State) {
   write('jobHeading', '当前任务')
   if (j && !$('diagnosis').hidden) {
     const p = j.plan
-    const disk = j.mode === 'watch' ? '仅看库存' : p.copy ? '含数据盘' + (j.source?.diskGB ? ' ' + j.source.diskGB + ' GB' : '') : '仅系统盘'
+    const disk = j.mode === 'watch' ? '仅看库存' : p.copy ? '含数据盘' : '仅系统盘'
     write(
       'jobInfo',
       [
         [
           j.sourceId,
           p.region,
-          j.mode === 'once' ? '授权 1 台，按开机时平台价计费至关机。请勿改动来源或另行下单' : '不会自动付费'
+          j.mode === 'once' ? '授权 1 台，按官网实际计费。请勿改动来源或另行下单' : '不会自动付费'
         ].join(' · '),
         p.models.join('、') + ' × ' + p.count + ' · ' + disk,
         preferences(p),
@@ -1987,6 +1944,7 @@ void chrome.storage.local
     const change = updates.state
     const fresh = change?.newValue as State | undefined
     const stored = data.state as State | undefined
+    migrateStored(stored)
     acceptState(
       change && !(stored && fresh && stored.revision > fresh.revision)
         ? fresh

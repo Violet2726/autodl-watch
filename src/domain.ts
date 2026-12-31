@@ -40,27 +40,18 @@ export interface Source {
   status: string
   gpu: string
   count: number
-  diskGB?: number
 }
 export interface Host {
   id: string
   gpu: string
-  vram: number | null
   free: number
   total: number
   enabled: boolean
   selected: boolean
   region: string
-  billing: string
-  cpu: number | null
-  memory: number | null
-  cpuModel: string
-  disk: number | null
   expand: number | null
   driver: string
   cuda: string
-  cents: number | null
-  discount?: [originalCents: number, percent: number]
   at: number
 }
 export type Mode = 'simulate' | 'watch' | 'once'
@@ -124,7 +115,7 @@ export type ClonePage = {
   sourceId: string
   name: string
   region: string
-  copy: boolean
+  copy: boolean | null
   billing: string
   count: number
   models: string[]
@@ -146,11 +137,10 @@ export interface Guard {
   until: number
 }
 export interface Probe extends Guard {
-  diskGB?: number
   mode?: Mode
 }
 export type Command =
-  | { op: 'scan'; diskFor?: string; contextOnly?: true }
+  | { op: 'scan'; contextOnly?: true }
   | { op: 'scanReady'; summary?: true }
   | ({ op: 'enter' } & Guard)
   | ({ op: 'configure' } & Probe)
@@ -252,13 +242,12 @@ export function reviewTarget({ pendingOrder, job }: State) {
   if (pendingOrder) return pendingOrder
   if (job?.phase === 'VERIFYING') return job
 }
-// 提醒命中仅保留该行快照。picked 始终表示已经选中并核过价的主机。
+// 提醒命中仅保留该行快照。picked 始终表示已经选中并核过实际配置的主机。
 export const resultHost = (j?: Job) =>
   j?.picked ?? (j?.mode === 'watch' && j.phase === 'READY' ? j.hosts[0] : undefined)
 export const continuous = (j: Job) => j.mode === 'watch' || j.waitForStock
 export const listening = (j: Job) =>
   continuous(j) && j.phase === 'MONITORING' && j.next > 0 && j.attempted === undefined && !j.picked
-export const formatMoney = (c: number | null) => (c === null ? '未知' : '¥' + (c / 100).toFixed(2))
 export const diagnostic = (message: string) =>
   message
     .replace(/https?:\/\/\S+/gi, '[网址]')

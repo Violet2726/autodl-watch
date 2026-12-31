@@ -43,6 +43,7 @@ import {
   jobSnapshot,
   object,
   readDraft,
+  migrateStored,
   savedState,
   startRequest,
   type PendingPage
@@ -92,8 +93,10 @@ async function load(): Promise<State> {
   try {
     const { state } = await chrome.storage.local.get('state')
     if (state === undefined && !lastRevision) return { presets: [], logs: [], revision: 0 }
+    const migrated = !initialized && migrateStored(state)
     savedState(state)
     check(state.revision >= lastRevision, '本地记录回退，请先核对官网订单，勿重复启动', '任务')
+    if (migrated) await store(state)
     lastRevision = state.revision
     return state
   } catch (error) {
@@ -150,7 +153,6 @@ async function observe(j: Job) {
         job: j.id,
         turn: j.checks,
         mode: j.mode,
-        diskGB: j.source?.diskGB,
         account: j.account,
         sourceId: j.sourceId,
         plan: j.plan,
@@ -407,16 +409,17 @@ async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefine
   }
   if (navigating(tab)) return waitForPage()
 
-  let page
+  let page, refreshed = false
   try {
     // 现成导航已完成时直接读。只有空闲页面上的新点击才触发一次刷新。
-    const refresh = original && !sameTab && !navigating(original)
-    if (refresh) {
+    if (original && !sameTab && !navigating(original)) {
       started = Date.now()
       await reload(id, { expected: path, activeUrl: tab.url })
+      refreshed = true
     }
-    const detail = s.bind?.tab === id && s.bind.page.kind === 'clone' && s.bind.page.hosts.length
-    page = await ask(id, refresh ? { op: 'scan' } : {
+    // 摘要用 scanned 标记，即使是 0 行。手动刷新遇到空表，后续补读仍需取得明细。
+    const detail = s.bind?.tab === id && s.bind.page.kind === 'clone' && s.bind.page.scanned === undefined
+    page = await ask(id, refreshed ? { op: 'scan' } : {
       op: 'scanReady', summary: summary && !detail && !sameTab?.started && path === CLONE ? true : undefined
     })
     const latest = await activeTab()
@@ -437,7 +440,9 @@ async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefine
   } catch (error) {
     if (error instanceof Fault && error.kind === '加载') {
       const current = await activeTab()
-      if (current?.id === id && current.url === tab.url && navigating(current)) return waitForPage()
+      // 页面可在读表期间再次加载并完成。丢弃中断的回复，只在原标签、原地址补读新文档。
+      if (current?.id === id && current.url === tab.url && (navigating(current) || (refreshed && !page)))
+        return waitForPage()
     }
     if (automatic) await unbind()
     throw error
@@ -447,6 +452,7 @@ async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefine
   if (page.kind === 'clone') s.catalogs = addCatalog(s.catalogs ?? [], page, at)
   // 官网可能先渲染表头和空表，再插入实际记录。只请求侧栏有限次补读 DOM。
   const retry = !(page.kind === 'clone' ? (page.scanned ?? page.hosts.length) : page.sources.length)
+  let report = !automatic || started !== undefined
   if (
     automatic &&
     s.bind?.tab === tab.id &&
@@ -454,6 +460,8 @@ async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefine
     s.bind.reviewFor === reviewFor
   ) {
     const old = s.bind.page
+    // 只记录实际到达的明细，不把挂载中的空表记成已读 0 行。
+    if (old.kind === 'clone' && old.scanned === undefined && !old.hosts.length) report = true
     if (
       page.kind === 'list' &&
       old.kind === 'list' &&
@@ -469,8 +477,7 @@ async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefine
           x.machine === y.machine &&
           x.gpu === y.gpu &&
           x.count === y.count &&
-          x.region === y.region &&
-          x.diskGB === y.diskGB
+          x.region === y.region
         )
       })
     )
@@ -498,16 +505,8 @@ async function readActive(s: State, clicked?: Promise<chrome.tabs.Tab | undefine
       return retry
   }
   s.bind = { tab: tab.id, page, at, reviewFor }
-  if (!automatic || started !== undefined)
-    log(
-      s,
-      page.kind === 'list'
-        ? '已读取 ' + page.sources.length + ' 个实例'
-        : page.loading
-          ? '已读到型号，主机表尚未同步'
-          : '已读取 ' + page.hosts.length + ' 行主机',
-      '网页'
-    )
+  if (!retry && report)
+    log(s, page.kind === 'list' ? '已读取 ' + page.sources.length + ' 个实例' : '已读取 ' + page.hosts.length + ' 行主机', '网页')
   await store(s)
   return retry
 }

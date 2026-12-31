@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { install, listMarkup, plan, source } from './fixture'
 import { execute } from '../src/content/actions'
-import { account, sourceDisk, documentAt, inventoryAt } from '../src/content/dom'
+import { account, documentAt, inventoryAt } from '../src/content/dom'
 
 function mockMenu(quota: number, sparse = false) {
   const html = listMarkup.replace(
@@ -99,34 +99,6 @@ test('稀疏优化是独立选项。已开启或状态冲突时不改变它，�
     assert.deepEqual(events, ['hover', 'open'])
   }
 })
-test('悬停只读取所选来源关联的可见详情，按配置容量而非使用百分比判断', async (t) => {
-  for (const invalid of [true, false]) {
-    const w = install(listMarkup, '/console/instance/list')
-    t.after(() => w.close())
-    const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
-    const details = document.getElementById(button.getAttribute('ariadescribedby')!)!
-    const duplicate = details.cloneNode(true) as HTMLElement
-    duplicate.hidden = false
-    duplicate.id = 'el-popper-94'
-    document.body.prepend(duplicate)
-    details.querySelector('.harDisk div:last-child span:nth-child(2)')!.textContent = invalid
-      ? '数据盘 83.9%'
-      : '免费:50GB  付费:12GB'
-    let clicks = 0
-    document.addEventListener('click', () => clicks++)
-    button.onmouseenter = () => (details.hidden = false)
-    button.onmouseleave = () => (details.hidden = true)
-    const read = execute({ op: 'scan', diskFor: source.id }, new AbortController().signal)
-    if (invalid) await assert.rejects(read, /源数据盘/)
-    else {
-      const p = await read
-      assert.ok(p.kind === 'list' && p.sources[0].diskGB === 62)
-    }
-    assert.equal(clicks, 0)
-    assert.equal(details.hidden, true)
-  }
-})
-
 test('旧选机文档即使一直加载也能安全预检，验证或来源变化仍必须阻断', async (t) => {
   const w = install()
   t.after(() => w.close())
@@ -153,84 +125,7 @@ test('旧选机文档即使一直加载也能安全预检，验证或来源变�
   await assert.rejects(execute(check, ctrl.signal), /验证/)
 })
 
-test('官网源数据盘的 SSD 标记与异步零占位均可核实，免费与付费容量相加', async (t) => {
-  for (const [value, total, delayed] of [
-    ['免费:50GB SSD\u00a0\u00a0付费:0GB', 50, false],
-    ['免费:50GB \u00a0\u00a0付费:0GB', 50, true],
-    ['免费:50GB SSD\u00a0\u00a0付费:12GB', 62, true]
-  ] as const) {
-    const w = install(listMarkup, '/console/instance/list')
-    t.after(() => w.close())
-    const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
-    const details = document.getElementById(button.getAttribute('ariadescribedby')!)!
-    const field = details.querySelector('.harDisk div:last-child span:not(.label)')!
-    let opens = 0
-    button.onmouseenter = () => {
-      opens++
-      details.hidden = false
-      field.textContent = delayed ? '免费:0GB  付费:0GB' : value
-      if (delayed)
-        setTimeout(() => {
-          field.textContent = value
-        }, 130)
-    }
-    button.onmouseleave = () => (details.hidden = true)
-    const p = await execute({ op: 'scan', diskFor: source.id }, new AbortController().signal)
-    assert.ok(p.kind === 'list' && p.sources[0].diskGB === total)
-    assert.equal(opens, 1)
-    assert.equal(details.hidden, true)
-  }
-})
-
-test('占位和不完整的容量不能授权复制，拒绝多余字段、畸形数字和无关的浮层', (t) => {
-  const w = install(listMarkup, '/console/instance/list')
-  t.after(() => w.close())
-  const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
-  const details = document.getElementById(button.getAttribute('ariadescribedby')!)!
-  const field = details.querySelector('.harDisk div:last-child span:not(.label)')!
-  assert.equal(sourceDisk(button), undefined)
-  details.hidden = false
-  for (const placeholder of ['', '免费:0GB  付费:0GB']) {
-    field.textContent = placeholder
-    assert.equal(sourceDisk(button), undefined)
-  }
-  for (const invalid of [
-    '免费:50GB SSD',
-    '免费:5 0GB SSD 付费:0GB',
-    '免费:50GB SSD 付费:0GB 付费:1GB',
-    '免费:50GB SSD 付费:0GB/日',
-    '免费:50GB SSD 付费:-1GB',
-    '免费:9007199254740991GB 付费:1GB',
-    '数据盘可扩容：1313 GB'
-  ]) {
-    field.textContent = invalid
-    assert.throws(() => sourceDisk(button), /源数据盘/)
-  }
-})
-
-test('源盘占位不消失时超时退出，不能把零当真或点击其他控件', async (t) => {
-  const w = install(listMarkup, '/console/instance/list')
-  t.after(() => w.close())
-  const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
-  const popup = document.getElementById(button.getAttribute('ariadescribedby')!)!
-  popup.querySelector('.harDisk div:last-child span:not(.label)')!.textContent = '免费:0GB 付费:0GB'
-  let clicks = 0
-  button.onmouseenter = () => {
-    popup.hidden = false
-  }
-  button.onmouseleave = () => {
-    popup.hidden = true
-  }
-  document.addEventListener('click', () => clicks++)
-  await assert.rejects(
-    execute({ op: 'scan', diskFor: source.id }, new AbortController().signal),
-    /未返回有效容量/
-  )
-  assert.equal(clicks, 0)
-  assert.ok(popup.hidden)
-})
-
-test('启动时从已打开的列表读取当前来源及容量，筛选与限流仍然有效', async (t) => {
+test('启动时从已打开的列表读取当前来源，不悬停盘详情，筛选与限流仍然有效', async (t) => {
   const w = install(listMarkup, '/console/instance/list')
   t.after(() => w.close())
   const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
@@ -239,42 +134,16 @@ test('启动时从已打开的列表读取当前来源及容量，筛选与限�
   button.onmouseenter = () => { hovers++; popup.hidden = false }
   button.onmouseleave = () => { popup.hidden = true }
   t.mock.timers.enable({ apis: ['Date'], now: Math.floor(w.performance.timeOrigin) + 25000 })
-  const read = () => execute({ op: 'scan', diskFor: source.id }, new AbortController().signal)
+  const read = () => execute({ op: 'scan' }, new AbortController().signal)
   const page = await read()
-  assert.ok(page.kind === 'list' && page.complete && page.sources[0].diskGB === 20)
-  assert.equal(hovers,1)
+  assert.ok(page.kind === 'list' && page.complete && page.sources[0].id === source.id)
+  assert.equal(hovers,0)
   assert.equal(popup.hidden,true)
   document.querySelector('input')!.value = 'filter'
   const filtered = await read()
   assert.ok(filtered.kind === 'list' && !filtered.complete)
   document.body.insertAdjacentHTML('beforeend', '<div role="alert">访问频繁</div>')
   await assert.rejects(read(), /限制/)
-})
-
-test('源盘由双零变为正数后继续补齐付费容量，启动时不采用中间值', async (t) => {
-  const w = install(listMarkup, '/console/instance/list')
-  t.after(() => w.close())
-  const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
-  const panel = document.getElementById(button.getAttribute('ariadescribedby')!)!
-  const field = panel.querySelector('.harDisk div:last-child span:not(.label)')!
-  let reads = 0
-  button.onmouseenter = () => {
-    reads++
-    panel.hidden = false
-    field.textContent = '免费:0GB 付费:0GB'
-    queueMicrotask(() => {
-      field.textContent = '免费:20GB SSD 付费:0GB'
-      setTimeout(() => (field.textContent = '免费:20GB SSD 付费:10GB'), 5)
-    })
-  }
-  button.onmouseleave = () => (panel.hidden = true)
-  const page = await execute(
-    { op: 'scan', diskFor: source.id },
-    new AbortController().signal
-  )
-  assert.ok(page.kind === 'list' && page.sources[0].diskGB === 30)
-  assert.equal(reads, 1)
-  assert.equal(panel.hidden, true)
 })
 
 async function refreshFixture() {
@@ -418,34 +287,6 @@ test('点击仅触发按钮冷却，未观察到主机表真实加载时超时�
   await assert.rejects(pending,/未确认官网库存刷新完成/)
   assert.equal(count,1)
   assert.equal(inventoryAt(),documentAt())
-})
-
-test('官网普通提示与磁盘详情重用同一编号，仍只读唯一可见的本行详情', async (t) => {
-  for (const first of [true, false]) {
-    const w = install(listMarkup, '/console/instance/list')
-    t.after(() => w.close())
-    const button = document.querySelector<HTMLButtonElement>('button[ariadescribedby]')!
-    const disk = document.getElementById('el-popper-17')!
-    const hint = document.createElement('div')
-    hint.className = 'light el-popper is-light'
-    hint.id = disk.id
-    hint.setAttribute('role','tooltip')
-    hint.textContent = '主机可扩容 999GB'
-    if (first) disk.before(hint)
-    else disk.after(hint)
-    button.onmouseenter = () => { disk.hidden = false }
-    button.onmouseleave = () => { disk.hidden = true }
-    assert.equal(sourceDisk(button),undefined)
-    const result = await execute({op:'scan',diskFor:source.id},new AbortController().signal)
-    assert.ok(result.kind==='list' && result.sources[0].diskGB===20)
-    assert.ok(disk.hidden)
-    const other = disk.cloneNode(true) as HTMLElement
-    disk.after(other)
-    disk.hidden=false
-    assert.throws(()=>sourceDisk(button), /标识重复/)
-    other.hidden = false
-    assert.throws(()=>sourceDisk(button), /标识重复/)
-  }
 })
 
 test('按钮处于冷却时只发生属性解禁也可读到库存，不等计时器或再次点击', async (t) => {

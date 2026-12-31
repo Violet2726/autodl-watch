@@ -48,20 +48,17 @@ function mock() {
         if (env.fault === 'other') p.hosts[0].id = 'Other机'
         if (env.fault === 'unselected') p.hosts[0].selected = false
         if (env.fault === 'expiredTarget') env.now += 25000
-        if (env.fault === 'updated') p.hosts[0].cents = 411
         if (env.fault === 'slowFinal') env.now += 359
         if (env.fault === 'lostFinal') p.hosts[0].free = 0
       }
-      if ((c.op === 'select' || c.op === 'recheck') && env.fault === 'afterPick') p.hosts[0].cents = 320
       if (c.op === 'select' && env.fault === 'count') p.count++
       if (c.op === 'select' && env.fault === 'sourceId') p.sourceId = target.id
       for (const h of p.hosts) {
-        if (c.op === 'select' && env.fault === 'spec') h.memory = 64
+        if (c.op === 'select' && env.fault === 'spec') h.gpu = 'TEST Plus'
         h.at = env.fault === 'stale' ? env.now - 26000 : env.now
         if (env.fault === 'delayed') h.at += 15
         if (env.fault === 'ahead' || (env.fault === 'selectAhead' && c.op === 'select')) h.at += 1001
         if (c.op === 'select') h.selected = h.id === c.expected.id
-        if ((c.op === 'select' || c.op === 'recheck') && env.fault === 'price') h.cents = 501
       }
       p.at = env.fault === 'stale' ? env.now - 26000 : env.now
       return { ...p, documentKey: env.document, documentAt: env.documentAt }
@@ -125,7 +122,7 @@ test('模拟从实例列表进入并复核，无提交，无第二轮', async ()
 test('库存提醒从选机页直接读表，缺报价且来源列表不存在也只通知一次', async () => {
   const { env, start, resume } = mock()
   env.list.sources = []
-  Object.assign(env.clone.hosts[0], {selected:false, cents:null, cpu:null, disk:null, cuda:''})
+  Object.assign(env.clone.hosts[0], {selected:false, cuda:''})
   await start('watch', true, true)
   await resume()
   assert.deepEqual(env.calls,['scan','configure'])
@@ -165,8 +162,8 @@ test('忽略型号顺序、页面默认选中和报价高低，抢第一台满�
   const { env, start } = mock()
   env.clone.hosts = [
     { ...host, id: 'A1机', selected: false, free: 0 },
-    { ...host, id: 'Z3机', selected: false, gpu: 'TEST Plus', cents: 890 },
-    { ...host, id: 'A2机', selected: true, cents: 100, free: 4 }
+    { ...host, id: 'Z3机', selected: false, gpu: 'TEST Plus' },
+    { ...host, id: 'A2机', selected: true, free: 4 }
   ]
   await start('once', false, true)
   assert.equal(env.job!.phase, 'VERIFYING')
@@ -278,14 +275,6 @@ test('登录失效或选机页账号变化暂停，网络失败指数退避至�
     assert.equal(env.job!.phase, cause === 'login' ? 'LOGIN_REQUIRED' : 'PAUSED')
     assert.equal(env.notes.length, 1)
   }
-})
-test('同机同配置变价经网页重新核对后，按新报价备单', async () => {
-  const { env, start } = mock()
-  env.fault = 'price'
-  await start('simulate')
-  assert.equal(env.job!.phase, 'READY')
-  assert.equal(env.job!.picked?.cents, 501)
-  assert.equal(env.notes.length, 0)
 })
 test('重试连续计数，无库存正常读表会清零，身份异常无需等到阈值', async () => {
   const { env, start, resume } = mock()
@@ -425,7 +414,7 @@ test('空表持续等待，过期数据触发退避，缺失持久化凭证不�
   assert.equal(locked.env.job?.phase, 'VERIFYING')
   assert.ok(!locked.env.calls.includes('confirmOnce'))
 })
-test('主机时间轻微超前时采用发起读表的时间，选机复核不延长报价寿命', async () => {
+test('主机时间轻微超前时采用发起读表的时间，选机复核不延长库存时效', async () => {
   const { env, start } = mock()
   const sent = env.now
   env.fault = 'delayed'
@@ -575,22 +564,6 @@ test('网页核对完成后通知通道拒绝也不改写命中结果、回执�
   }
 })
 
-test('首行库存合格但单卡价缺失、为零或整机溢出时，选择其后首个可核价行，不按价格排序', async () => {
-  for (const cents of [null, 0, Number.MAX_SAFE_INTEGER]) {
-    const { env, start } = mock()
-    env.clone.hosts = [
-      { ...host, id: 'P1机', cents, selected: false },
-      { ...host, id: 'P2机', cents: 9999 },
-      { ...host, id: 'P3机', cents: 1, selected: false }
-    ]
-    await start('once', true, true)
-    assert.equal(env.job?.picked?.id, 'P2机')
-    assert.equal(env.job?.phase, 'VERIFYING')
-    assert.equal(env.calls.filter((x) => x === 'select').length, 1)
-    assert.equal(env.calls.filter((x) => x === 'confirmOnce').length, 1)
-  }
-})
-
 test('库存提醒在刷新前遇到可选行即停，不因缺价、源盘变化或不可用列表而等待', async () => {
   for (const manual of [true,false]) {
     const {env,start,resume} = mock()
@@ -598,65 +571,41 @@ test('库存提醒在刷新前遇到可选行即停，不因缺价、源盘变�
     await start('watch',true,manual)
     const pos = env.calls.length
     env.now = env.job!.next
-    env.list.sources[0].diskGB = 60
-    Object.assign(env.clone.hosts[0],{free:2,selected:false,cents:null})
+    Object.assign(env.clone.hosts[0],{free:2,selected:false})
     await resume()
     assert.deepEqual(env.calls.slice(pos),['reloadCheck'])
     assert.equal(env.job!.phase,'READY')
     assert.equal(env.job!.next,0)
     assert.equal(env.job!.picked,undefined)
-    assert.match(env.job!.reason,/未核实迁移和费用/)
+    assert.match(env.job!.reason,/未点选或创建/)
     assert.deepEqual(env.notes,['发现匹配库存'])
   }
 })
-test('模拟与抢卡都按启动容量排除过小的免费盘，选机页复制选项变化时暂停', async () => {
+test('模拟与抢卡均在选机页复制选项变化时暂停', async () => {
   for(const mode of ['simulate','once'] as const) {
     const {env,start,resume}=mock()
-    env.clone.hosts[0].disk=10
+    env.clone.hosts[0].free=0
     await start(mode,true,true)
     assert.equal(env.job!.phase,'MONITORING')
-    env.clone.hosts[0].disk=100
+    env.clone.hosts[0].free=2
     env.clone.copy=false
     await resume('change')
     assert.equal(env.job!.phase,'PAUSED')
     assert.ok(!env.calls.includes('select') && !env.calls.includes('confirmOnce'))
   }
 })
-test('最终只读核对要求同一文档、同机同规格和有效时间，返回的最新费用用于模拟结果', async () => {
-  for (const fault of ['replaced', 'other', 'unselected', 'expiredTarget', 'updated']) {
+test('最终只读核对要求同一文档、同机同型号和有效时间', async () => {
+  for (const fault of ['replaced', 'other', 'unselected', 'expiredTarget']) {
     const { env, start } = mock()
     env.fault = fault
     await start('simulate', false, true)
     assert.equal(env.calls.filter((s) => s === 'select').length, 1)
     assert.equal(env.calls.filter((s) => s === 'recheck').length, 1)
     assert.ok(!env.calls.includes('confirmOnce'))
-    if (fault === 'updated') {
-      assert.equal(env.job?.phase, 'READY')
-      assert.equal(env.job?.picked?.cents, 411)
-      assert.equal(env.notes.length, 0)
-    } else {
-      assert.notEqual(env.job?.phase, 'READY', fault)
-      assert.equal(env.job?.picked, undefined)
-      assert.ok(!env.notes.includes('发现匹配库存'))
-    }
+    assert.notEqual(env.job?.phase, 'READY', fault)
+    assert.equal(env.job?.picked, undefined)
+    assert.ok(!env.notes.includes('发现匹配库存'))
   }
-})
-
-test('模拟和抢卡都能点选仅有库存的主机，以选中后生成的有效费用为准', async () => {
-  const simulation = mock()
-  simulation.env.clone.hosts[0].cents = null
-  simulation.env.fault = 'afterPick'
-  await simulation.start('simulate',false,true)
-  assert.equal(simulation.env.job!.phase,'READY')
-  assert.ok(!simulation.env.calls.includes('confirmOnce'))
-  const { env, start } = mock()
-  env.clone.hosts[0].cents = null
-  env.fault = 'afterPick'
-  await start('once', true, true)
-  assert.equal(env.calls.filter(c => c === 'select').length, 1)
-  assert.equal(env.calls.filter(c => c === 'confirmOnce').length, 1)
-  assert.equal(env.job!.picked?.cents, 320)
-  assert.equal(env.job!.phase, 'VERIFYING')
 })
 test('创建指令后出现明确缺货也只允许核对，不恢复监测或重复付费', async () => {
   const { env, start, resume } = mock()
