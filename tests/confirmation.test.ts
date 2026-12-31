@@ -142,9 +142,27 @@ test('多个弹窗、表单或不唯一的继续按钮均不放行', async () =>
     w.close()
   }
 })
+test('等待兼容弹窗以及继续时页面可隐藏，用户操作仍会接管', async () => {
+  for (const manual of [false,true]) {
+    const demo = await simulate(adaMarkup, () => {
+      Object.defineProperty(document,'visibilityState',{value:'hidden',configurable:true})
+      window.dispatchEvent(new window.Event('blur'))
+      document.dispatchEvent(new window.Event('visibilitychange',{bubbles:true}))
+      window.dispatchEvent(new window.KeyboardEvent('keydown',{key:'Alt'}))
+      window.dispatchEvent(new window.KeyboardEvent('keydown',{key:'Tab',ctrlKey:true}))
+      if (manual) window.dispatchEvent(new window.KeyboardEvent('keydown',{key:'Enter'}))
+    })
+    try {
+      if (manual) await assert.rejects(demo.run())
+      else await demo.run()
+      assert.deepEqual(demo.events,manual ? ['first'] : ['first','继续'])
+    } finally { demo.w.close() }
+  }
+})
+
 test('二次确认前复核卡数、已选主机、账号、创建中状态与库存', async () => {
   for (const mutate of [
-    () => window.dispatchEvent(new window.Event('blur')),
+    () => window.dispatchEvent(new window.Event('pagehide')),
     () => window.dispatchEvent(new window.Event('keydown')),
     () => window.history.replaceState({}, '', location.href + '&x=1'),
     () => window.history.replaceState({}, '', location.href.replace('copy_data_disk=1', 'copy_data_disk=')),
@@ -252,6 +270,9 @@ test('打包网页脚本要求同一文档内完成本次付费选机，取消�
     assert.equal(await send('confirmOnce', 'task'), false)
     assert.deepEqual(clicks, [])
     assert.equal(await send('select', 'task'), true)
+    Object.defineProperty(document, 'visibilityState', {value:'hidden', configurable:true})
+    w.dispatchEvent(new w.Event('blur'))
+    document.dispatchEvent(new w.Event('visibilitychange',{bubbles:true}))
     const stock = document.querySelector('tbody tr')!.children[3]
     stock.textContent = '0 / 4'
     const lost = await new Promise<Reply | boolean>((ok) =>
@@ -262,6 +283,10 @@ test('打包网页脚本要求同一文档内完成本次付费选机，取消�
     stock.textContent = '2 / 4'
     assert.equal(await send('confirmOnce', 'task'), false)
     assert.equal(await send('select', 'task'), true)
+    w.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Control'}))
+    w.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Tab',ctrlKey:true}))
+    w.dispatchEvent(new w.Event('blur'))
+    document.dispatchEvent(new w.Event('visibilitychange',{bubbles:true}))
     const results = await Promise.all([send('confirmOnce', 'task'), send('confirmOnce', 'task')])
     assert.deepEqual(results, [true, false])
     assert.equal(await send('confirmOnce', 'task'), false)

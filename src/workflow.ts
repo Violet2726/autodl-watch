@@ -31,7 +31,7 @@ export interface Ports {
   now(): number
   save(job: Job, level?: '信息' | '警告' | '错误', kind?: Issue): Promise<void>
   ask(tab: number, c: Command): Promise<Page>
-  openList(active?: boolean): Promise<number>
+  openList(): Promise<number>
   reload(tab: number): Promise<void>
   waitTab(tab: number, kind: 'list' | 'clone'): Promise<void>
   notify(title: string, message: string, event?: TaskNotice): Promise<void>
@@ -422,7 +422,7 @@ export class Workflow {
     }
     let replaced: string | undefined
     if (j.tab < 0) {
-      j.tab = await io.openList(true)
+      j.tab = await io.openList()
       this.alive(j)
       await this.phase(j, 'NAVIGATING', '进入克隆选机页')
       await io.ask(j.tab, { ...g, op: 'enter' })

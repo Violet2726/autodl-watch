@@ -126,7 +126,7 @@ function worker(initial = code) {
     newListChange: false,
     writes: 0,
     foreground: true,
-    focusedWindow: 7,
+    activations: 0,
     minimized: false,
     documentKey: 'page-one',
     listAge: 0,
@@ -170,8 +170,8 @@ function worker(initial = code) {
     hold: false,
     holdCheckpoint: false,
     holdLock: false,
-    holdWindow: false,
-    windowFailure: false,
+    holdFinalTab: false,
+    pendingClone: false,
     windows: 0,
     holdSubmit: false,
     loading: false,
@@ -204,13 +204,8 @@ function worker(initial = code) {
     unblock = r
   })
   const focused = async () => {
-    if (env.holdWindow && state.job?.phase === 'CONFIRMING') {
-      reached()
-      await block
-    }
     env.windows++
-    if (env.windowFailure) throw Error('no window')
-    return { id: env.focusedWindow, focused: env.foreground, state: env.minimized ? 'minimized' : 'normal' }
+    return { id: 7, focused: env.foreground, state: env.minimized ? 'minimized' : 'normal' }
   }
   const chrome = {
     permissions: {
@@ -240,7 +235,7 @@ function worker(initial = code) {
         floating.opened++
       }
     },
-    windows: { get: focused },
+    windows: { get: focused, update: async () => { env.activations++ } },
     action: {
       setBadgeText: async ({ text }: { text: string }) => {
         if (state.job?.phase === 'CONFIRMING') env.lockEvents.push('badge')
@@ -412,6 +407,7 @@ function worker(initial = code) {
             : [
                 {
                   id: env.tab,
+                  windowId: 7,
                   status:
                     env.tab === 2
                       ? env.loading
@@ -426,11 +422,16 @@ function worker(initial = code) {
               ]
           : [...(env.filtered || env.staleReader ? [{ id: 4, url: SITE + LIST }] : []), { id: 1, url: SITE + LIST }],
       get: async (id: number) => {
+        if (env.holdFinalTab && state.job?.phase === 'CONFIRMING' && id === 2) {
+          reached()
+          await block
+        }
         if ((env.lost && id === 2) || (env.listGone && id === 1)) throw Error('tab closed')
         return {
           id,
           windowId: 7,
-          pendingUrl: sourceTab(id) && env.movingList === 'pending' ? SITE + LIST + '?page=2' : undefined,
+          pendingUrl: id === 2 && env.pendingClone ? SITE + CLONE :
+            sourceTab(id) && env.movingList === 'pending' ? SITE + LIST + '?page=2' : undefined,
           url: id === env.replacement ? env.replaceUrl : id === 2 ? floating.url : SITE + LIST,
           discarded: id === env.replacement && env.discarded,
           frozen: (sourceTab(id) && env.frozenList) || (id === 2 && env.frozenClone),
@@ -449,6 +450,7 @@ function worker(initial = code) {
           upgrade.downloads.push(options.url)
           return { id: 9 }
         }
+        if (options.active) env.activations++
         actions.push('openList')
         return { id: 8 }
       },
@@ -650,7 +652,7 @@ function worker(initial = code) {
       issued: Date.now(),
       platformAllowed: true,
       acceptPlatformRate: true,
-      scope: previous ? scope(list.account, source.id, plan, true).replace('按官网实际计费，不核价','开机时平台价') : scope(list.account, source.id, plan, true)
+      scope: previous ? scope(list.account, source.id, plan, true).replace('允许后台创建，按官网实际计费，不核价','开机时平台价') : scope(list.account, source.id, plan, true)
     }
     return {
       tab: 2,
@@ -1260,15 +1262,21 @@ test('刷新等待时停止立即移除监听，迟到的新文档不能继续',
   assert.equal(w.alarms.size, 0)
   assert.equal(w.paid(), 0)
 })
-test('标签关闭、前台窗口失焦或最小化会暂停，不能付费', async () => {
-  for (const key of ['lost', 'foreground', 'minimized'] as const) {
-    const w = worker()
-    await w.start()
-    w.env.free = 2
-    w.env[key] = key !== 'foreground'
-    await w.send('changed', undefined, 2)
-    assert.equal(w.state.job?.phase, 'PAUSED')
-    assert.equal(w.paid(), 0)
+test('在后台等卡、切标签或最小化不改目标。关闭或冻结原选机页才阻断', async () => {
+  for (const mode of ['once','simulate'] as const) {
+    for (const change of ['lost','frozenClone','foreground','minimized','tab'] as const) {
+      const w = worker()
+      await w.send('start', mode === 'once' ? w.request() : { ...w.nonPaid(mode), permission: true })
+      w.env.free = 2
+      if (change === 'tab') w.env.tab = 1
+      else w.env[change] = change !== 'foreground'
+      await w.send('changed', undefined, 2)
+      const blocked = change === 'lost' || change === 'frozenClone'
+      assert.equal(w.state.job?.phase, blocked ? 'PAUSED' : mode === 'once' ? 'VERIFYING' : 'READY', change)
+      assert.equal(w.state.job?.tab, 2)
+      assert.equal(w.paid(), Number(!blocked && mode === 'once'))
+      assert.equal(w.env.windows + w.env.activations, 0)
+    }
   }
 })
 test('连续 3600 轮模拟时间每轮只持久化一次，监听与日志有界，结束不重复下单', async (t) => {
@@ -1447,14 +1455,20 @@ test('主机表晚于文档出现时，手动刷新补读明细，自动预览�
   }
 })
 
-test('启动读表期间切换活动页不创建任务，不改动网页选择', async () => {
+test('点击开始后切走仍按原绑定核实，点击前已换页则拒绝', async () => {
   const w = worker()
   w.env.free = 2
   w.env.switchDuringStart = true
-  assert.equal((await w.start()).ok, false)
-  assert.equal(w.state.job, undefined)
-  assert.ok(!w.actions.includes('configure'))
-  assert.equal(w.paid(), 0)
+  assert.ok((await w.start()).ok)
+  assert.equal(w.state.job?.tab, 2)
+  assert.equal(w.env.tab, 3)
+  assert.equal(w.paid(), 1)
+  assert.equal(w.env.activations, 0)
+  const other = worker()
+  other.env.tab = 1
+  assert.equal((await other.start()).ok, false)
+  assert.equal(other.state.job, undefined)
+  assert.equal(other.paid(), 0)
 })
 
 test('上一轮的迟到停止请求不取消新一轮的首次读页', async () => {
@@ -2599,25 +2613,39 @@ test('选机文档在读回锁的瞬间达到 25 秒，不派发已失效的指�
   savedState(lock)
 })
 
-test('核实窗口必须持有选机标签，锁回读前后换窗都不发创建', async () => {
-  for (const afterLock of [false, true]) {
-    const w = worker()
-    w.env.free = 2
-    if (!afterLock) w.env.focusedWindow = 8
-    w.env.holdLock = afterLock
-    const started = w.start()
-    if (afterLock) {
-      await w.selecting
-      w.env.focusedWindow = 8
-      w.unblock()
-    }
-    await started
-    assert.equal(w.paid(), 0)
-    assert.equal(w.state.job!.phase, 'PAUSED')
-    assert.equal(w.state.job!.attempted, undefined)
-    assert.equal(w.state.job!.picked, undefined)
-    assert.match(w.state.job!.reason, /未发送创建/)
-  }
+test('锁回读期间切换窗口或标签，只给原任务派发一次，不能重放', async () => {
+  const w = worker()
+  w.env.free = 2
+  w.env.holdLock = true
+  const started = w.start()
+  await w.selecting
+  w.env.foreground = false
+  w.env.tab = 1
+  w.env.minimized = true
+  w.unblock()
+  await started
+  assert.equal(w.paid(), 1)
+  assert.equal(w.state.job!.phase, 'VERIFYING')
+  assert.equal(w.state.job!.tab, 2)
+  assert.ok(w.state.job!.attempted)
+  assert.equal(w.env.windows + w.env.activations, 0)
+  await w.send('resume')
+  assert.equal(w.paid(), 1)
+})
+
+test('只允许本次明确含后台创建的授权，旧授权既不能启动也不能恢复付款', async () => {
+  const w = worker()
+  const input = w.request()
+  input.authorization.scope = input.authorization.scope.replace('允许后台创建，','')
+  assert.equal((await w.send('start',input)).ok,false)
+  assert.equal(w.state.job?.phase,undefined)
+  await w.start()
+  await w.send('pause')
+  w.state.job!.authorization!.scope = input.authorization.scope
+  w.env.free = 2
+  await w.send('resume')
+  assert.equal(w.paid(),0)
+  assert.equal(w.state.job?.phase,'PAUSED')
 })
 
 test('写入恢复记录仍在等待时已派发点选，迟到的停止命令仍能阻止落锁', async () => {
@@ -2667,12 +2695,12 @@ test('点选不等恢复闹钟，闹钟失败禁止付费，落锁后立即回�
   assert.equal(ok.paid(), 1)
 })
 
-test('最终前台 API 回信超出时限时未派发创建，暂停并清除本次提交标记', async (t) => {
+test('最终标签 API 回信超出时限时未派发创建，暂停并清除本次提交标记', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 100000 })
   const w = worker()
   w.env.free = 2
   w.env.cloneAge = 24950
-  w.env.holdWindow = true
+  w.env.holdFinalTab = true
   const started = w.start()
   await w.selecting
   t.mock.timers.tick(50)
@@ -3502,9 +3530,10 @@ function publish(version = '1.10.0') {
 }
 const resultJSON = (data: unknown) => Response.json(data)
 test('正式数字版本按段比较，拒绝异常标签与损坏的本机记录', () => {
-  assert.ok(compareVersion('1.10.0', '1.9.9') > 0)
-  assert.ok(compareVersion('1.9.9', '1.10.0') < 0)
-  assert.equal(compareVersion('1.7.0.0', '1.7.0'), 0)
+  assert.ok(compareVersion('1.10.0', { version: '1.9.9' }) > 0)
+  assert.ok(compareVersion('1.9.9', { version: '1.10.0', version_name: '1.10.0 β2' }) < 0)
+  assert.equal(compareVersion('1.7.0.0', { version: '1.7.0' }), 0)
+  assert.ok(compareVersion('1.10.0', { version: '1.10.0', version_name: '1.10.0 β2' }) > 0)
   assert.ok(releaseVersion('65535.0.0.1'))
   for (const v of [
     '1.2',
@@ -4177,16 +4206,15 @@ test('官网有刷新控件时，退避到期和单轮过期继续都不重载�
   }
 })
 
-test('回读锁后窗口失焦、查询失败或用户停止，都没有派发，不保留不存在的订单', async () => {
-  for (const reason of ['focus', 'query', 'stop']) {
+test('回读锁后导航、冻结、标签关闭或用户停止，不派发也不保留不存在的订单', async () => {
+  for (const reason of ['pendingClone', 'loading', 'lost', 'frozenClone', 'stop'] as const) {
     const w = worker()
     w.env.free = 2
-    w.env.holdWindow = true
+    w.env.holdFinalTab = true
     const started = w.start()
     await w.selecting
     assert.ok(w.state.job!.attempted)
-    if (reason === 'focus') w.env.foreground = false
-    if (reason === 'query') w.env.windowFailure = true
+    if (reason !== 'stop') w.env[reason] = true
     const stop = reason === 'stop' ? w.send('stop') : undefined
     w.unblock()
     await Promise.all([started, stop])
@@ -4201,27 +4229,27 @@ test('回读锁后窗口失焦、查询失败或用户停止，都没有派发�
   }
 })
 
-test('模拟和单次抢卡各自在最终命令派发前核实一次活动窗口', async () => {
+test('模拟和单次抢卡不查询活动窗口，也不激活窗口', async () => {
   for (const mode of ['simulate', 'once']) {
     const w = worker()
     w.env.free = 2
     await w.send('start', mode === 'once' ? w.request() : w.nonPaid(mode))
     assert.equal(w.state.job!.phase, mode === 'once' ? 'VERIFYING' : 'READY')
-    assert.equal(w.env.windows, 1)
+    assert.equal(w.env.windows + w.env.activations, 0)
     assert.equal(w.paid(), Number(mode === 'once'))
   }
 })
 
 test('未派发后若无法保存暂停，按仍在盘上的锁恢复，不能再次创建', async () => {
   const w = worker()
-  w.env.holdWindow = true
+  w.env.holdFinalTab = true
   w.env.free = 2
   const started = w.start()
   await w.selecting
   const at = w.state.job!.attempted
   assert.ok(at)
   w.env.failPause = true
-  w.env.foreground = false
+  w.env.pendingClone = true
   w.unblock()
   await started
   assert.equal(w.state.job!.attempted, at)

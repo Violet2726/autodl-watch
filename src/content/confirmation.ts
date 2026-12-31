@@ -44,17 +44,23 @@ export function continueButton(box: HTMLElement, cmd: Confirm) {
 }
 
 export function onTakeover(intervene: () => void) {
-  const events = ['pointerdown', 'keydown', 'pagehide', 'visibilitychange', 'popstate', 'hashchange'] as const
+  const events = ['pointerdown', 'pagehide', 'popstate', 'hashchange'] as const
+  // 切换标签或应用的快捷键有时只向网页投递修饰键。普通页面按键仍算人工接管。
+  const manualKey = (e: KeyboardEvent) => {
+    if (/^(Control|Shift|Alt|Meta)$/.test(e.key) ||
+        ((e.ctrlKey || e.altKey || e.metaKey) && /^(Tab|PageUp|PageDown|[0-9])$/.test(e.key))) return
+    intervene()
+  }
   const manualClick = (event: MouseEvent) => {
     if (event.isTrusted) intervene()
   }
   window.addEventListener('click', manualClick, true)
   for (const event of events) window.addEventListener(event, intervene, true)
-  window.addEventListener('blur', intervene)
+  window.addEventListener('keydown', manualKey, true)
   return () => {
     window.removeEventListener('click', manualClick, true)
     for (const event of events) window.removeEventListener(event, intervene, true)
-    window.removeEventListener('blur', intervene)
+    window.removeEventListener('keydown', manualKey, true)
   }
 }
 // 先监听再点击。首个弹窗被撤换、页面切换或人接管后，不接受后来的弹窗。
@@ -72,7 +78,7 @@ export function waitForPrompt(signal: AbortSignal, deadline: number, click: () =
     )
     const stop = onTakeover(intervene)
     function intervene() {
-      finish(new Fault('任务', '已切换页面或用户接管，未自动确认'))
+      finish(new Fault('任务', '页面已离开或用户接管，未自动确认'))
     }
     function finish(value: HTMLElement | Error) {
       if (finished) return
@@ -89,7 +95,6 @@ export function waitForPrompt(signal: AbortSignal, deadline: number, click: () =
       try {
         check(
           !signal.aborted &&
-            document.visibilityState === 'visible' &&
             location.pathname === CLONE &&
             location.href === original &&
             Date.now() < deadline,

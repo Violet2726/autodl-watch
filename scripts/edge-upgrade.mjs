@@ -10,6 +10,7 @@ import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { list, plan, source, host } from '../tests/fixture.ts'
 import { scope } from '../src/authorization.ts'
+import { betaOne } from './edge-lab.mjs'
 
 const [before, after] = process.argv.slice(2)
 assert.ok(before && after, '依次传入已验证的基线扩展和当前扩展目录')
@@ -43,7 +44,8 @@ async function probe({ setup, list, plan, source, host, scope, site, key, versio
   try {
     await wait(async () => (await chrome.storage.session.get('active')).active)
     step = 'manifest'
-    check(chrome.runtime.getManifest().version === version)
+    const manifest = chrome.runtime.getManifest()
+    check((manifest.version_name ?? manifest.version) === version)
     const marks = await chrome.storage.session.get(['testBuild', 'firstStage'])
     step = 'session'
     check(!marks.firstStage)
@@ -88,9 +90,7 @@ async function probe({ setup, list, plan, source, host, scope, site, key, versio
       })
       step = 'order'
       const started = now - 4000
-      Object.assign(source, { diskGB: 20 })
-      Object.assign(host, { at: now - 1500, vram: 16, cpu: 8, memory: 32, cpuModel: 'X',
-        disk: 20, billing: plan.billing, cents: 298, discount: [314, 95] })
+      host.at = now - 1500
       state.revision++
       state.job = {
         id: 'test-order',
@@ -152,8 +152,8 @@ async function probe({ setup, list, plan, source, host, scope, site, key, versio
       check(!state.bind)
       step = 'waiting'
       check(state.job?.phase === 'VERIFYING' && state.job?.picked?.id === host.id)
-      check(!('cents' in state.job.picked) && !('discount' in state.job.hosts[0]) &&
-        !('diskGB' in state.job.source) && state.job.plan.copy && state.job.baseline.includes(source.id))
+      check(state.job.plan.copy && state.job.baseline.includes(source.id))
+      check(state.job.attempted && state.job.authorization.scope === scope && !scope.includes('允许后台创建'))
       step = 'email'
       check(email?.enabled && emailKey === key)
       if (email.stamp)
@@ -209,9 +209,8 @@ async function run(folder, setup) {
   const manifest = JSON.parse(read('manifest.json'))
   assert.equal(manifest.name, 'AutoDL Watch')
   if (setup) {
-    assert.equal(manifest.version, '1.9.1')
-    const sha = '8f0a2df649c214f16a9b71cf040259103d9cbc71cf567263652397ca541b7306'
-    assert.equal(createHash('sha256').update(read('worker.js')).digest('hex'), sha)
+    assert.equal(manifest.version, '1.10.0')
+    assert.ok(betaOne(folder), '请使用已校验的 Beta 1 作为基线')
   } else assert.equal(manifest.version, JSON.parse(readFileSync('manifest.json', 'utf8')).version)
   const result = Promise.withResolvers()
   const server = createServer((req, res) => {
@@ -237,9 +236,9 @@ async function run(folder, setup) {
       plan,
       source,
       host,
-      scope: scope(list.account, source.id, plan, false).replace('按官网实际计费，不核价','开机时平台价'),
+      scope: scope(list.account, source.id, plan, false).replace('允许后台创建，',''),
       site,
-      version: manifest.version,
+      version: manifest.version_name ?? manifest.version,
       key
     }
     for (const f of [
@@ -254,7 +253,7 @@ async function run(folder, setup) {
       'content.js'
     ])
       writeFileSync(join(ext, f), readFileSync(join(folder, f)))
-    const entry = 'chrome.storage.session.set({testBuild:' + JSON.stringify(manifest.version) + '});'
+    const entry = 'chrome.storage.session.set({testBuild:' + JSON.stringify(data.version) + '});'
     // 只在显式重载到验收完成之间重开一次。下一次冷启动由外部驱动开页，避免两个测试面板互相写入。
     const reopen = setup
       ? ''
@@ -305,7 +304,7 @@ async function run(folder, setup) {
       const [outcome, cached] = await Promise.race([result.promise, closed.then(() => ['no result'])])
       assert.equal(outcome, 'ok', manifest.version + ' ' + outcome)
       console.log(
-        manifest.version,
+        manifest.version_name ?? manifest.version,
         setup
           ? 'seeded'
           : cached === 'initial'

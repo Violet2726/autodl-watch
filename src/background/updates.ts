@@ -140,7 +140,7 @@ export async function updateCommand(
       !current?.version ||
       current.version !== msg.version ||
       checking ||
-      compareVersion(current.version, chrome.runtime.getManifest().version) <= 0 ||
+      compareVersion(current.version, chrome.runtime.getManifest()) <= 0 ||
       !current.at ||
       current.at > Date.now() ||
       updateDue(current, Date.now())

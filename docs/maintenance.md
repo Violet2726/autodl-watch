@@ -1,4 +1,4 @@
-# AutoDL Watch 1.10.0 故障排查与维护
+# AutoDL Watch 1.10.0 β2 故障排查与维护
 
 | 现象 | 处理 |
 | --- | --- |
@@ -31,7 +31,8 @@
 | 读表超时后继续 | 回到原选机页。单轮任务只在库存已过期时更新页面，持续任务遵守原截止时间。检查登录、页面遮罩与筛选 |
 | 监控提醒有货但没有选机 | 监控只看符合条件的库存，提醒后即停。需要选机和测速时请使用「模拟检查」 |
 | 选中后提示配置未就绪 | 核对选中行、实际 GPU 型号、筛选卡数、页面规格中的卡数和按钮是否已启用。等待同步上限为 2.5 秒。扩展不核算价格或优惠，费用请在官网确认 |
-| 提示未发送创建 | 请回到原选机页，恢复窗口焦点后再继续。已进入待核对状态时只能先核对订单 |
+| 切到别的软件或最小化后怎么办 | 无须保持焦点。点「定位标签页」才会主动回到原页。若后台刷新变慢，检查 Edge 的休眠标签设置、官网冷却和网页加载，切勿同时启动另一份付费任务 |
+| 提示未发送创建 | 确认原选机页仍打开、没有跳转并已加载。旧版要求前台时，先停止并核对订单，再原位升级。进入待核对状态时只核对订单，不要重新下单 |
 | 恢复时重新加载了网页 | 若官网没有「刷新库存」，需要新库存时才会退回整页加载。按钮冷却或库存回信途中刚好过期时，请等待官网控件或下次读取，不要连续重载 |
 | 读表比设置的秒数慢 | 间隔从上次完成读表算起。加载图片、表格和切换筛选都需时间。不要并发刷新。 |
 | 等待重试或暂停 | 检查网络、标签休眠和登录。遇到验证或平台限制先在官网处理。结构变化、配置或扩容异常需人工核实 |
@@ -91,7 +92,8 @@
 | 目的 | 命令 | 范围 |
 | --- | --- | --- |
 | 只验证卡数及零扩容 | `node --import tsx --test --test-name-pattern "数量\|卡数\|扩容" tests/safety.test.ts` | 直接执行相应源码测试，无需打包或联网 |
-| 恢复与派发边界 | `node --import tsx scripts/edge-order.mjs dist --restore` | 在回环页验证退避恢复、单轮过期继续和落锁后失焦 |
+| 恢复与派发边界 | `node --import tsx scripts/edge-order.mjs dist --restore` | 在回环页验证退避恢复、单轮过期继续和落锁后即将导航 |
+| 后台与单次授权 | `node --import tsx scripts/edge-order.mjs dist --guards` | 在隔离 Edge 中检查后台开页、切标签、窗口失焦、最小化、确认前切走、卡数错误、附加选项、未知弹窗、回执丢失和未授权 |
 | 只测模拟与提醒 | `node --import tsx scripts/edge-order.mjs dist --alerts` | 两种入口、四卡、缺少无关列时的提醒、自动停止与零创建 |
 | 日常回归 | `npm.cmd test` | 类型检查、构建和全部常规测试。构建时间另计 |
 | 原地刷新或数量同步 | `node --import tsx scripts/edge-check.mjs dist --refresh` 或 `node --import tsx scripts/measure.mjs dist 10 1 quantity` | 各开一个隔离 Edge 验证原地刷新或旧数量摘要异步更新 |
@@ -103,18 +105,18 @@
 ## 发行复核
 
 - 产品名固定为 AutoDL Watch。标志源文件为 `src/icon.svg`，更新时一并导出 16、32、48、128 像素 PNG。`src/github.svg` 仅作仓库入口。README 的 `docs/preview.png` 使用隔离环境面板截图，替换前检查脱敏。
-- 统一 `manifest.json`、`package.json`、锁文件、文档和 README 的版本。侧栏直接读取运行中的清单。
+- 统一 `manifest.json`、`package.json`、锁文件、文档和 README 的版本。侧栏直接读取运行中的清单。预发布构建还要核对 `version_name` 和预发布标签。
 - `install.cmd` 使用锁文件严格检查 Node.js 版本，不执行依赖安装脚本。支持范围与锁定的 jsdom 一致。依赖变更应复核锁文件来源和完整性，再运行 `npm audit --audit-level=high`。需要核实发布来源时，在已安装依赖的目录运行 `npm audit signatures`。
 - `release.cmd` 依次执行校验、临时打包、解压比对、原包隔离加载和仅限本机的模拟订单测试。两份 ZIP 位于 `release`。增加源码文件时同步检查 `scripts/release.ps1` 的文件清单。扩展包根目录直接含清单和脚本，源码包不含 node_modules、构建产物、用户数据或临时配置。
 - `scripts/edge-smoke.mjs` 检查解压原包能否启动。`scripts/edge-check.mjs` 覆盖旧页面接管、主动刷新、切回可用页面、掉卡重获、创建和核对。`--inventory` 验证官网按钮仍在冷却时就能响应已完成更新的表格，忽略遮罩内假库存。`--tail` 首行待报价、末行有单价，检查两种模式都选择首台合格主机。`scripts/measure.mjs` 的 `quantity` 要求旧卡数更新后才能进入创建。 手动刷新验收故意推迟文档和表体的到达，要求最终有真实明细，不接受只有行数的摘要。
 - `node --import tsx scripts/edge-ui.mjs dist .tmp/screens` 在本机渲染合成业务场景，输出 PNG、焦点检查和布局记录。`--timing` 代替输出路径时只测卡片和草稿。成品预览取自 400 像素浅色任务、400 像素深色邮箱、370 像素核对和 320 像素深色筛选画面。
-- `node --import tsx scripts/edge-upgrade.mjs .tmp/reference dist` 使用独立测试配置，在同一路径重启并检查升级。参考目录使用已校验的 v1.9.1 安装包解压目录。脚本核实版本和后台脚本摘要。禁止传入个人浏览器目录。
+- `node --import tsx scripts/edge-upgrade.mjs .tmp/reference dist` 使用独立测试配置，在同一路径重启并检查升级。参考目录使用已校验的 v1.10.0 Beta 1 安装包解压目录。脚本核实版本和后台脚本摘要。禁止传入个人浏览器目录。
 - `scripts/edge-updates.mjs` 使用隔离配置。发行时只在回环站点验证默认检查、主动关闭、重开、手动查询、重新启用、间隔到期、下载、原位重载和保留设置。额外的公开查询和只下载核验必须显式选择 `--github` 或 `--github-download`，详见[复跑说明](test-report.md#复跑)。
 - `node --import tsx scripts/edge-mini.mjs dist .tmp/mini` 在隔离 Edge 中验证真实输入、尺寸、账号菜单遮挡、从列表原地进入选机页后的暂停与打开侧栏、离开原地址清理以及换文档恢复。先创建输出目录。省略截图目录时只验收，不写截图。
-- `node --import tsx scripts/edge-order.mjs dist` 在本机回环页面验证落锁后点击前掉卡、创建后即时缺货及继续后异步缺货。`--source` 检查来源只在启动时读取，`--guards` 检查卡数、附加项、未知条款、回信异常和未授权分支。所有点击都限定于夹具。
+- `node --import tsx scripts/edge-order.mjs dist` 在本机回环页面验证落锁后点击前掉卡、创建后即时缺货及继续后异步缺货。`--source` 检查来源只在启动时读取，`--guards` 还检查从列表后台启动、选机中切走、确认框出现前切走及下单边界。所有点击都限定于夹具。
 - `scripts/edge-email.mjs` 只在临时浏览器中使用回环域名与随机测试值，验证可选主机授权、用户手势、内容安全策略、存储隔离、测试按钮、更换配置及取消。可单独追加 `--lifecycle` 验证后台空闲回收和恢复。脚本不读本人的邮箱设置，也不发真实邮件。
-- `scripts/measure.mjs` 分别在临时页面、后台和面板插桩。`scripts/sample.py compare` 使用独立 Edge 进程，`latency` 比较命中、模拟、提醒及窗口回执延迟，`steady` 比较两种表格的原地刷新、掉卡重获及异常恢复，最后在同一份 DOM 上交替执行两版只读命令，`all` 执行全部测量。Windows 资源采集另需 Python 与 psutil。正常构建、测试、发行与归档数据复算无需 Python。
-- `docs/samples.json.gz` 是最终复测的脱敏记录。修复前的两组观测保留在 `docs/samples-initial.json.gz`，对应工具差异和摘要见[测试报告](test-report.md)。`node scripts/report.mjs` 输出分位表，`--raw` 输出 JSON，`--check` 比较报告与样本，`--write` 由样本更新 `docs/metrics.md`。校验逐项比较受测源码、构建设置、测量脚本与完整发行目录。完成测量后先用 `node scripts/report.mjs --directory .tmp/results` 检查，再用 `--collect .tmp/results` 覆盖样本和报告。若有中断，按[复跑说明](test-report.md#复跑)保留未配对的记录。修改运行代码后请重新测量，不要混合不同构建的样本。
+- `scripts/measure.mjs` 分别在临时页面、后台和面板插桩。`scripts/sample.py compare` 使用独立 Edge 进程，`latency` 比较命中、模拟、提醒及浏览器调用开销，`steady` 比较两种表格的原地刷新、掉卡重获及异常恢复，最后在同一份 DOM 上交替执行两版只读命令，`all` 执行全部测量。Windows 资源采集另需 Python 与 psutil。正常构建、测试、发行与归档数据复算无需 Python。
+- `docs/samples.json.gz` 是最终复测的脱敏记录。`docs/samples-initial.json.gz` 保留相同两份扩展的首轮对照，仅用于追溯。最终脚本重测两版，见[测试报告](test-report.md)。`node scripts/report.mjs` 输出分位表，`--raw` 输出 JSON，`--check` 比较报告与样本，`--write` 由样本更新 `docs/metrics.md`。校验逐项比较受测源码、构建设置、测量脚本与完整发行目录。完成测量后先用 `node scripts/report.mjs --directory .tmp/results` 检查，再用 `--collect .tmp/results` 覆盖样本和报告。若有中断，按[复跑说明](test-report.md#复跑)保留未配对的记录。修改运行代码后请重新测量，不要混合不同构建的样本。
 - 验证独立重建时，将源码 ZIP 解压到项目外空目录，执行 `install.cmd` 和 `release.cmd`，比对扩展文件及两份 ZIP 的 SHA-256。
 - `.github/workflows/verify.yml` 在 `main` 推送和拉取请求上使用只读权限。Windows 运行依赖审计和完整发行校验，检查 `dist` 与 `release` 和提交是否一致。工作流不发布版本。
 - README 主下载入口指向 [GitHub Latest 附件](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases#linking-to-the-latest-release)。主分支测试链接单独指向 `release` 中两份 ZIP。源码、文档和发行包应在同一提交中保持一致。上传正式版后从首页下载并比对校验值。侧栏检查只认正式 Release。要通知用户，请在相同提交上使用与清单匹配的数字标签，在草稿中先上传两份 ZIP，核对资产和 SHA-256，最后发布并设为 Latest。安装附件名必须是 `AutoDL-Watch-edge.zip`。说明开头可用最多三个短列表项介绍变化。仅更新 main 不会触发新版提示。

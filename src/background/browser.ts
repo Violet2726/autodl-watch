@@ -33,13 +33,6 @@ export async function tabInfo(id: number, allowSleeping = false) {
   )
   return { path, tab }
 }
-async function foreground(id: number) {
-  const info = await tabInfo(id)
-  const { tab, path } = info
-  if (path !== CLONE || !tab.active || tab.pendingUrl || tab.status !== 'complete') return
-  const win = await chrome.windows.get(tab.windowId)
-  if (win.id === tab.windowId && win.focused && win.state !== 'minimized') return info
-}
 export async function ask(
   tab: number,
   command: Command,
@@ -49,12 +42,13 @@ export async function ask(
 ): Promise<Page> {
   // 只有调用 sendMessage 之前的本地失败可证明尚未派发。调用本身报错也不能据此解锁。
   const final = command.op === 'confirmOnce' || command.op === 'recheck'
-  const context = final ? await foreground(tab).catch(() => undefined) : await tabInfo(tab)
-  if (!context) throw new BeforeClick('任务', '无法确认选机页在前台，未发送创建。请回到原选机页后继续')
+  const context = final ? await tabInfo(tab).catch(() => undefined) : await tabInfo(tab)
+  if (!context || (final && (context.path !== CLONE || context.tab.pendingUrl || context.tab.status !== 'complete')))
+    throw new BeforeClick('任务', '选机页不可用或正在加载，未发送创建。请核对原选机页后继续')
   if (final) {
     if (cancelled?.()) throw new BeforeClick('任务', '已在发送创建前取消，未下单')
     if (Date.now() >= Math.min(command.until, command.expected.at + FRESH))
-      throw new BeforeClick('任务', '前台核实已超过提交时限，未派发创建，请重新检查')
+      throw new BeforeClick('任务', '选机页核实已超过提交时限，未派发创建，请重新检查')
   }
   const { path, tab: info } = context
   if (command.op === 'reloadCheck' && path === LIST)
@@ -178,9 +172,9 @@ export async function waitTab(tab: number, kind: 'list' | 'clone', cancelled?: (
     chrome.tabs.onUpdated.removeListener(updated)
   }
 }
-export async function openList(active = false, cancelled?: () => boolean) {
+export async function openList(active = false, cancelled?: () => boolean, windowId?: number) {
   check(!cancelled?.(), '已取消', '任务')
-  const tab = await chrome.tabs.create({ url: SITE + LIST, active })
+  const tab = await chrome.tabs.create({ url: SITE + LIST, active, windowId })
   check(tab.id !== undefined, '无法打开新的实例列表')
   await waitTab(tab.id, 'list', cancelled)
   return tab.id

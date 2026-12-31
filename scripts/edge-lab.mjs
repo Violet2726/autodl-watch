@@ -1,5 +1,6 @@
 // 仅用于发行验收和性能实验。浏览器实例、用户目录和回环站点均为本次测试独占。
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
@@ -8,6 +9,11 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import assert from 'node:assert/strict'
+
+// 两个包的数字版本相同。只对已知基线使用旧测试授权，不根据版本显示名猜测。
+export const betaOne = folder =>
+  createHash('sha256').update(readFileSync(join(folder, 'worker.js'))).digest('hex') ===
+    '590354b152b04c000d08824f15ee636fafa11f3d88cfdf3695545bf2ce721237'
 
 function launchPanel(checkUpdates) {
   chrome.runtime.onInstalled.addListener(async () => {
@@ -238,7 +244,7 @@ export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [], 
     )
     const closed = once(child, 'close')
     try {
-      if (header) console.log(JSON.stringify({ version: manifest.version, pid: child.pid, ...header }))
+      if (header) console.log(JSON.stringify({ version: manifest.version_name ?? manifest.version, pid: child.pid, ...header }))
       const output = await Promise.race([
         result.promise,
         closed.then(([code, signal]) => {
@@ -260,7 +266,7 @@ export async function runEdgeTrial(dist, { serve, prepare, timeout, flags = [], 
         )
         assert.ok(stats.requests.every(([n, t], i) => n === i + 1 && t >= stats.results[i]))
       }
-      return { output, version: manifest.version }
+      return { output, version: manifest.version_name ?? manifest.version }
     } finally {
       // 只终止当前脚本创建的子进程，等待其退出后再清理本次目录。
       if (child.exitCode === null && child.signalCode === null) child.kill()

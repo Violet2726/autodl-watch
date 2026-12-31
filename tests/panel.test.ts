@@ -69,7 +69,7 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
     await new Promise<void>((r) => setTimeout(r, 15))
     const node = (id: string) => w.document.getElementById(id) as HTMLInputElement
     assert.equal(w.document.querySelector('#modes .active')?.textContent, '模拟检查')
-    assert.equal(node('version').textContent, 'v' + manifest.version)
+    assert.equal(node('version').textContent, 'v' + (manifest.version_name ?? manifest.version))
     assert.equal(node('confirmOnce'), null)
     assert.equal(node('interval').value, '1')
     assert.equal(node('cuda').value, '')
@@ -84,7 +84,7 @@ test('打包侧栏默认模拟，显示来源和网页主机，隔离 HTML，禁
     assert.ok(node('consent').hidden && !node('waitChoice').hidden)
     assert.ok(!node('authorization').hidden)
     assert.equal(node('payConsent').disabled, false)
-    assert.match(node('authorization').textContent!, /按官网实际计费，扩展不核价/)
+    assert.match(node('authorization').textContent!, /允许在后台创建并开机，按官网实际计费，扩展不核价/)
     assert.match(node('authorization').textContent!, /兼容提示/)
     assert.ok(node('untilStock').checked)
     assert.match(node('scope').textContent!, /持续等卡，最长 120 分钟/)
@@ -1541,8 +1541,10 @@ test('版本卡片尊重已关闭偏好，手动确认与自动偏好分开，�
   assert.match(node('updateState').textContent!, /本机版本较新/)
   assert.ok(node('downloadUpdate').hidden)
   emit({ updates: { newValue: { ...entry, version: manifest.version } } }, 'local')
-  assert.match(node('updateState').textContent!, /已是最新/)
-  assert.ok(!node('version').hasAttribute('data-new'))
+  const beta = !!manifest.version_name?.includes(' β')
+  assert.match(node('updateState').textContent!, beta ? /发现新版本/ : /已是最新/)
+  assert.equal(node('version').hasAttribute('data-new'), beta)
+  assert.equal(node('downloadUpdate').hidden, !beta)
   emit(
     { updates: { newValue: { ...entry, version: '20.0.0', notes: '<img src=x onerror=alert(0)>\n第二条' } } },
     'local'

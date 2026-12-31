@@ -11,12 +11,13 @@ const [mode, directory] = process.argv.slice(2)
 const archive = 'docs/samples.json.gz', report = 'docs/metrics.md'
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
 const hashes = names => Object.fromEntries(names.sort().map(n => [n, sha(readFileSync(n))]))
-const version = JSON.parse(readFileSync('manifest.json')).version
+const manifest = JSON.parse(readFileSync('manifest.json'))
+const version = manifest.version_name ?? manifest.version
 const baseline = {
-  version: '1.9.1',
-  commit: 'bb76f5a30444e1a376a7160c75171fb4b9f9051a',
-  edge: 'c61dddfe1cf14635dc92b9fa078d4c0069ea67cd25efc0fcf16a5b9716e946ec',
-  files: 'e2a31d99e98fe7ff5a2dc4f0d81c93009fd05f80e0439296f6595da26f0f6590'
+  version: '1.10.0',
+  commit: '20f2a07a1314c7e2bb47714646fc1a8d9856f734',
+  edge: '17cf913bd702da8214186dcb7b606e85310da3e21f4838c9afe2396e8d47aba2',
+  files: 'f2f207ded2b1281565835d2e87d61f370f179526f51d4847c2f8ef1692bb7d57'
 }
 const versions = {before: baseline.version, after: version}
 const sides = Object.keys(versions)
@@ -134,11 +135,11 @@ function validate(data) {
     assert.equal(raw[0].version,versions[side])
     const prior=side==='before'
     if (script==='edge-order') {
-      assert.deepEqual(raw.map(c=>c.stage),['backoff','resume','focus'])
+      assert.deepEqual(raw.map(c=>c.stage),['backoff','resume','pending'])
       for (const c of raw) {
         assert.equal(c.version,versions[side])
         assert.ok(!c.trace.sent && !c.trace.create && !c.trace.continue && c.trace.selected.length===1)
-        if(c.stage==='focus'){
+        if(c.stage==='pending'){
           assert.equal(c.phase,'PAUSED')
           assert.equal(c.locked,false)
         } else {
@@ -210,9 +211,9 @@ function validate(data) {
       assert.ok(ops.includes('changed') && !ops.slice(ops.indexOf('changed')).includes('scan'))
       assert.equal(c.wire.reduce((n,x)=>n+x[3],0),c.messageBytes??c.bytes)
       const lookups=alert || simulate ? c.windowCalls : c.api.filter(([op])=>op==='windows.get').length
-      assert.equal(lookups,alert ? 0 : 1)
-      if(!prior) assert.equal(c.prices,0)
-      if(kind==='choice')assert.equal(c.picked,prior?'B9机':'T1机')
+      assert.equal(lookups,prior && !alert ? 1 : 0)
+      assert.equal(c.prices,0)
+      if(kind==='choice')assert.equal(c.picked,'T1机')
       if(alert){
         assert.equal(c.clicks,0)
         assert.ok(c.ready>=0 && c.finalChecks===0)
@@ -243,14 +244,14 @@ function summary(data) {
   const {environment:e}=data
   const out=[
     '# AutoDL Watch '+version+' 性能对照','',
-    'v'+baseline.version+'（'+baseline.commit.slice(0,7)+'）与本地 v'+version+'。'+
+    'v'+baseline.version+' Beta 1（'+baseline.commit.slice(0,7)+'）与 v'+version+'。'+
     e.os+'，'+e.cpu+'，Edge '+e.edge+'，Node '+e.node+'。'+
-    '完整对照共 '+plan.length+' 个串行测量批次。另有 '+data.incomplete.length+' 条未组成完整配对的试验记录，单独保存在原始数据的 incomplete 字段，不进入分布。每个恢复批次包含三个独立浏览器会话，其他批次各一个。前 36 批按先旧后新、再新后旧的顺序串行运行，随后在同一文档轮换检查，最后按相同交叉顺序追加 4 批各 30 轮的十行测试。原始数据与测量工具指纹见 [samples.json.gz](samples.json.gz)，[复跑说明](test-report.md#复跑)。','',
+    '本表使用最终脚本的 '+plan.length+' 个串行测量批次。相同构建的[首轮数据](samples-initial.json.gz)单独保留，差异见[审计](audit.md)。另有 '+data.incomplete.length+' 条未组成完整配对的试验记录，单独保存在原始数据的 incomplete 字段，不进入分布。每个恢复批次包含三个独立浏览器会话，其他批次各一个。前 36 批按先旧后新、再新后旧的顺序串行运行，随后在同一文档轮换检查，最后按相同交叉顺序追加 4 批各 30 轮的十行测试。原始数据与测量工具指纹见 [samples.json.gz](samples.json.gz)，[复跑说明](test-report.md#复跑)。','',
     '旧安装包 SHA-256 `'+baseline.edge+'`。当前后台脚本 SHA-256 `'+data.builds.after['worker.js']+'`。全部文件的逐项摘要随原始记录保存。','',
     '表中分布按 **中位数 / P95 / 最大值** 排列。默认单位为毫秒。P95 取向上取整的经验秩，低于 20 个样本时等于最大值。所有样本均保留，启动另记，不估计总体 P99。差值取后列中位数减前列中位数。','',
     '仅使用隔离 Edge 和回环网页。创建与继续是本机按钮事件，无真实平台订单、扣费或网络响应。计时使用临时副本，替换本机站点、注入计时和计数、隔离通知。通知在独立验收里开启。首行待报价组同时给首尾各一台足量主机，两版均自行决定选择顺序。'
   ]
-  const table=(label,head=['v'+baseline.version,'v'+version])=>{
+  const table=(label,head=['v'+baseline.version+' Beta 1','v'+version])=>{
     out.push('','## '+label,'','| 指标 | 每组 n | '+head.join(' | ')+' | 中位数差 |',
       '| --- | ---: | ---: | ---: | ---: |')
   }
@@ -263,7 +264,7 @@ function summary(data) {
   const signals = c => c.wire.find(([op])=>op==='inspect')[1]-c.stockAt
   const api = (c,name) => c.api.filter(([op,t])=>op===name && t>=0 && t<c.send)
   const duration = (c,name) => api(c,name).reduce((sum,x)=>sum+x[2],0)
-  const waitRead = c => c.storage.find(([op,t])=>op==='read' && t>=0)[1] - c.wake
+  const firstRead = c => c.storage.find(([op,t])=>op==='read' && t>=0)
   const tabCount = c => api(c,'tabs.get').length
   const winCount = c => api(c,'windows.get').length
   const scales = [10,250,1000]
@@ -274,7 +275,8 @@ function summary(data) {
       ['已加载克隆页绑定','bind'],['开始到建立监听','startToListen'],['首次任务读表','firstRead'],
       ['到货至 DOM 观察器',c=>c.content.mutation],['观察器至发信',c=>c.content.posted-c.content.mutation],
       ['发信至后台收到信号',c=>c.wake-c.content.posted],['到货至后台收到信号','wake'],
-      ['信号至开始读存储',waitRead],['信号至发起页面检查',c=>signals(c)-c.wake],
+      ['信号至开始读存储',c=>firstRead(c)[1]-c.wake],['首次任务状态读取',c=>firstRead(c)[2]],
+      ['信号至发起页面检查',c=>signals(c)-c.wake],
       ['检查消息往返',c=>c.wire.find(([op])=>op==='inspect')[2]],
       ['页面检查实际执行',c=>c.content.inspectEnd-c.content.inspectStart],
       ['信号至匹配',c=>c.candidate-c.wake],['点选前标签查询',c=>api(c,'tabs.get')[1][2]],
@@ -288,7 +290,7 @@ function summary(data) {
       ['点选至最后只读检查（含锁）','preflight'],['到货至创建','create'],['到货至继续','confirm']
     ]) row(n+' 行 · '+title,g,k)
   }
-  out.push('','到货是夹具写库存的起点，点选取真实单选框 change。旧版选机回信包括 120 毫秒的报价稳定窗口。两版都含页面、调度和消息开销。信号至开始读存储是串行队列及其入口的观测上界，不代表精确排队时间。检查执行是内容脚本在网页内的时间，包含在消息往返中。点选前标签查询取到货后第二次查询，锁后查询取最后一次。恢复记录与选机并行，各阶段不可直接相加。')
+  out.push('','到货是夹具写库存的起点，点选取真实单选框 change。这里两版均使用前台选机页，以便直接比较。后台标签和失焦行为另在真实窗口及回环用例验证。两版都含页面、调度和消息开销。信号至开始读存储是串行队列及其入口的观测上界。首次任务状态读取是该次请求到回调的墙钟时间，也包含调度等待。检查执行是内容脚本在网页内的时间，包含在消息往返中。点选前标签查询取到货后第二次查询，锁后查询取最后一次。恢复记录与选机并行，各阶段不可直接相加。')
   table('同页读表复核')
   const local = samples(data.runs.find(r=>r.name==='paired'))
   const labels = ['全缺货探测','缺货诊断','首行命中','末行命中','全有货探测','末行探测','到货事件复读']
@@ -308,7 +310,7 @@ function summary(data) {
       ['准备时间与终检探针绝对差',c=>Math.abs(c.reported-c.fromMatch)]
     ]) row(n+' 行 · '+title,g,k)
   }
-  out.push('','消息按后台发往页面、页面回复及页面主动信号的 JSON 字节计，不含浏览器封装及测试命令。写入字节包含任务和日志，不是实际磁盘流量。DOM 计数含自动绑定时的 querySelector 和 querySelectorAll，未计直接遍历和布局。读表次数包括监听交接时的余量探测和点选后的目标行核对，不能视作同样次数的完整解析。')
+  out.push('','消息按后台发往页面、页面回复及页面主动信号的 JSON 字节计，不含浏览器封装及测试命令。写入字节包含任务和日志，实际磁盘流量另受缓存影响。DOM 计数含自动绑定时的 querySelector 和 querySelectorAll，未计直接遍历和布局。读表次数包括监听交接时的余量探测和点选后的目标行核对，不能视作同样次数的完整解析。')
   table('只读任务')
   const sim=paired('simulateWait',10)
   for(const [label,k] of [['窗口查询','windowCalls'],['到货至点选','selected'],['点选至终检','preflight'],['匹配至终检','fromMatch'],['最终只读消息','finalRead'],['到货至 READY','ready'],['写入次数','writes']])
@@ -316,11 +318,11 @@ function summary(data) {
   for(const n of [10,250])
     for (const [label,k] of [['到货至 READY','ready'],['DOM 查询','queries'],['点选次数','clicks'],['单价解析','prices'],['最终检查','finalChecks'],['消息字节','bytes']])
       row('提醒 '+n+' 行 · '+label,paired('watch',n),k)
-  out.push('','两种只读模式均不写提交锁。READY 以观察到本地状态变更为终点，不含声音、桌面通知或邮件投递。')
+  out.push('','模拟和提醒均不写提交锁。READY 以观察到本地状态变更为终点，不含声音、桌面通知或邮件投递。')
   table('首行待报价与末行已报价同时有货')
   for (const [label,k] of [['到货至点选','select'],['点选至终检','preflight'],['到货至创建','create'],['单价解析','prices']])
     row('10 行 · '+label,paired('choice',10),k)
-  out.push('','旧版选择末行 B9机，新版选择首行 T1机。两个目标可执行同样的后续操作。单选 change 后夹具写入单价以允许旧版完成。不能由此推断官网未报价主机一定可创建。')
+  out.push('','两版均选择待报价的首行 T1机。夹具在点选后同步显示单价。不能由此推断官网未报价主机一定可创建。')
   out.push('','## 交叉顺序与慢样本','',
     '| 会话 | 行数 | 创建分布 | 最慢样本 i | 信号到达 | 后台匹配 | 点选 | 选机回信 | 锁回读 | 创建指令 | 创建点击 | 最慢 API | 系统 CPU 中位数 |',
     '| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |')
@@ -341,7 +343,7 @@ function summary(data) {
     out.push('| '+[r.name,c.stage,c.clones,c.trace.refresh?.length??0,c.start?c.trace.selected[0]-c.start:'—',
       c.phase,c.trace.sent?.length??0,c.locked?'是':'否'].join(' | ')+' |')
   }
-  out.push('','backoff 和 resume 在临时副本首次配置时注入加载失败，并让原文档年龄超过 25 秒。前者按退避截止时间恢复，后者为单轮模拟手动继续。回环网页原地更新需约 100 毫秒，整页也由本机提供。focus 仅在确认锁已落盘后返回不在前台，不发送创建。')
+  out.push('','backoff 和 resume 在临时副本首次配置时注入加载失败，并让原文档年龄超过 25 秒。前者按退避截止时间恢复，后者为单轮模拟手动继续。回环网页原地更新需约 100 毫秒，整页也由本机提供。pending 在回读提交锁后模拟原标签即将导航，验证两版均不派发创建。')
   out.push('','## 库存竞争','',
     '| 会话 | 首次到货至点选 | 掉卡后重新到货至点选 | 最终状态 | 故障累计 | 创建次数 |',
     '| --- | ---: | ---: | --- | ---: | ---: |')
@@ -382,7 +384,7 @@ function summary(data) {
     out.push('| '+[r.name,a[0],rate(a,split),rate(split,b),rate(a,split,true),rate(split,b,true),
       format(m.filter(x=>x[0]>=split[0]).map(x=>x[2]))].join(' | ')+' |')
   }
-  out.push('','短测中，GPU 进程的一段活动与首轮的相对顺序不同，因此追加延长观察。首个样点相对采集启动，取首次读表以后第一个样点。分界点是再过 10 秒的首个样点，前后两段都报告 CPU 毫秒/秒。GPU 进程已含在总数中。延长观察用于分辨时序，保留上表全部完整区间。')
+  out.push('','为区分冷启动与连续运行，测试计划预留了 30 轮观察。首个样点相对采集启动，取首次读表以后第一个样点。分界点是再过 10 秒的首个样点，前后两段都报告 CPU 毫秒/秒。GPU 进程已含在总数中。延长观察用于分辨时序，保留上表全部完整区间。')
   return out.join('\n')+'\n'
 }
 

@@ -251,13 +251,14 @@ async function store(s: State, change?: 'job' | 'settings' | 'forget') {
   // 徽标与监听独立于落盘和到期调度，页面无响应时不延后短间隔兜底。
   await Promise.all([schedule(j), Promise.allSettled([badge(), j && observe(j)])])
 }
-function ports(s: State, token: number, previousDocument?: string, documentId?: string): Ports {
+function ports(s: State, token: number, target?: { windowId?: number; previousDocument?: string; documentId?: string }): Ports {
+  let { windowId, previousDocument, documentId } = target ?? {}
   working = s.job && !editable(s.job) ? s.job : undefined
   const cancelled = () => token !== epoch || (!!working && stopping.has(working.id))
   let unreadable = false
   return {
     now: Date.now,
-    openList: (active) => openList(active, cancelled),
+    openList: () => openList(false, cancelled, windowId),
     waitTab: (tab, kind) => waitTab(tab, kind, cancelled),
     async reload(tab) {
       documentId = await reload(tab, { previousDocument, cancelled })
@@ -303,14 +304,7 @@ function ports(s: State, token: number, previousDocument?: string, documentId?: 
       check(!unreadable, '无法回读提交保护，请核对官网，勿重复下单', '任务')
       working = job
       // 启动后由任务持有库存。结束再读取当前活动页，避免每轮写两份主机表。
-      if (job.id !== s.job?.id) {
-        check(
-          s.bind && (await activeTab())?.id === s.bind.tab,
-          '启动期间切换了标签页，请核对来源后重新开始',
-          '身份'
-        )
-        delete s.bind
-      }
+      if (job.id !== s.job?.id) delete s.bind
       s.job = job
       // 周期内的中间状态在面板显示。日志保留首次和结果变化，避免空轮挤掉异常。
       const checking =
@@ -552,7 +546,7 @@ async function review(s: State, j: Job, outcome: unknown) {
     )
     // 失败不能仅凭停留在提交之前的标签判断。重新导航，由官网加载独立的完整清单。
     const opened = Date.now()
-    const fresh = await ask(await openList(true), { op: 'scan' })
+    const fresh = await ask(await openList(), { op: 'scan' })
     check(
       fresh.kind === 'list' &&
         fresh.documentKey !== page.documentKey &&
@@ -598,7 +592,8 @@ async function run(msg: Message, token: number, clicked?: Promise<chrome.tabs.Ta
   }
   const s = await load(),
     j = s.job,
-    io = ports(s, token)
+    origin = msg.op === 'start' ? await clicked : undefined,
+    io = ports(s, token, { windowId: origin?.windowId })
   await recoverOrder(s)
   const input = msg.input
   const currentJob = () => {
@@ -624,12 +619,12 @@ async function run(msg: Message, token: number, clicked?: Promise<chrome.tabs.Ta
           '配置或页面已更新，请重新检查'
         )
         check(
-          (await activeTab())?.id === s.bind.tab,
-          '标签页已切换，本次未启动。请核对当前页后重新开始',
+          origin?.id === s.bind.tab && !navigating(origin) && pagePath(origin.url) === (s.bind.page.kind === 'list' ? LIST : CLONE),
+          '启动时页面已变化，请核对当前页后重新开始',
           '身份'
         )
         const tabs = input.mode !== 'watch' && s.bind.page.kind === 'clone'
-          ? await chrome.tabs.query({ url: SITE + LIST + '*', lastFocusedWindow: true })
+          ? await chrome.tabs.query({ url: SITE + LIST + '*', windowId: origin.windowId })
           : []
         tabs.sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))
         const lists = tabs.flatMap((t) =>
@@ -864,14 +859,14 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
       if (m.op === 'loaded') {
         if (!sender.documentId) return observe(j)
         // 用户手动刷新后，站点会还原源型号。仅对刚加载的顶层文档重新配置。
-        return new Workflow(ports(s, token, undefined, sender.documentId)).cycle(j, 'page')
+        return new Workflow(ports(s, token, { documentId: sender.documentId })).cycle(j, 'page')
       }
       if (!signal || !listener || m.key !== listener.key || m.job !== j.id || m.turn !== j.checks) return
       const due = Math.min(j.until, j.next)
       if (m.op === 'due' && (m.due !== due || Date.now() < due)) return
       // 两种信号都在网页自行断开后发出。消费本轮标识，无需再向网页发取消监听。
       listener = undefined
-      return new Workflow(ports(s, token, sender.documentId)).cycle(j, m.op === 'due' ? 'alarm' : 'change')
+      return new Workflow(ports(s, token, { previousDocument: sender.documentId })).cycle(j, m.op === 'due' ? 'alarm' : 'change')
     }).then(
       () => reply(true),
       () => reply(false)
@@ -908,8 +903,8 @@ chrome.runtime.onMessage.addListener((m: unknown, sender, reply) => {
     }
   }
   const token = epoch
-  // 在排队前记住点击时的活动页，避免队列耗时期间误刷另一个标签。
-  const clicked = m.op === 'scan' ? activeTab().catch(() => undefined) : undefined
+  // 点击时固定标签，随后切换窗口不改变本次目标。启动仍须核实绑定文档及账号。
+  const clicked = m.op === 'scan' || m.op === 'start' ? activeTab().catch(() => undefined) : undefined
   void queue(() => run(m, token, clicked))
     .finally(() => {
       if (stop) stopping.delete(stop)

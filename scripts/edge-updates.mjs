@@ -69,18 +69,17 @@ async function verify(profile) {
   const file = join(downloadDir, installer)
   mkdirSync(downloadDir)
   const get = 'chrome.storage.local.get("updates").then(v=>v.updates)'
+  // 静态 HTML 就有 aria-label，必须等扩展恢复设置后写入实际版本。
+  const ready = 'document.getElementById("version")?.getAttribute("aria-label")?.startsWith("当前版本")'
+  const enabled = 'document.getElementById("updates")?.open && !document.getElementById("checkUpdate").disabled'
   const info = { mode: online ? mode.slice(2) : 'loopback', build: actual.version }
   try {
     await tab.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDir })
-    await wait(
-      () =>
-        tab.read('document.getElementById("version")?.getAttribute("aria-label")?.startsWith("当前版本")'),
-      '打开'
-    )
+    await wait(() => tab.read(ready), '打开')
     assert.equal(await tab.read('chrome.permissions.contains({origins:["https://api.github.com/*"]})'), false)
     await tab.click('version')
+    await wait(() => tab.read(enabled), '收到回执')
     assert.equal(await tab.read('document.getElementById("autoUpdate").checked'), true)
-    await wait(() => tab.read('!document.getElementById("checkUpdate").disabled'), '收到回执')
     const data = await tab.read(get)
     assert.ok(data?.version, '未能取得版本：' + (data?.error || '无回执'))
     assert.equal(data.auto, true)
@@ -101,15 +100,16 @@ async function verify(profile) {
       await tab.send('Page.reload')
       await wait(async () => {
         try {
-          return await tab.read('performance.timeOrigin!==' + previous + ' && !!document.getElementById("version")?.getAttribute("aria-label")')
+          return await tab.read('performance.timeOrigin!==' + previous + ' && ' + ready)
         } catch { return false }
       }, '关闭后重开')
       await tab.click('version')
+      await wait(() => tab.read(enabled), '重开后可以手动检查')
       assert.equal(await tab.read('document.getElementById("autoUpdate").checked'), false)
       assert.equal(checks, 1)
       await tab.click('checkUpdate')
       await wait(async () => (await tab.read(get))?.version === actual.version &&
-        await tab.read('!document.getElementById("checkUpdate").disabled'), '手动检查')
+        await tab.read(enabled), '手动检查')
       assert.equal((await tab.read(get)).auto, false)
       assert.equal(checks, 2)
       await tab.click('autoUpdate')
@@ -140,7 +140,7 @@ async function verify(profile) {
         assert.equal(checks, expired ? 3 : 2)
       }
       await tab.click('version')
-      await wait(() => tab.read('!document.getElementById("downloadUpdate").disabled'), '可下载')
+      await wait(() => tab.read(enabled + ' && !document.getElementById("downloadUpdate").hidden && !document.getElementById("downloadUpdate").disabled'), '可下载')
     }
     await tab.click('downloadUpdate')
     await wait(() => existsSync(file) && readFileSync(file).length > 0, '接收安装包', 30000)
@@ -183,7 +183,7 @@ async function verify(profile) {
         () =>
           fresh.read(
             "document.getElementById('version')?.textContent==='v" +
-              actual.version +
+              (actual.version_name ?? actual.version) +
               "' && document.getElementById('minutes')?.value==='65'"
           ),
         '同目录新版本恢复设置'
@@ -192,8 +192,17 @@ async function verify(profile) {
         await fresh.read('chrome.storage.session.get("beforeReload").then(r=>!!r.beforeReload)'),
         false
       )
-      assert.equal((await fresh.read(get)).auto, true)
-      assert.equal(await fresh.read('document.getElementById("version").hasAttribute("data-new")'), false)
+      const saved = await fresh.read(get)
+      assert.equal(saved.auto, true)
+      assert.equal(saved.version, actual.version)
+      // 回环接口返回同号正式版。刚装的是 Beta 时仍应提示正式版，旧正式版则不应提示。
+      const badge = 'document.getElementById("version").hasAttribute("data-new")'
+      const beta = !!actual.version_name?.includes(' β')
+      assert.equal(await fresh.read(badge), beta)
+      if (beta) {
+        await fresh.read('chrome.storage.local.set({updates:{auto:true,at:Date.now(),version:"1.0.0"}})')
+        await wait(async () => !(await fresh.read(badge)), '旧正式版不显示更新角标')
+      }
       assert.equal(await fresh.read('document.getElementById("payConsent").checked'), false)
       assert.equal(await fresh.read('chrome.runtime.getManifest().version'), actual.version)
       return { ...info, checks, downloads, cancelledFirst: true, reloaded: true, restored: true }
@@ -212,6 +221,7 @@ const { output } = await runEdgeTrial(source, {
     site = root
     const endpoint = online ? api : site + '/latest'
     manifest.version = online ? (mode === '--github' ? actual.version : '0.0.1') : '1.9.1'
+    delete manifest.version_name
     delete manifest.content_scripts
     delete manifest.optional_host_permissions
     delete manifest.host_permissions

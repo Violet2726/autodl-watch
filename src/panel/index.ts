@@ -1048,7 +1048,7 @@ function render(state: State) {
         [
           j.sourceId,
           p.region,
-          j.mode === 'once' ? '授权 1 台，按官网实际计费。请勿改动来源或另行下单' : '不会自动付费'
+          j.mode === 'once' ? '授权后台开机 1 台，按官网实际计费。请勿改动来源或另行下单' : '不会自动付费'
         ].join(' · '),
         p.models.join('、') + ' × ' + p.count + ' · ' + disk,
         preferences(p),
@@ -1423,7 +1423,8 @@ $('repo').onclick = async () => {
 }
 // 侧栏打开时只使用已读的本机摘要。自动检查不参与读表和任务调度。
 const updateDialog = $<HTMLDialogElement>('updates')
-const localVersion = chrome.runtime.getManifest().version
+const installed = chrome.runtime.getManifest()
+const versionLabel = installed.version_name ?? installed.version
 type VersionOp = 'check' | 'automatic' | 'enable' | 'disable' | 'download' | 'reload'
 let releases: Updates | undefined, versionOp: VersionOp | undefined
 function updateBlocked() {
@@ -1431,18 +1432,18 @@ function updateBlocked() {
 }
 function showUpdate(value: unknown) {
   releases = updateSettings(value)
-  const newer = !!releases?.version && compareVersion(releases.version, localVersion) > 0
+  const newer = !!releases?.version && compareVersion(releases.version, installed) > 0
   const button = $('version')
   if (newer) button.dataset.new = ''
   else delete button.dataset.new
   button.title = newer ? '有新版 v' + releases?.version + ' 可用' : '版本更新'
-  button.setAttribute('aria-label', '当前版本 v' + localVersion + '，' + button.title)
+  button.setAttribute('aria-label', '当前版本 v' + versionLabel + '，' + button.title)
   if (updateDialog.open) drawUpdate()
 }
 function drawUpdate() {
   const checkingVersion = versionOp === 'enable' || versionOp === 'check' || versionOp === 'automatic'
   const latest = releases?.version
-  const newer = !!latest && compareVersion(latest, localVersion) > 0
+  const newer = !!latest && compareVersion(latest, installed) > 0
   const blocked = updateBlocked()
   const now = Date.now()
   const stale = !!releases && (updateDue(releases, now) || (releases.at ?? 0) > now)
@@ -1460,7 +1461,7 @@ function drawUpdate() {
               ? '上次查到 v' + latest + '，请重新检查'
               : newer
                 ? '发现新版本 v' + latest
-                : compareVersion(latest, localVersion) < 0
+                : compareVersion(latest, installed) < 0
                   ? '本机版本较新，正式版为 v' + latest
                   : '已是最新正式版'
   )
@@ -1549,7 +1550,7 @@ function checkOnOpen() {
 }
 $('version').onclick = () => {
   versionNote()
-  write('currentVersion', 'v' + localVersion)
+  write('currentVersion', 'v' + versionLabel)
   $<HTMLDetailsElement>('updateHow').open = false
   drawUpdate()
   openDialog(updateDialog)
@@ -1864,7 +1865,7 @@ on('clipboard', async () => {
 })
 on('exportLog', () => download('AutoDL-Watch-log.txt', logText()))
 fill(defaults)
-write('version', 'v' + localVersion)
+write('version', 'v' + versionLabel)
 let deferred: unknown
 function acceptState(value: unknown) {
   if (closed) return

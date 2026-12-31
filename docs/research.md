@@ -1,4 +1,4 @@
-# AutoDL Watch 1.10.0 网页适配
+# AutoDL Watch 1.10.0 β2 网页适配
 
 扩展只操作本人已登录的 AutoDL 顶层网页。表头、按钮、文字和 URL 来自可见界面。页面可以变化，接口契约不能从单次观察推导。
 
@@ -90,6 +90,12 @@
 
 在隔离 Edge 复现列表进入克隆页的单页导航。内容脚本发出真实的小窗按钮消息时，浏览器同时报告了初始列表地址和当前克隆地址。[消息来源字段](https://developer.chrome.com/docs/extensions/reference/api/runtime#type-MessageSender)用来核实扩展及官网来源。当前路径以浏览器提供的顶层标签地址为准，结合 [tabs.Tab](https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab) 的待导航状态核实。不能采信消息正文传入的网址。未接受其他扩展、子框架、失效页面或无关任务的控制命令。原地切页和换文档两套操作均在浏览器中复核。
 
+### 后台运行
+
+[标签 API](https://developer.chrome.com/docs/extensions/reference/api/tabs)可在指定窗口用 `active: false` 打开网页，随后按标签编号发送命令。任务发起时核实用户指向的页面，发起后核实同一任务下的目标页面。焦点不能证明当前实际选中的是哪台机器。[网页可见性](https://developer.mozilla.org/en-US/docs/Web/API/Page_Visibility_API)与元素是否在页面中正常显示也要分开。后台允许操作可用控件，隐藏的行、禁用的按钮和错误的弹窗仍须拒绝。
+
+[Chromium 后台计时器](https://developer.chrome.com/blog/timer-throttling-in-chrome-88/)可能合批。等待可识别的 DOM 条件时，在变化回调里检查，避免再等一轮计时。切换型号只有勾选状态、没有新主机表证据时，仍需等表格同步。后台不抢焦点，也不承诺准点执行。Edge 可能[休眠或冻结标签](https://support.microsoft.com/en-us/edge/learn-about-performance-features-in-microsoft-edge)。在场景测试中分别观察标签、软件切换和最小化，结论与限制见[实机记录](test-report.md#真实-edge-与-autodl)。
+
 ### 活动标签与导航
 
 [Chromium 标签 API](https://developer.chrome.com/docs/extensions/reference/api/tabs)中的 `url` 表示最后提交的顶层地址。导航尚未提交时，在拥有相应站点权限的范围内可以同时得到 `pendingUrl`。两者可能相同。不能用地址相同或旧表仍可见来证明刷新已经完成。通过 [onUpdated](https://developer.chrome.com/docs/extensions/reference/api/tabs#event-onUpdated) 接续，并在读页前后核实实际状态。[PerformanceNavigationTiming](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceNavigationTiming) 可区分响应结束、旧文档卸载、文档可交互和加载结束。
@@ -147,7 +153,7 @@
 
 [Edge 本地安装和重载](https://learn.microsoft.com/en-us/microsoft-edge/extensions/getting-started/extension-sideloading#locally-updating-an-extension-reload)要求先更新本地目录，再重新加载。[Edge 自动更新机制](https://learn.microsoft.com/en-us/microsoft-edge/extensions/update/auto-update)针对商店或受支持的已打包分发。本项目提供普通解压版 ZIP，浏览器不会将 GitHub 附件当作已签名的自动更新包。侧栏调用 [runtime.reload](https://developer.chrome.com/docs/extensions/reference/api/runtime#method-reload) 只重载扩展，不能写入用户的安装目录。内容脚本需要在新网页文档中载入，参见[扩展重载说明](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#reload)。
 
-[GitHub 最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)读取公开仓库不需要令牌。它与主分支文件和最近一次代码提交没有必然对应关系。只看本项目 Latest，不遍历历史版本。发布者应把新版本设为正式版并附上名称正确的安装包。按 [Chromium 版本规则](https://developer.chrome.com/docs/extensions/reference/manifest/version)逐段比较，不按字符串比较。项目仅处理三或四段数字标签，例如 `v1.10.0`。预发布、草稿和不合规则的标签不会提供下载。
+[GitHub 最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)读取公开仓库不需要令牌。它与主分支文件和最近一次代码提交没有必然对应关系。只看本项目 Latest，不遍历历史版本。发布者应把新版本设为正式版并附上名称正确的安装包。按 [Chromium 版本规则](https://developer.chrome.com/docs/extensions/reference/manifest/version)逐段比较，不按字符串比较。项目仅处理三或四段数字标签，例如 `v1.10.0`。预发布、草稿和不合规则的标签不会提供下载。扩展清单用数字 `version` 和展示用 `version_name` 区分 Beta 标签。同号正式版发布后，本机 Beta 会提示手动升级。
 
 GitHub REST API 的 [CORS 策略](https://docs.github.com/en/rest/using-the-rest-api/using-cors-and-jsonp-to-make-cross-origin-requests)允许普通跨源读取。实测无 GitHub 主机权限时，原连接策略阻止访问，精确允许版本路径后请求成功。查询只使用固定的 HTTPS 地址，省略凭据和引荐信息，不跟随重定向。CORS 或站点策略发生变化时，检查可能失败，不会退回抓取其他网页。[匿名请求有共享额度](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)，自动检查取本机时钟，每 24 小时至多一次。网络或限流异常不重试，接口拒绝或限流时至少等待一分钟，并参考服务端可读取的限流时间。
 

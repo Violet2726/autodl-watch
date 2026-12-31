@@ -108,7 +108,7 @@ test('表外加载和空占位不作为主机表刷新的证据', async (t) => {
   controller.abort()
   await assert.rejects(result, /已取消/)
 })
-test('DOM 就绪信号提前结束等待，密集变更不无限重置计时，结束后不再回调', async (t) => {
+test('后台计时器不运行时仍可响应 DOM 就绪信号，结束后不再回调', async (t) => {
   const w = install()
   t.after(() => w.close())
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -127,11 +127,7 @@ test('DOM 就绪信号提前结束等待，密集变更不无限重置计时，�
   el.id = 'ready'
   document.body.append(el)
   await flush()
-  for (let i = 0; i < 4; i++) {
-    el.textContent = String(i)
-    await flush()
-    t.mock.timers.tick(10)
-  }
+  assert.equal(probes, 2, '无需等后台计时器，节点出现即核实')
   await result
   assert.equal(probes, 2)
   el.remove()

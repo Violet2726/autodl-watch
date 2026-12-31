@@ -23,7 +23,7 @@ export function scope(account: string, sourceId: string, p: Plan, wait: boolean)
     p.failures,
     wait,
     1,
-    '按官网实际计费，不核价',
+    '允许后台创建，按官网实际计费，不核价',
     0
   ])
 }

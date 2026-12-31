@@ -1,9 +1,7 @@
 // 回环页分别核对两个非付费入口和两次付费点击后的缺货保护。绝不打开真实实例。
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { runEdgeTrial } from './edge-lab.mjs'
+import { betaOne, runEdgeTrial } from './edge-lab.mjs'
 import { scope } from '../src/authorization.ts'
 import { adaMarkup, listMarkup, paidCard, source } from '../tests/fixture.ts'
 
@@ -12,12 +10,12 @@ const alerts = process.argv[3] === '--alerts'
 const delayed = process.argv[3] === '--source'
 const restore = process.argv[3] === '--restore'
 const guards = process.argv[3] === '--guards'
-const prior = JSON.parse(readFileSync(join(dir,'manifest.json'),'utf8')).version === '1.9.1'
+const prior = betaOne(dir)
 assert.ok(alerts || delayed || restore || guards || !process.argv[3])
 const card = paidCard()
 const plan = { ...card.plan, interval: 1 }
 const currentScope = scope(createHash('sha256').update('fixture').digest('hex'), source.id, plan, true)
-const auth = prior ? currentScope.replace('按官网实际计费，不核价','开机时平台价') : currentScope
+const auth = prior ? currentScope.replace('允许后台创建，','') : currentScope
 const shell = '<!doctype html><meta charset="utf-8"><style>td,body{white-space:pre-line}label,span{display:inline-block}</style><body>'
 
 function sourcePage(id, menu) {
@@ -56,8 +54,8 @@ function sourcePage(id, menu) {
     '<div class="el-dialog__footer">今天剩余克隆次数：1次<button type="button">取消</button><button type="button">继续</button></div></div>')
   const list = document.querySelector('.el-dropdown-menu')
   const dialog = document.querySelector('.copy-dialog')
-  document.querySelector('.el-dropdown').onmouseenter = () => { list.hidden = false }
-  list.querySelector('li').onclick = () => { list.hidden = true; dialog.hidden = false }
+  document.querySelector('.el-dropdown').onmouseenter = () => queueMicrotask(() => { list.hidden = false })
+  list.querySelector('li').onclick = () => queueMicrotask(() => { list.hidden = true; dialog.hidden = false })
   dialog.querySelector('button:last-child').onclick = () => {
     if (dialog.querySelector('label input:not(:disabled)').checked)
       location.assign('/cloneInstance?id=' + id + '&copy_data_disk=1&expand_size=0&ft_sparse=')
@@ -94,7 +92,11 @@ function clonePage(prompt, stage) {
   day.insertAdjacentHTML('beforeend','<span class="iconfont icon-wenhao"></span>')
   if (stage !== 'source') hour.insertAdjacentHTML('beforeend','<span class="price-tooltip">费用明细</span>')
   sum.prepend(day)
-  const mark = (key) => { new Image().src = '/event?key=' + key + '&t=' + Date.now() }
+  const mark = (key) => {
+    const hidden = document.visibilityState === 'hidden'
+    const required = ['background','switch','minimized'].includes(stage) || (stage === 'dialog' && key === 'continue')
+    new Image().src = '/event?key=' + (required && !hidden ? 'visible-' : '') + key + '&t=' + Date.now()
+  }
   const row = document.querySelector('tbody tr')
   const radio = row.querySelector('input')
   const label = radio.closest('label')
@@ -182,12 +184,19 @@ function clonePage(prompt, stage) {
     create.classList.add('is-loading')
     if (stage === 'create') return shortage()
     if (stage === 'unknown') prompt = prompt.replace('CUDA11.3','CUDA11.3，另收服务费')
-    document.body.insertAdjacentHTML('beforeend', prompt)
-    document.querySelector('.el-button--primary').onclick = () => {
-      mark('continue')
-      document.querySelector('.el-overlay').remove()
-      setTimeout(shortage, 100)
+    const show = () => {
+      document.body.insertAdjacentHTML('beforeend', prompt)
+      document.querySelector('.el-button--primary').onclick = () => {
+        mark('continue')
+        document.querySelector('.el-overlay').remove()
+        setTimeout(shortage, 100)
+      }
     }
+    if (stage === 'dialog') {
+      // 只有真实切到别的标签才出现确认框。
+      document.addEventListener('visibilitychange', () => { if (document.hidden) show() }, {once:true})
+      document.title = '测试页等待确认'
+    } else show()
   }
 }
 
@@ -205,11 +214,18 @@ async function panel(site, id, plan, scope, entry, mode) {
   }
   const out = (data) => { new Image().src = site + '/done?out=' + encodeURIComponent(JSON.stringify(data)) }
   try {
-    const list = await chrome.tabs.create({ url: site + '/console/instance/list', active: entry === 'list' })
-    const tab = entry === 'list' ? list : await chrome.tabs.create({
+    const fromList = entry === 'list' || entry === 'background'
+    const list = await chrome.tabs.create({ url: site + '/console/instance/list', active: fromList })
+    const tab = fromList ? list : await chrome.tabs.create({
       url: site + '/cloneInstance?id=' + id + '&copy_data_disk=1&expand_size=0&ft_sparse=', active: true
     })
     const s = await wait((s) => s?.bind?.tab === tab.id && (s.bind.page.scanned ?? (s.bind.page.hosts ?? s.bind.page.sources)?.length))
+    const activated = []
+    chrome.tabs.onActivated.addListener(e => activated.push(e.tabId))
+    async function noFocus(job) {
+      if (activated.some(t => t !== list.id) || !(await chrome.tabs.get(list.id)).active ||
+          (await chrome.tabs.get(job.tab)).active) throw Error('后台选机抢占了标签焦点')
+    }
     if (mode) {
       // 走面板控件和实际通知 API。测试页、权限确认及音频文档只存在于临时 Edge。
       const field = (name) => document.getElementById(name)
@@ -240,7 +256,8 @@ async function panel(site, id, plan, scope, entry, mode) {
         await wait((s) => s?.job?.phase === 'MONITORING' && s.job.checks === 1 && s.job.next)
         if (await notifications() || await chrome.offscreen.hasDocument()) throw Error('无库存就提醒')
       }
-      const {job} = await wait((s) => s?.job?.phase === 'READY' && s.bind?.page.kind === 'clone')
+      const {job} = await wait((s) => s?.job?.phase === 'READY' && s.bind?.page.kind === (fromList ? 'list' : 'clone'))
+      if (fromList) await noFocus(job)
       // 跨过下一轮刷新时机，确认停止、没有重复通知或付费痕迹。
       await pause(entry === 'source' ? 200 : 1500)
       const last = await state()
@@ -277,7 +294,30 @@ async function panel(site, id, plan, scope, entry, mode) {
       const r = await request('start', s.revision)
       return out({denied:!r.ok && !(await state()).job})
     }
+    if (entry === 'dialog') {
+      const switchAtPrompt = (id, change) => {
+        if (id !== tab.id || change.title !== '测试页等待确认') return
+        chrome.tabs.onUpdated.removeListener(switchAtPrompt)
+        void chrome.tabs.update(list.id, {active:true})
+      }
+      chrome.tabs.onUpdated.addListener(switchAtPrompt)
+    }
     if (!(await request('start', s.revision)).ok) throw Error('启动失败')
+    const windowTest = entry === 'minimized' || entry === 'unfocused'
+    async function verifyWindow() {
+      const win = await chrome.windows.get(tab.windowId)
+      if (win.focused || (win.state === 'minimized') !== (entry === 'minimized') ||
+          !(await chrome.tabs.get(tab.id)).active) throw Error('任务窗口状态与测试条件不符')
+    }
+    if (entry === 'switch') await chrome.tabs.update(list.id, {active:true})
+    if (windowTest) {
+      if (entry === 'minimized') await chrome.windows.update(tab.windowId, {state:'minimized'})
+      else {
+        await chrome.windows.create({url:site+'/blank', focused:true})
+        await chrome.windows.update(tab.windowId, {focused:false})
+      }
+      await verifyWindow()
+    }
     if (input.mode === 'simulate') {
       const stale = await wait(s => s.job.phase === (single ? 'PAUSED' : 'BACKOFF'))
       if (stale.job.checks || stale.job.attempted) throw Error('预期首次加载失败')
@@ -287,12 +327,14 @@ async function panel(site, id, plan, scope, entry, mode) {
       if (job.authorization || job.attempted || !job.picked || job.checks !== 1) throw Error('恢复后状态异常')
       return out({ phase:job.phase, start:begin })
     }
-    if (['focus','quantity','extra'].includes(entry)) {
+    if (['pending','quantity','extra'].includes(entry)) {
       const {job} = await wait(s => ['PAUSED','VERIFYING'].includes(s.job.phase))
       return out({phase:job.phase, locked:!!job.attempted})
     }
     const done = await wait((s) => s?.job?.phase === 'VERIFYING' && s.job.lastError)
     const { job, revision } = done
+    if (fromList || entry === 'switch' || entry === 'dialog') await noFocus(job)
+    if (windowTest) await verifyWindow()
     if ('cents' in job.picked || 'discount' in job.picked || job.picked.gpu!=='RTX 4090' || job.plan.count!==2)
       throw Error('提交快照或实际卡数异常')
     for (const op of ['start','resume','forget']) {
@@ -305,7 +347,9 @@ async function panel(site, id, plan, scope, entry, mode) {
   } catch (e) { out({ error: String(e) }) }
 }
 
-const cases = guards ? [['quantity'],['extra'],['unknown'],['receipt'],['unauthorized']] : restore ? [['backoff'], ['resume'], ['focus']] : delayed ? [['source', 'simulate']] : alerts
+const inBackground = ['background','switch','dialog','unfocused','minimized']
+const cases = guards ? ['quantity','extra','unknown','receipt','unauthorized',...inBackground].map(k=>[k])
+  : restore ? [['backoff'], ['resume'], ['pending']] : delayed ? [['source', 'simulate']] : alerts
   ? [['list','simulate'],['clone','simulate'],['list','watch'],['clone','watch'],['four','simulate']]
   : [['before'],['create'],['continue']]
 for (const [stage, mode] of cases) {
@@ -332,8 +376,9 @@ for (const [stage, mode] of cases) {
         }
         if (stage === 'receipt' && name === 'worker.js')
           code = 'const send=chrome.tabs.sendMessage;chrome.tabs.sendMessage=async(...a)=>{const r=await send(...a);if(a[1].op==="confirmOnce")throw Error("lost");return r};\n'+code
-        if (stage === 'focus' && name === 'worker.js') {
-          code = 'const getWin=chrome.windows.get;chrome.windows.get=async id=>{const w=await getWin(id);return (await chrome.storage.local.get("state")).state.job?.phase==="CONFIRMING"?{...w,focused:false}:w};\n'+code
+        if (stage === 'pending' && name === 'worker.js') {
+          // 锁写入后、尚未发送创建时，模拟原标签正在跳转。
+          code = 'const getTab=chrome.tabs.get;chrome.tabs.get=async id=>{const t=await getTab(id);return (await chrome.storage.local.get("state")).state.job?.phase==="CONFIRMING"?{...t,pendingUrl:t.url}:t};\n'+code
         }
         if (stage === 'before' && name === 'content.js')
           code = 'chrome.runtime.onMessage.addListener(m=>{if(m.op==="confirmOnce")document.dispatchEvent(new Event("lose-stock"))});\n' + code
@@ -361,10 +406,10 @@ for (const [stage, mode] of cases) {
           return res.end(shell + (lists === 2 ? '<div id="new-list"></div>' : '') +
             '<script>(' + delayedSource + ')(' + JSON.stringify(listMarkup) + ')</script>')
         }
-        return res.end(shell+listMarkup+'<script>('+sourcePage+')('+JSON.stringify(source.id)+','+(stage==='list')+')</script>')
+        return res.end(shell+listMarkup+'<script>('+sourcePage+')('+JSON.stringify(source.id)+','+(['list','background'].includes(stage))+')</script>')
       } else if (url.pathname === '/cloneInstance') {
         clones++
-        const interrupted = restore && stage !== 'focus' && clones === 1
+        const interrupted = restore && stage !== 'pending' && clones === 1
         const full = mode === 'simulate' || (restore && !interrupted)
         return res.end(shell+(interrupted ? '<i id="interrupt"></i>' : '')+
           (full ? html : html.replace('2 / 4','0 / 4'))+'<script>('+clonePage+')('+
@@ -376,8 +421,8 @@ for (const [stage, mode] of cases) {
   const data = JSON.parse(result.output)
   assert.equal(trace.power, undefined)
   assert.equal(trace.detail, undefined)
-  if (!prior) assert.equal(trace.diskHover, undefined)
-  if (guards) {
+  assert.equal(trace.diskHover, undefined)
+  if (guards && !inBackground.includes(stage)) {
     assert.ok(!data.error, data.error)
     const clicked = stage === 'unknown' || stage === 'receipt'
     if (stage === 'unauthorized') assert.deepEqual(data,{denied:true})
@@ -394,7 +439,7 @@ for (const [stage, mode] of cases) {
     assert.equal(trace.create, undefined)
     assert.equal(trace.continue, undefined)
     assert.equal(trace.selected.length, 1)
-    if (stage === 'focus') {
+    if (stage === 'pending') {
       assert.deepEqual(data, {phase:'PAUSED', locked:false})
     } else {
       assert.equal(data.phase, 'READY')
@@ -419,6 +464,8 @@ for (const [stage, mode] of cases) {
     console.log(JSON.stringify({version:result.version, entry:stage, ...data, trace}))
     continue
   }
+  assert.ok(!data.error, data.error)
+  assert.ok(!Object.keys(trace).some(k => k.startsWith('visible-')), JSON.stringify(trace))
   const before = stage === 'before'
   assert.deepEqual(data, {phase:'VERIFYING',locked:true,stock:true,clicksProtected:true,checks:before ? 3 : 2})
   if (before) {

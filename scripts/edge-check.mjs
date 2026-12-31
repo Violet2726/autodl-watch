@@ -712,19 +712,24 @@ async function panel(
         await until(() => !start.disabled, '无法从实例列表模拟')
         start.click()
         const after = await until(
-          (s) => s.job.phase === 'READY' && s.bind?.page.kind === 'clone' && !start.disabled,
-          '未自动进入克隆页'
+          (s) => s.job.phase === 'READY' && s.bind?.page.kind === 'list' && !start.disabled,
+          '后台模拟结束后未保持原列表'
         )
         if (
           after.job.picked ||
           after.job.mode !== 'simulate' ||
           after.job.attempted ||
-          !after.bind.page.copy ||
+          !after.job.plan.copy ||
           after.job.sourceId !== sourceId ||
-          after.bind.tab !== after.job.tab ||
+          after.bind.tab !== list.id || !(await chrome.tabs.get(list.id)).active ||
+          (await chrome.tabs.get(after.job.tab)).active ||
           !document.getElementById('stop').hidden
         )
-          throw Error('无库存模拟未自然结束')
+          throw Error('无库存模拟未自然结束或错误激活了选机页')
+        // 只有使用者主动切到后台任务页，侧栏才应改绑这张选机表。
+        await chrome.tabs.update(after.job.tab, { active: true })
+        await until((s) => s.bind?.tab === after.job.tab && s.bind.page.kind === 'clone' &&
+          s.bind.page.copy && !start.disabled, '手动切到任务页后未恢复克隆配置')
         document.querySelector('[data-mode=watch]').click()
         click('permission')
         await until(() => !start.disabled, '模拟结束后不能继续提醒')
@@ -1154,7 +1159,7 @@ if (replay) {
       assert.equal(r.match, 'Z2机')
       assert.equal(r.attempted, false)
       assert.equal(r.counts.length, rounds - Number(r.stockOnly))
-      if (version !== '1.9.1') assert.ok(r.counts.every(count => count === 0), '库存与试选不应读取金额')
+      assert.ok(r.counts.every(count => count === 0), '库存与试选不应读取金额')
       assert.equal(r.times.length, rounds + 1)
       assert.equal(events.filter((e) => e.key === 'selected').length, r.stockOnly ? 0 : 1)
       if (r.stockOnly) {

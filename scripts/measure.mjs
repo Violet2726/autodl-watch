@@ -1,6 +1,6 @@
 import { Script } from 'node:vm'
 // 对任一 dist 的临时副本插桩。只允许本机回环，测试数据绝不注入用户配置。
-import { runEdgeTrial } from './edge-lab.mjs'
+import { betaOne, runEdgeTrial } from './edge-lab.mjs'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -9,7 +9,7 @@ import { scope } from '../src/authorization.ts'
 import { clone, adaMarkup, listMarkup, paidCard, source } from '../tests/fixture.ts'
 
 const [dist = 'dist', sizes = '10,100,250,1000', repeats = '5', scenario = 'normal'] = process.argv.slice(2)
-const prior = JSON.parse(readFileSync(join(dist,'manifest.json'),'utf8')).version === '1.9.1'
+const prior = betaOne(dist)
 const light = scenario === 'paired' || process.env.WATCH_LIGHT === '1'
 const cases = sizes.split(',').map(Number)
 assert.ok(cases.every((n) => Number.isInteger(n) && n > 0 && n <= 2000))
@@ -40,7 +40,7 @@ assert.ok(
 const card = paidCard()
 const plan = { ...card.plan, interval: 15 }
 const actualScope = scope(createHash('sha256').update('fixture').digest('hex'), source.id, plan, true)
-const scopeKey = prior ? actualScope.replace('按官网实际计费，不核价','开机时平台价') : actualScope
+const scopeKey = prior ? actualScope.replace('允许后台创建，','') : actualScope
 const shell =
   '<!doctype html><meta charset="utf-8"><style>body,td{white-space:pre-line}label,span{display:inline-block}</style><body>'
 function inventory(n, scenario, prompt) {
@@ -840,7 +840,6 @@ const { output } = await runEdgeTrial(dist, {
       light ||
         [
           'measureRows(',
-          ...(prior ? ['pricesRead++'] : []),
           'markContent(cmd.op',
           'markContent(request.op',
           'markContent("mutation")',
@@ -869,7 +868,7 @@ const { output } = await runEdgeTrial(dist, {
       .replace(/async function notify\([^)]*\)\s*\{/, '$& return [];')
     assert.ok(
       worker.includes('traceSend(') &&
-        worker.includes('measureApi("windows"') &&
+        worker.includes('measureApi("windows"') === prior &&
         worker.includes('measureApi("tabs"') &&
         worker.includes('measureApi("action"') &&
         worker.includes('measureStorage("read"') &&

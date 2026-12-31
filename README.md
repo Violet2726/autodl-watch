@@ -4,15 +4,19 @@
 
 **[下载正式版扩展](https://github.com/Violet2726/autodl-watch/releases/latest/download/AutoDL-Watch-edge.zip)**　[正式版源码](https://github.com/Violet2726/autodl-watch/releases/latest/download/AutoDL-Watch-source.zip)　[发布说明](https://github.com/Violet2726/autodl-watch/releases/latest)　[使用指南](docs/user-guide.md)　[测试报告](docs/test-report.md)
 
-当前源码 v1.10.0 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
+**[下载 v1.10.0 Beta 2 扩展](https://github.com/Violet2726/autodl-watch/releases/download/v1.10.0-beta.2/AutoDL-Watch-edge.zip)**　[Beta 源码与校验值](https://github.com/Violet2726/autodl-watch/releases/tag/v1.10.0-beta.2)
+
+当前源码 v1.10.0 β2 · Windows 10 / 11 · Microsoft Edge · [MIT](LICENSE) · 非官方项目
 
 **打开侧栏就会自动读取。** 需要更新官网数据时，点一次「读取当前页」。若网页正在加载，扩展会等待新页面并接着读取，无需重复刷新。安装或更新前已经打开的旧网页可能需要点一次该按钮。
 
 **用「模拟检查」先试一次。** 模拟与单次抢卡都按网页顺序选中首台符合条件的主机，核对实际型号、卡数、复制选项和零扩容。模拟在点击创建前结束，显示「匹配至提交准备」耗时。监控提醒只报库存。三种模式都不读取或核算金额。
 
-上方链接指向 GitHub 最新正式版，可能与这份说明对应的本机测试版不同。完整仓库的 `release/` 存放发行包，`dist/` 可直接加载。仅下载源码 ZIP 时需先构建。需要测试主分支时，可单独下载 [main 扩展](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-edge.zip) 或 [main 源码](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-source.zip)。
+**等卡时可以做别的事。** 从实例列表启动会在后台打开选机页。从克隆页启动就用原页。切标签、切软件、最小化或关侧栏都可以，扩展不会主动把你切回来。任务运行时可点「定位标签页」查看。模拟结束后可直接切到保留的选机页。
 
-**检查新版本**可点侧栏顶部的版本号。自动检查默认开启，点版本号可关闭。空闲时打开或返回侧栏，每 24 小时最多自动查一次，已保存的关闭选择保持不变。发现新版会出现提示，可查看更新内容、下载扩展包。不会自动安装或打断任务。[检查与升级步骤](docs/user-guide.md#检查新版本)
+正式版和 Beta 分别下载。完整仓库的 `release/` 存放发行包，`dist/` 可直接加载。仅下载源码 ZIP 时需先构建。需要测试主分支时，可单独下载 [main 扩展](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-edge.zip) 或 [main 源码](https://github.com/Violet2726/autodl-watch/raw/refs/heads/main/release/AutoDL-Watch-source.zip)。
+
+**检查新版本**可点侧栏顶部的版本号。只查询正式版，Beta 需手动下载。自动检查默认开启，点版本号可关闭。空闲时打开或返回侧栏，每 24 小时最多自动查一次，已保存的关闭选择保持不变。发现新版会出现提示，可查看更新内容、下载扩展包。不会自动安装或打断任务。[检查与升级步骤](docs/user-guide.md#检查新版本)
 
 **已有安装升级**时，请先核对订单、停止监控、覆盖原目录，再去 `edge://extensions` 点击原扩展的「重新加载」。回到容器实例列表，点「读取当前页」。单独覆盖文件再重启浏览器仍可能运行旧后台，不要卸载或重复安装。
 
@@ -61,7 +65,7 @@
 卡数必须由同一台主机提供。多个型号满足其一即可。仅检查官网已经加载的行，优先点选第一台可选且满足筛选的主机。待报价、折扣和价格变化不参与选机。监控时即使官网自行预选，扩展也不点选或创建。
 
 > [!IMPORTANT]
-> 请先核实 [AutoDL 服务协议](https://www.autodl.com/docs/agreements/) 和网页操作许可。确认平台允许监测频率或自动下单后再启用对应操作。使用时保持 Edge 和选机页打开，模拟和抢卡需要选机页在前台。电脑休眠或浏览器关闭时无法监测。
+> 请先核实 [AutoDL 服务协议](https://www.autodl.com/docs/agreements/) 和网页操作许可。确认平台允许监测频率或自动下单后再启用对应操作。请保留 Edge 和任务选机页。浏览器可能延迟后台任务或让标签休眠，无法保证刷新周期。电脑休眠或浏览器关闭时无法监测。
 
 ## 可选邮箱提醒
 
@@ -84,7 +88,7 @@
 > [!WARNING]
 > **单次授权接受所选配置的官网实际计费。** 扩展不查价、不限价，也无法保证金额、日费、优惠或最终账单。请自行确认[平台计费规则](https://www.autodl.com/docs/price/)。结束任务不会替你关机。
 
-- 保持选机页在前台。官网选中行、型号和数量摘要、按量计费及零扩容设置都要符合授权。扩展不会切换计费方式、购买附加服务或自动接受收费条款。
+- **付费授权也允许在后台创建并开机。** 切到其他软件不会撤销授权。需要中断请在侧栏暂停或停止并确认结果。官网选中行、型号和数量摘要、按量计费及零扩容设置都要符合授权。扩展不会切换计费方式、购买附加服务或自动接受收费条款。
 - 默认同时复制数据盘。请自行确认目标盘容量是否够用，扩展不读取源盘详情，也不替你扩容。创建后到官网检查数据复制进度。
 - 仅自动通过一次[已识别的 GPU 兼容提示](docs/research.md#创建确认与结果)。费用弹窗和未知提示请在官网核对。点击创建本身就可能产生费用。
 - 创建前明确掉卡，持续任务按原间隔继续等卡，不计入异常。锁已写入时，只有原文档明确证实本次尚未点击且已缺货，才可以继续等卡。点击创建后即使提示库存不足，也可能已有订单。本安装保留提交记录并阻止再次付费。请先[核对官网订单和新实例](docs/user-guide.md#核对结果)。创建、可用和复制完成需分别确认。重要数据请独立备份。

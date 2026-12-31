@@ -122,7 +122,7 @@ test('DOM 选中并复核模拟主机，创建按钮从未点击', async (t) => 
   )
   assert.equal(submitted, 0)
 })
-test('仅针对本次授权的前台选中行，重复、换机或过期均阻断', async () => {
+test('仅针对本次授权的目标选中行，重复、换机或过期均阻断', async () => {
   const card = paidCard()
   const w = install(card.html)
   if (document.readyState !== 'complete')

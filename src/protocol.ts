@@ -505,14 +505,15 @@ export function releaseVersion(v: unknown): v is string {
     parts.some((n) => n !== '0')
   )
 }
-export function compareVersion(a: string, b: string) {
-  const x = a.split('.'),
-    y = b.split('.')
+// GitHub 只接收正式版。数字相同的正式版仍比本机 Beta 新。
+export function compareVersion(release: string, local: { version: string; version_name?: string }) {
+  const x = release.split('.'),
+    y = local.version.split('.')
   for (let i = 0; i < 4; i++) {
     const gap = Number(x[i] ?? 0) - Number(y[i] ?? 0)
     if (gap) return gap
   }
-  return 0
+  return local.version_name?.startsWith(local.version + ' β') ? 1 : 0
 }
 export const updateErrors = {
   interrupted: '上次检查没有完成，可手动重试。',

@@ -50,29 +50,18 @@ export function until(
   test: () => boolean,
   signal: AbortSignal,
   timeout = 9000,
-  quiet: number | ((records?: MutationRecord[]) => number | undefined) = 100,
+  quiet: number | (() => number) = 100,
   scope: Node = document.body,
-  label: string | Fault = '页面',
-  readyOnMutation = false
+  label: string | Fault = '页面'
 ) {
   active(signal)
-  const page = scope === document.body
-  if (page && test()) return Promise.resolve()
+  const immediate = typeof quiet === 'number'
+  if (immediate && test()) return Promise.resolve()
   return new Promise<void>((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout>,
       done = false
-    let urgent = false
-    // 网页就绪由 DOM 变化唤醒，定时器只补查没有 DOM 事件的变化。
-    // 选机区内的连续变化仍要等最后一次更新稳定后再读取。
-    const observer = new MutationObserver((records) => {
-      // 登录、库存解禁等有明确 DOM 条件的变化直接检查，不等后台计时器。
-      if (readyOnMutation) {
-        try {
-          active(signal)
-          if (test()) finish()
-        } catch (error) { finish(error) }
-      } else if (!urgent) changed(page, records)
-    })
+    // 有明确就绪条件就跟随 DOM。只有切换筛选等没有可靠信号的操作需要等表格稳定。
+    const observer = new MutationObserver(() => immediate ? probe() : schedule())
     const limit = setTimeout(
       () => finish(label instanceof Fault ? label : new Fault('加载', label + '响应超时，未继续操作')),
       timeout
@@ -88,29 +77,25 @@ export function until(
       if (error) reject(error)
       else resolve()
     }
-    function changed(early = false, records?: MutationRecord[]) {
-      let delay: number | undefined
+    function probe() {
       try {
-        delay = early ? 40 : typeof quiet === 'number' ? quiet : quiet(records)
-        if (delay === 0) {
-          active(signal)
-          if (test()) return finish()
-          delay = 100
-        }
-      } catch (error) {
-        return finish(error)
-      }
-      if (delay === undefined) return
+        active(signal)
+        if (test()) finish()
+      } catch (error) { finish(error) }
+    }
+    function schedule() {
       clearTimeout(timer)
-      urgent = early
+      let delay: number
+      try { delay = immediate ? quiet : quiet() }
+      catch (error) { return finish(error) }
+      if (!delay) {
+        probe()
+        if (done) return
+        delay = 100
+      }
       timer = setTimeout(() => {
-        try {
-          active(signal)
-          if (test()) finish()
-          else changed()
-        } catch (e) {
-          finish(e)
-        }
+        probe()
+        if (!done) schedule()
       }, delay)
     }
     observer.observe(scope, {
@@ -121,7 +106,7 @@ export function until(
       attributeFilter: ['aria-checked', 'aria-valuenow', 'checked', 'value', 'disabled', 'aria-disabled', 'aria-busy', 'hidden', 'aria-hidden', 'class', 'style']
     })
     signal.addEventListener('abort', cancel, { once: true })
-    changed()
+    schedule()
   })
 }
 function safeClick(
@@ -174,7 +159,10 @@ async function enter(g: Guard, signal: AbortSignal) {
   }
   button.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, view: window }))
   await until(
-    () => !!document.getElementById(id) && visible(document.getElementById(id)!),
+    () => {
+      const menu = document.getElementById(id)
+      return !!menu?.querySelector('li > span') && visible(menu)
+    },
     signal,
     5000,
     120,
@@ -190,7 +178,7 @@ async function enter(g: Guard, signal: AbortSignal) {
   )
   safeClick(item, signal)
   await until(
-    () => all(document, '[role=dialog].copy-dialog').length === 1,
+    () => all(document, '[role=dialog].copy-dialog .el-dialog__footer').length === 1 && !loading(),
     signal,
     5000,
     150,
@@ -298,8 +286,7 @@ async function configure(g: Extract<Command, { op: 'configure' }>, signal: Abort
       2500,
       2500,
       document.body,
-      new Fault('配置', '未等到该地区的目标型号，请核对网页选项'),
-      true
+      new Fault('配置', '未等到该地区的目标型号，请核对网页选项')
     )
     active(signal)
   }
@@ -394,7 +381,7 @@ async function refreshInventory(g: Reload, button: HTMLElement, signal: AbortSig
       const probe = readClone(g.account, g, { probe: g })
       if (probe.hosts.length) found = probe
       return !!found
-    }, signal, 9000, 1500, document.body, new Fault('加载', '官网刷新库存仍不可用，等待控件恢复'), true)
+    }, signal, 9000, 1500, document.body, new Fault('加载', '官网刷新库存仍不可用，等待控件恢复'))
     active(signal)
     verify()
     inspectSafety()
@@ -503,7 +490,7 @@ async function selectHost(g: Selection, h: Host, signal: AbortSignal) {
       if (error instanceof Fault && error.kind === '加载') return false
       throw error
     }
-  }, signal, 2500, 500, document.body, new Fault('配置', '未确认选中主机、GPU 型号和数量或创建按钮状态'), true)
+  }, signal, 2500, 500, document.body, new Fault('配置', '未确认选中主机、GPU 型号和数量或创建按钮状态'))
   active(signal)
   check(result && accountLabel() === owner, '选机期间页面已变化', '身份')
   return result.page
@@ -567,8 +554,7 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
     7000,
     150,
     document.body,
-    '登录状态',
-    true
+    '登录状态'
   )
   let emptySince: number | undefined
   await until(
@@ -595,8 +581,7 @@ export async function execute(cmd: Command, signal: AbortSignal): Promise<Page> 
     12500,
     350,
     document.body,
-    location.pathname === CLONE ? 'GPU 型号和主机表加载' : '实例列表加载',
-    true
+    location.pathname === CLONE ? 'GPU 型号和主机表加载' : '实例列表加载'
   )
   const key = await account()
   active(signal)
@@ -694,14 +679,14 @@ async function checkAndSubmit(cmd: ConfirmCommand | Extract<Command, { op: 'rech
     // 仅此处能证明本次创建尚未点击。点击、弹窗或迟到的报错均不能发出这份证明。
     if (cmd.op === 'confirmOnce' && error instanceof Fault && error.kind === '库存' &&
         !signal.aborted && !used.has(document) && accountLabel() === owner &&
-        document.visibilityState === 'visible' && document.readyState === 'complete')
+        document.readyState === 'complete')
       throw new BeforeClick('库存', error.message)
     throw error
   }
   check(current, '选中主机、GPU 型号和数量或创建按钮状态已变化', '配置')
   const { selected, page: checked, button } = current
   check(
-    accountLabel() === owner && document.visibilityState === 'visible' && document.readyState === 'complete',
+    accountLabel() === owner && document.readyState === 'complete',
     '选机页面已切换或未加载完成', '任务'
   )
   // 模拟与实单共用点击前的最后一次读表，模拟在任何付费动作和标记之前返回。
@@ -723,8 +708,7 @@ async function checkAndSubmit(cmd: ConfirmCommand | Extract<Command, { op: 'rech
   check(final && final.button === button, '确认前主机、GPU 型号、卡数或按钮已改变', '配置')
   const confirm = continueButton(box, { ...cmd, expected: selected })
   check(
-    document.visibilityState === 'visible' &&
-      document.readyState === 'complete' &&
+    document.readyState === 'complete' &&
       accountLabel() === owner &&
       location.href === here &&
       Date.now() < deadline &&
